@@ -3,6 +3,7 @@ import { vi } from 'vitest';
 import { automaticCctForDevice } from '../commands/daylightSimulation/autoCct.js';
 import registerCommands from '../commands.js';
 import type LightController from '../deviceControl/lightControl.js';
+import type { Config } from '../deviceControl/types.js';
 
 vi.mock('../daylightSimulation/geoipUtil', () => ({
   getLocationFromIP: vi.fn(() => ({ ll: [37.7749, -122.4194] })),
@@ -147,7 +148,18 @@ describe('auto-cct command', () => {
     expect(disconnect).toHaveBeenCalledTimes(1);
   });
 
-  test('passes the full schedule target to model-aware BLE automation', async () => {
+  test.each([
+    { limit: undefined, globalMax: 100, expected: 500 },
+    { limit: 20, globalMax: 100, expected: 200 },
+    { limit: 0, globalMax: 100, expected: 0 },
+    { limit: 12, globalMax: 100, expected: 120 },
+    { limit: 75, globalMax: 100, expected: 500 },
+    { limit: 75, globalMax: 30, expected: 300 },
+  ])('applies per-light circadian cap $limit with global maximum $globalMax', async ({
+    limit,
+    globalMax,
+    expected,
+  }) => {
     const setAutomaticCCT = vi.fn(
       (_: string, _cct: number, _intensity: number, cb?: (success: boolean, message: string) => void) => {
         cb?.(true, 'ok');
@@ -174,12 +186,15 @@ describe('auto-cct command', () => {
         <T extends unknown[]>(fn: (...args: T) => Promise<void>) =>
         (...args: T) =>
           fn(...args),
-      loadConfig: () => ({}),
+      loadConfig: (): Config => ({
+        intensityMax: globalMax,
+        circadianMaxByLight: limit === undefined ? { other: 0 } : { desk: limit, other: 0 },
+      }),
     });
 
     await program.parseAsync(['node', 'test', 'auto-cct']);
 
-    expect(setAutomaticCCT).toHaveBeenCalledWith('desk', 5600, 500, expect.any(Function));
+    expect(setAutomaticCCT).toHaveBeenCalledWith('desk', 5600, expected, expect.any(Function));
   });
 
   test('optionally clamps BLE targets to each fixture native range', () => {

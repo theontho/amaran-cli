@@ -41,6 +41,7 @@ export const ConfigSchema = z
     extendCctAboveNative: z.boolean().optional(),
     intensityMin: z.number().min(0).max(100).optional(),
     intensityMax: z.number().min(0).max(100).optional(),
+    circadianMaxByLight: z.record(z.string().trim().min(1), z.number().int().min(0).max(100)).optional(),
     autoStartApp: z.boolean().optional(),
     maxLux: MaxLuxCalibrationSchema.optional(),
     maxLuxByModel: z

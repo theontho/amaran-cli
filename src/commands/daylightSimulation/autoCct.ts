@@ -337,11 +337,12 @@ function handleAutoCct(deps: CommandDeps) {
           ? capabilities.cct_max
           : undefined;
       const deviceCct = automaticCctForDevice(result.cct, device.backend, minimumCct, maximumCct, config);
+      const devicePercent = Math.min(percent, config.circadianMaxByLight?.[device.node_id] ?? 100);
 
-      console.log(`  Setting ${displayName} (${device.node_id}) to ${deviceCct}K at ${percent}%`);
+      console.log(`  Setting ${displayName} (${device.node_id}) to ${deviceCct}K at ${devicePercent}%`);
       const set = controller.setAutomaticCCT?.bind(controller) ?? controller.setCCT.bind(controller);
       await commandCallbackPromise((callback) =>
-        set(device.node_id, deviceCct, percent * 10, (ok, message, data) => {
+        set(device.node_id, deviceCct, devicePercent * 10, (ok, message, data) => {
           if (ok && data && typeof data === 'object' && 'skipped' in data && data.skipped === true)
             console.log(chalk.gray(`  ${displayName}: ${message}`));
           callback(ok, message, data);

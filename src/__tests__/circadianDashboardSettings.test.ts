@@ -12,6 +12,43 @@ afterEach(() => {
 });
 
 describe('circadian dashboard settings', () => {
+  it('merges per-light caps without changing other lights or the global bounds', async () => {
+    let config: Config = { intensityMin: 5, intensityMax: 50, circadianMaxByLight: { desk: 25, front: 40 } };
+    const deps = {
+      platform: 'win32' as const,
+      fixtureKeys: ['desk', 'front', 'back'],
+      loadConfig: () => config,
+      saveConfig: (value: Config) => {
+        config = value;
+      },
+    };
+    await updateCircadianDashboardSettings({ circadianMaxByLight: { desk: 0, back: 12 } }, deps);
+    expect(config).toMatchObject({
+      intensityMin: 5,
+      intensityMax: 50,
+      circadianMaxByLight: { desk: 0, front: 40, back: 12 },
+    });
+    await updateCircadianDashboardSettings({ circadianMaxByLight: { desk: 100 } }, deps);
+    expect(config.circadianMaxByLight).toEqual({ desk: 100, front: 40, back: 12 });
+  });
+
+  it.each([
+    { missing: 25 },
+    { desk: -1 },
+    { desk: 101 },
+    { desk: 12.5 },
+    { desk: '25' },
+  ])('rejects invalid per-light caps before saving: %j', async (circadianMaxByLight) => {
+    const saveConfig = vi.fn();
+    await expect(
+      updateCircadianDashboardSettings(
+        { circadianMaxByLight },
+        { loadConfig: () => ({}), saveConfig, fixtureKeys: ['desk'] }
+      )
+    ).rejects.toThrow();
+    expect(saveConfig).not.toHaveBeenCalled();
+  });
+
   it('persists settings and reloads an installed service when launch arguments change', async () => {
     const homeDir = mkdtempSync(path.join(tmpdir(), 'amaran-circadian-settings-'));
     roots.push(homeDir);
@@ -41,6 +78,7 @@ describe('circadian dashboard settings', () => {
         longitude: -122.5,
       },
       {
+        platform: 'darwin',
         homeDir,
         loadConfig: () => ({ backend: 'ble', bleApiKey: 'preserved' }),
         saveConfig,
@@ -98,6 +136,7 @@ describe('circadian dashboard settings', () => {
     await updateCircadianDashboardSettings(
       { enabled: false },
       {
+        platform: 'darwin',
         homeDir,
         loadConfig: () => ({}),
         saveConfig: vi.fn(),

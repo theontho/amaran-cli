@@ -51,6 +51,7 @@ export interface CircadianDashboardStatus {
     extendCctAboveNative: boolean;
     intensityMin: number;
     intensityMax: number;
+    circadianMaxByLight: Record<string, number>;
   };
   current?: {
     time: string;
@@ -132,6 +133,7 @@ export async function getCircadianDashboardStatus(deps: CircadianDashboardDeps):
       extendCctAboveNative: config.extendCctAboveNative !== false,
       intensityMin: config.intensityMin ?? CCT_DEFAULTS.intensityMinPct,
       intensityMax: config.intensityMax ?? CCT_DEFAULTS.intensityMaxPct,
+      circadianMaxByLight: config.circadianMaxByLight ?? {},
     },
   };
 

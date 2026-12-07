@@ -99,12 +99,14 @@ describe('DashboardStore', () => {
     const result = await getCircadianDashboardStatus({
       homeDir: directory,
       now: new Date('2026-09-13T22:30:00.000Z'),
+      platform: 'darwin',
       isServiceLoaded: async () => true,
       loadConfig: () => ({
         latitude: 37.7852,
         longitude: -122.3874,
         intensityMin: 5,
         intensityMax: 25,
+        circadianMaxByLight: { desk: 12, back: 0 },
         maxLux: { 2700: 9500, 5600: 15000, 6500: 14630 },
         weather: false,
       }),
@@ -130,6 +132,7 @@ describe('DashboardStore', () => {
       extendCctAboveNative: true,
       intensityMin: 5,
       intensityMax: 25,
+      circadianMaxByLight: { desk: 12, back: 0 },
     });
     expect(result.schedule?.points).toHaveLength(97);
     expect(result.schedule?.intensityLimit).toBe(25);
@@ -206,6 +209,60 @@ describe('DashboardStore', () => {
     expect(dashboardJs).toContain('brightnessFromLux');
     expect(dashboardJs).toContain('extendCctBelowNative');
     expect(dashboardJs).toContain('extendCctAboveNative');
+  });
+
+  it('saves a card cap without sending a lighting command and preserves the saved value on failure', async () => {
+    const input = {
+      value: '',
+      disabled: false,
+      onchange: async () => undefined,
+      setAttribute: vi.fn(),
+      checkValidity: () => Number(input.value) >= 0 && Number(input.value) <= 100,
+    };
+    const label = { textContent: '', append: vi.fn() };
+    const controls = { append: vi.fn() };
+    const card = {
+      querySelector: (selector: string) =>
+        selector === '.card-controls' ? controls : controls.append.mock.calls.length ? input : null,
+    };
+    const api = vi.fn(async () => ({ settings: { circadianMaxByLight: { desk: 0 } } }));
+    const log = vi.fn();
+    const context = createContext({
+      circadian: { settings: { circadianMaxByLight: { desk: 25 } } },
+      health: { lights: [{ key: 'desk' }] },
+      $: () => ({ children: [card] }),
+      document: { activeElement: null, createElement: (tag: string) => (tag === 'label' ? label : input) },
+      api,
+      log,
+      fixtureName: () => 'Desk',
+      renderCircadian: vi.fn(),
+    });
+    new Script(
+      dashboardJs.slice(dashboardJs.indexOf('let circadianMaxSaves='), dashboardJs.indexOf('function renderConnection'))
+    ).runInContext(context);
+    const render = () => new Script('renderCircadianMaxControls()').runInContext(context);
+    render();
+    expect(input.value).toBe('25');
+    input.value = '101';
+    await input.onchange();
+    expect(api).not.toHaveBeenCalled();
+    expect(log).toHaveBeenLastCalledWith('ERROR: Circadian service max', expect.any(Object));
+    input.value = '0';
+    await input.onchange();
+    expect(api).toHaveBeenCalledExactlyOnceWith('/dashboard/circadian/settings', {
+      method: 'POST',
+      body: '{"circadianMaxByLight":{"desk":0}}',
+    });
+    expect(input.value).toBe('0');
+    api.mockRejectedValueOnce(new Error('Save failed'));
+    input.value = '30';
+    await input.onchange();
+    expect(input.value).toBe('0');
+    expect(input.disabled).toBe(false);
+    expect(log).toHaveBeenLastCalledWith('ERROR: Save circadian service max', { error: 'Save failed' });
+    new Script('delete circadian.settings.circadianMaxByLight.desk').runInContext(context);
+    render();
+    expect(input.value).toBe('100');
   });
 
   it('boots from cached state without awaiting Bluetooth and never overlaps its status polls', async () => {

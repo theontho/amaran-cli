@@ -165,9 +165,13 @@ The daemon also serves a local control dashboard at `http://127.0.0.1:2708/dashb
 BLE API as the CLI for fixtures, groups, power, CCT/G/M, HSI, effects, fans, saved states, transitions, circadian
 overrides, timelines, local media paths, browser camera/microphone sampling, Desktop-library import and mesh
 diagnostics. It is loopback-only, loads no remote code, and does not expose mesh credentials. The dashboard exposes
-the fixtures' full 0-100% brightness range without an artificial output cap. Fixture cards show estimated lux from
-the configured Kelvin-dependent `maxLux` calibration, scaled by verified brightness, and provide a linked lux-target
-slider that converts the requested output back to the nearest supported brightness. Optional
+the fixtures' full 0-100% brightness range without an artificial output cap. Fixture cards include a
+**Circadian service max %** setting per light (whole percentages, 0-100%, default 100%). This caps only `auto-cct`
+brightness, takes effect on the next service run, and never limits manual brightness or lux controls.
+The lower of the schedule target (including its global intensity bounds) and
+the per-light cap is applied; a cap of 0 sends 0% brightness, and 100 restores the global schedule behavior.
+Fixture cards estimate lux from the configured Kelvin-dependent `maxLux` calibration, scaled by verified brightness,
+and provide a linked lux-target slider that converts the requested output back to the nearest supported brightness. Optional
 `maxLuxByModel` entries for `200x`, `200x-s`, and `150c` override the shared curve per fixture model. Dashboard
 fixture sliders keep native CCT limits for bi-color lights, while the 150c spans 1000-20000K and labels values
 outside its native 2500-7500K range as simulated before applying the corresponding camera-calibrated HSI color.
@@ -347,6 +351,12 @@ amaran-cli config --cct-min 2500 --cct-max 6000
 
 # Intensity bounds in percent (defaults 5–100)
 amaran-cli config --intensity-min 10 --intensity-max 80
+
+# Per-light circadian service caps, keyed by fixture key (BLE) or node ID (Desktop)
+amaran-cli config --circadian-service-max desk=25 front=40 back=15
+
+# Restore one light to the global schedule maximum
+amaran-cli config --circadian-service-max desk=100
 
 # Show the saved configuration
 amaran-cli config --show

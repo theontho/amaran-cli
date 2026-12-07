@@ -36,7 +36,11 @@ export async function serveBle(port = 2708, debug = false): Promise<void> {
       return value;
     },
     updateCircadianSettings: async (value) => {
-      await updateCircadianDashboardSettings(value, { loadConfig, saveConfig });
+      await updateCircadianDashboardSettings(value, {
+        loadConfig,
+        saveConfig,
+        fixtureKeys: config.lights.map((light) => light.key),
+      });
       circadianCache = undefined;
       const status = await getCircadianDashboardStatus({ loadConfig });
       circadianCache = { expiresAt: Date.now() + 30_000, value: status };

@@ -19,6 +19,7 @@ interface ConfigOptions {
   cctMax?: string;
   intensityMin?: string;
   intensityMax?: string;
+  circadianServiceMax?: string[];
   defaultCurve?: string;
   autoStartApp?: string;
   maxLux?: string;
@@ -45,6 +46,10 @@ export default function registerConfig(program: Command, deps: CommandDeps) {
     .option('--cct-max <kelvin>', 'Maximum CCT for auto-cct in Kelvin (default: 6500)')
     .option('--intensity-min <percent>', 'Minimum intensity for auto-cct in percent (default: 5)')
     .option('--intensity-max <percent>', 'Maximum intensity for auto-cct in percent (default: 100)')
+    .option(
+      '--circadian-service-max <key=percent...>',
+      'Per-light auto-cct intensity caps (0-100%; 100 removes the cap)'
+    )
     .option('--default-curve <curve>', CURVE_HELP_TEXT)
     .option(
       '--auto-start-app <boolean>',
@@ -77,6 +82,7 @@ function handleConfig(deps: CommandDeps) {
       options.cctMax !== undefined ||
       options.intensityMin !== undefined ||
       options.intensityMax !== undefined ||
+      options.circadianServiceMax !== undefined ||
       options.defaultCurve !== undefined ||
       options.autoStartApp !== undefined ||
       options.maxLux !== undefined ||
@@ -223,6 +229,19 @@ function handleConfig(deps: CommandDeps) {
       }
       config.intensityMax = clamp(p, 0, 100);
       changes.push(`Intensity maximum: ${config.intensityMax}%`);
+    }
+
+    if (options.circadianServiceMax !== undefined) {
+      const limits = { ...config.circadianMaxByLight };
+      for (const entry of options.circadianServiceMax) {
+        const match = /^([^=\s]+)=(.+)$/.exec(entry);
+        if (!match) throw new Error('Circadian service max must use key=percent, e.g. desk=25');
+        const percent = parseStrictInteger(match[2], 'Circadian service max');
+        if (percent < 0 || percent > 100) throw new Error('Circadian service max must be between 0 and 100');
+        limits[match[1]] = percent;
+        changes.push(`Circadian service max (${match[1]}): ${percent}%`);
+      }
+      config.circadianMaxByLight = limits;
     }
 
     // Handle default curve option

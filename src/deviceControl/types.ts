@@ -129,6 +129,7 @@ export interface Config {
   extendCctAboveNative?: boolean;
   intensityMin?: number;
   intensityMax?: number;
+  circadianMaxByLight?: Record<string, number>;
   autoStartApp?: boolean;
   maxLux?: number | Record<string, number>;
   weather?: boolean;

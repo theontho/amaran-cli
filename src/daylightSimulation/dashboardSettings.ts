@@ -27,6 +27,7 @@ const CircadianSettingsSchema = z
     extendCctAboveNative: z.boolean().optional(),
     intensityMin: z.number().min(0).max(100).optional(),
     intensityMax: z.number().min(0).max(100).optional(),
+    circadianMaxByLight: z.record(z.string().trim().min(1), z.number().int().min(0).max(100)).optional(),
   })
   .strict();
 
@@ -41,11 +42,19 @@ interface CircadianSettingsDeps {
   isServiceLoaded?: () => Promise<boolean>;
   runSystemctl?: (args: string[]) => Promise<void>;
   isSystemdTimerActive?: () => Promise<boolean>;
+  fixtureKeys?: string[];
 }
 
 export async function updateCircadianDashboardSettings(value: unknown, deps: CircadianSettingsDeps): Promise<void> {
   const update = CircadianSettingsSchema.parse(value);
-  const config: Record<string, unknown> = { ...(deps.loadConfig() ?? {}) };
+  const currentConfig = deps.loadConfig() ?? {};
+  const config: Record<string, unknown> = { ...currentConfig };
+  if (update.circadianMaxByLight !== undefined) {
+    for (const key of Object.keys(update.circadianMaxByLight)) {
+      if (deps.fixtureKeys && !deps.fixtureKeys.includes(key)) throw new Error(`Unknown circadian fixture: ${key}`);
+    }
+    config.circadianMaxByLight = { ...currentConfig.circadianMaxByLight, ...update.circadianMaxByLight };
+  }
   if (update.curve !== undefined) {
     const parsed = parseCurveType(update.curve);
     config.defaultCurve = CurveType[parsed];

@@ -1146,6 +1146,7 @@ describe('verified command execution', () => {
         extendCctAboveNative: true,
         intensityMin: 5,
         intensityMax: 25,
+        circadianMaxByLight: {},
       },
       current: {
         time: '2026-09-13T22:30:00.000Z',

@@ -76,6 +76,34 @@ describe('CLI config integration', () => {
     expect(config.bleApiKey).toBe('test-key');
   });
 
+  it('persists and merges per-light circadian caps independently of the global maximum', () => {
+    const first = runCli(
+      ['config', '--intensity-max', '50', '--circadian-service-max', 'desk=25', 'front=40'],
+      configDir
+    );
+    expect(first.status).toBe(0);
+    const next = runCli(['config', '--circadian-service-max', 'desk=0', 'back=12'], configDir);
+    expect(next.status).toBe(0);
+    expect(JSON.parse(readFileSync(configPath, 'utf8'))).toMatchObject({
+      intensityMax: 50,
+      circadianMaxByLight: { desk: 0, front: 40, back: 12 },
+    });
+  });
+
+  it.each([
+    'desk=101',
+    'desk=-1',
+    'desk=12.5',
+    'desk=25junk',
+    'desk',
+    '=25',
+  ])('rejects an invalid circadian cap without saving: %s', (value) => {
+    const proc = runCli(['config', '--circadian-service-max', value], configDir);
+    expect(proc.status).not.toBe(0);
+    expect(proc.stderr).toMatch(/Circadian service max/i);
+    expect(existsSync(configPath)).toBe(false);
+  });
+
   it('uses the configured BLE backend for commands without --backend', () => {
     mkdirSync(configDir, { recursive: true });
     writeFileSync(
