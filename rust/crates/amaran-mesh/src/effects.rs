@@ -167,7 +167,7 @@ pub fn effect_packet(options: &EffectOptions) -> Result<Packet> {
     let id = options.effect.id();
     let intensity = rounded(options.intensity, "intensity", 0.0, 1000.0)?;
     let frequency = rounded(options.frequency, "frequency", 1.0, 10.0)?;
-    let cct = js_round(number_in_range(options.cct, "CCT", 2500.0, 7500.0)? / 10.0) as u128;
+    let cct = js_round(number_in_range(options.cct, "CCT", 2300.0, 10000.0)? / 10.0) as u128;
     let gm = (js_round(number_in_range(options.gm, "G/M", -100.0, 100.0)? / 10.0) + 10.0) as u128;
     let speed = rounded(options.speed, "speed", 0.0, 10.0)?;
     let palette = rounded(options.palette, "palette", 0.0, 2.0)?;

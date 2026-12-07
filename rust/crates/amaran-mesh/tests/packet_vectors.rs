@@ -242,6 +242,34 @@ fn every_effect_uses_its_wire_id_and_round_trips() {
     }
 }
 
+/// The Ray 120c's native range (2300-10000K) fits the 10-bit effect CCT field,
+/// so an effect started on a Ray at either end keeps its Kelvin.
+#[test]
+fn effects_encode_the_widest_native_cct_range() {
+    for effect in Effect::ALL {
+        for kelvin in [2300.0, 10000.0] {
+            let p = effect_packet(&EffectOptions {
+                effect,
+                intensity: 20.0,
+                frequency: 1.0,
+                speed: 2.0,
+                trigger: Some(1.0),
+                cct: kelvin,
+                gm: 0.0,
+                palette: 0.0,
+                hue: None,
+                saturation: None,
+            })
+            .unwrap();
+            let state = decode_state(&p).unwrap().unwrap();
+            assert_eq!(state.effect, Some(effect));
+            if let Some(cct) = state.cct {
+                assert_eq!(f64::from(cct), kelvin, "{effect:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn hsi_effect_layout_does_not_overlap_cct() {
     let p = effect_packet(&EffectOptions {

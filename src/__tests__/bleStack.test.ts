@@ -262,6 +262,23 @@ describe('actual Amaran packet encoding', () => {
       ...(['lightning', 'faulty-bulb', 'pulsing', 'strobe', 'explosion'].includes(name) ? { trigger: 2 } : {}),
     });
   });
+  it.each([2300, 10000])('keeps a Ray 120c native CCT of %iK in every effect', (kelvin) => {
+    for (const effect of Object.keys(EFFECTS) as (keyof typeof EFFECTS)[]) {
+      const packet = effectPacket({
+        effect,
+        intensity: 20,
+        frequency: 1,
+        speed: 2,
+        trigger: 1,
+        cct: kelvin,
+        gm: 0,
+        palette: 0,
+      });
+      const state = decodeState(packet);
+      expect(state?.effect).toBe(effect);
+      if (state?.cct !== undefined) expect(state.cct).toBe(kelvin);
+    }
+  });
   it('encodes the separate HSI effect layout without CCT/G/M overlap', () => {
     const packet = effectPacket({
       effect: 'pulsing',
