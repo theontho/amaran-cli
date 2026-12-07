@@ -79,6 +79,9 @@ pub struct ProvisionOptions {
     pub template: String,
     /// Groups to subscribe instead of the template's.
     pub groups: Option<Vec<u16>>,
+    /// Unicast addresses used by other senders (such as the daemon's source
+    /// when provisioning from a second machine); never assigned to the light.
+    pub reserved: Vec<u16>,
     pub debug: bool,
 }
 
@@ -339,13 +342,16 @@ enum Stage {
 }
 
 /// Runs the PB-GATT exchange and returns the capabilities and Device Key.
-/// `persist` receives the Device Key before Provisioning Data is sent.
+/// `persist` receives the Device Key before Provisioning Data is sent, and a
+/// light with more than `elements` elements is refused before then.
+#[allow(clippy::too_many_arguments)]
 async fn run_provisioning(
     adapter: &dyn BleAdapter,
     id: &str,
     net_key: &[u8; 16],
     iv_index: u32,
     address: u16,
+    elements: u16,
     debug: bool,
     persist: &mut (dyn FnMut([u8; 16]) -> Result<()> + Send),
 ) -> std::result::Result<(ProvisioningCapabilities, [u8; 16]), (Stage, BleError)> {
@@ -384,6 +390,14 @@ async fn run_provisioning(
                 capabilities.output_oob_size,
                 capabilities.input_oob_size
             );
+            // The light takes one address per element; the checked range is `elements`.
+            if u16::from(capabilities.elements) > elements {
+                return Err(BleError::msg(format!(
+                    "The light has {} elements but only {elements} addresses from {address} were \
+                     checked as free; pass --address for a larger free range",
+                    capabilities.elements
+                )));
+            }
             link.send(&start).await?;
             let public_key = provisioner.public_key();
             link.send(&public_key).await?;
@@ -453,20 +467,29 @@ fn group_targets(plan: &TemplatePlan) -> Vec<MeshModel> {
         .collect()
 }
 
-fn next_address(config: &MeshConfig, elements: u16) -> Result<u16> {
+fn next_address(config: &MeshConfig, elements: u16, reserved: &[u16]) -> Result<u16> {
     let mut candidate = config
         .lights
         .iter()
         .map(|light| light.address + 2)
         .max()
         .unwrap_or(2);
-    while (candidate..candidate + elements).contains(&config.source) {
-        candidate += 1;
+    while let Some(taken) = reserved_in(config, reserved, candidate, elements) {
+        candidate = taken + 1;
     }
     if u32::from(candidate) + u32::from(elements) > 0x7fff {
         return Err(BleError::msg("No unicast address range is free"));
     }
     Ok(candidate)
+}
+
+/// The first source or reserved address inside `address..address + elements`.
+fn reserved_in(config: &MeshConfig, reserved: &[u16], address: u16, elements: u16) -> Option<u16> {
+    let range = u32::from(address)..u32::from(address) + u32::from(elements);
+    std::iter::once(config.source)
+        .chain(reserved.iter().copied())
+        .filter(|a| range.contains(&u32::from(*a)))
+        .min()
 }
 
 async fn configure(
@@ -625,8 +648,16 @@ pub async fn provision(
         .max()
         .unwrap_or(1);
     let address = match options.address {
-        Some(address) => address,
-        None => next_address(&config, elements)?,
+        Some(address) => {
+            if let Some(taken) = reserved_in(&config, &options.reserved, address, elements) {
+                return Err(BleError::msg(format!(
+                    "Address {taken} in {address}..{} is a sender's source address",
+                    u32::from(address) + u32::from(elements)
+                )));
+            }
+            address
+        }
+        None => next_address(&config, elements, &options.reserved)?,
     };
     let entry = |device_key: &str| MeshLight {
         key: options.key.clone(),
@@ -659,6 +690,7 @@ pub async fn provision(
         &net_key,
         iv_index,
         address,
+        elements,
         options.debug,
         &mut persist,
     )
@@ -697,7 +729,11 @@ pub async fn provision(
     eprintln!("Provisioned; Device Key saved to {}", mesh_file.display());
 
     let mut report = ProvisionReport {
-        light,
+        // The Device Key stays in mesh.json, out of printed output and logs.
+        light: MeshLight {
+            device_key: None,
+            ..light
+        },
         capabilities,
         iv_index,
         composition: None,
@@ -985,10 +1021,19 @@ mod tests {
             *saved.lock().unwrap() = true;
             Ok(())
         };
-        let result = run_provisioning(&adapter, "light-0", &[0x11; 16], 0, 12, false, &mut persist)
-            .await
-            .map(|(_, key)| key)
-            .map_err(|(stage, _)| stage);
+        let result = run_provisioning(
+            &adapter,
+            "light-0",
+            &[0x11; 16],
+            0,
+            12,
+            1,
+            false,
+            &mut persist,
+        )
+        .await
+        .map(|(_, key)| key)
+        .map_err(|(stage, _)| stage);
         assert_eq!(
             result.as_ref().ok(),
             persisted.as_ref().filter(|_| result.is_ok())
@@ -1066,5 +1111,24 @@ mod tests {
             ],
         };
         assert_eq!(group_targets(&plan), vec![model(NATIVE_GROUP_MODEL)]);
+    }
+
+    #[test]
+    fn allocation_skips_the_source_and_reserved_addresses() {
+        let mut config: MeshConfig = serde_json::from_value(serde_json::json!({
+            "netKey": "00".repeat(16), "appKey": "11".repeat(16),
+            "source": 100, "lights": [
+                { "key": "a", "name": "a", "mac": "", "address": 10, "model": "200x" }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(next_address(&config, 2, &[]).unwrap(), 12);
+        // The daemon (source 12) runs elsewhere: never hand out its address.
+        assert_eq!(next_address(&config, 2, &[12]).unwrap(), 13);
+        assert_eq!(next_address(&config, 2, &[13]).unwrap(), 14);
+        config.source = 12;
+        assert_eq!(next_address(&config, 2, &[14]).unwrap(), 15);
+        assert_eq!(reserved_in(&config, &[20], 19, 2), Some(20));
+        assert_eq!(reserved_in(&config, &[20], 21, 2), None);
     }
 }

@@ -134,6 +134,7 @@ pub async fn run(command: BleCommand) -> Result<()> {
                 address,
                 mac,
                 groups,
+                reserve,
                 dir,
                 debug,
             } => {
@@ -166,6 +167,7 @@ pub async fn run(command: BleCommand) -> Result<()> {
                         address,
                         template,
                         groups,
+                        reserved: reserve,
                         debug,
                     },
                 )

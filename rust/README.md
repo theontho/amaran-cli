@@ -114,7 +114,9 @@ to the daemon's `mesh.json` and restart the daemon.
 To provision from a second machine while the daemon keeps running, give that
 machine a copy of `mesh.json` with a different `source` address and its own
 `sequence.json`. Two senders must never share a source address and sequence
-counter.
+counter. Pass the daemon's source as `--reserve 32766` so the new light is
+never given it. `provision` refuses a light with more elements than the
+address range it checked, before the light joins the mesh.
 
 Supported models are `200x`, `200x-s`, `150c` and `ray-120c`. The Ray 120c is a
 colour fixture with a native range of 2300–10000K.

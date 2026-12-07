@@ -986,6 +986,10 @@ pub enum MeshCommand {
         /// Comma-separated group addresses (hex) to subscribe instead of the template's
         #[arg(long)]
         groups: Option<String>,
+        /// Comma-separated unicast addresses of other senders (e.g. the daemon's source)
+        /// that must not be assigned
+        #[arg(long, value_delimiter = ',')]
+        reserve: Vec<u16>,
         /// BLE state directory holding mesh.json and sequence.json
         #[arg(long)]
         dir: Option<String>,
