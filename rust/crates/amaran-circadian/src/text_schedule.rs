@@ -112,10 +112,10 @@ pub fn format_title(key: &str) -> String {
 
 fn special_styling(time: Timestamp, schedule: &Schedule) -> (Color, &'static str) {
     for (key, marker) in SPECIAL_TIMES {
-        if let Some(t) = schedule.times.ms(key) {
-            if (time.as_millisecond() - t).abs() < 30_000 {
-                return (special_color(key), marker);
-            }
+        if let Some(t) = schedule.times.ms(key)
+            && (time.as_millisecond() - t).abs() < 30_000
+        {
+            return (special_color(key), marker);
         }
     }
     (Color::White, "")

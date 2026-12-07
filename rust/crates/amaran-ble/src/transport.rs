@@ -266,13 +266,13 @@ impl Inner {
             } else {
                 let abort = {
                     let mut st = self.state.lock().unwrap();
-                    let now = now_ms();
-                    if st.reset_required || now < st.next_retry_at {
+                    let remaining = retry_remaining(st.next_retry_at);
+                    if st.reset_required || remaining > 0 {
                         return Err(BleError::unavailable(
                             st.last_error
                                 .clone()
                                 .unwrap_or_else(|| "Bluetooth is offline".into()),
-                            (st.next_retry_at - now).max(0) as u64,
+                            remaining as u64,
                         ));
                     }
                     let abort = Signal::new();
@@ -304,17 +304,17 @@ impl Inner {
                 Ok(())
             }
             Err(error) => {
-                if let BleError::Deadline { label } = &error {
-                    if NATIVE_LABELS.contains(&label.as_str()) {
-                        st.native_failures += 1;
-                        if st.native_failures >= 3 {
-                            st.reset_required = true;
-                        }
+                if let BleError::Deadline { label } = &error
+                    && NATIVE_LABELS.contains(&label.as_str())
+                {
+                    st.native_failures += 1;
+                    if st.native_failures >= 3 {
+                        st.reset_required = true;
                     }
                 }
                 let message = error.to_string();
                 st.last_error = Some(message.clone());
-                let wait = 30_000u64.min(5000 * 2u64.pow(st.failures.min(3)));
+                let wait = (MAX_RETRY_MS as u64).min(5000 * 2u64.pow(st.failures.min(3)));
                 st.failures += 1;
                 st.next_retry_at = now_ms() + wait as i64;
                 eprintln!("BLE offline; retrying in {}s: {message}", wait / 1000);
@@ -834,10 +834,10 @@ impl Inner {
     ) {
         {
             let mut st = self.state.lock().unwrap();
-            if let Some(&(iv, last)) = st.received.get(&message.source) {
-                if message.iv < iv || (message.iv == iv && sequence <= last) {
-                    return;
-                }
+            if let Some(&(iv, last)) = st.received.get(&message.source)
+                && (message.iv < iv || (message.iv == iv && sequence <= last))
+            {
+                return;
             }
             st.received.insert(message.source, (message.iv, sequence));
         }
@@ -874,38 +874,38 @@ impl Inner {
             abort.abort_with(BleError::unavailable("BLE connection cancelled", 0));
         }
         self.emit(Event::Lost);
-        if let Some(peripheral) = peripheral {
-            if peripheral.state() != PeripheralState::Disconnected {
-                let result = async {
-                    if peripheral.state() == PeripheralState::Connecting {
-                        peripheral.cancel_connect();
-                        if let Some(pending) = pending {
-                            deadline(
-                                async {
-                                    if let Err(error) = pending.await {
-                                        eprintln!("BLE connection cancelled: {error}");
-                                    }
-                                    Ok(())
-                                },
-                                3000,
-                                "BLE connect cancellation",
-                            )
-                            .await?;
-                        }
-                        sleep(200, None).await?;
+        if let Some(peripheral) = peripheral
+            && peripheral.state() != PeripheralState::Disconnected
+        {
+            let result = async {
+                if peripheral.state() == PeripheralState::Connecting {
+                    peripheral.cancel_connect();
+                    if let Some(pending) = pending {
+                        deadline(
+                            async {
+                                if let Err(error) = pending.await {
+                                    eprintln!("BLE connection cancelled: {error}");
+                                }
+                                Ok(())
+                            },
+                            3000,
+                            "BLE connect cancellation",
+                        )
+                        .await?;
                     }
-                    if peripheral.state() != PeripheralState::Disconnected {
-                        deadline(peripheral.disconnect(), 3000, "BLE disconnect").await?;
-                    }
-                    Ok::<(), BleError>(())
+                    sleep(200, None).await?;
                 }
-                .await;
-                if let Err(error) = result {
-                    eprintln!("{error}");
-                    let mut st = self.state.lock().unwrap();
-                    st.last_error = Some(error.to_string());
-                    st.reset_required = true;
+                if peripheral.state() != PeripheralState::Disconnected {
+                    deadline(peripheral.disconnect(), 3000, "BLE disconnect").await?;
                 }
+                Ok::<(), BleError>(())
+            }
+            .await;
+            if let Err(error) = result {
+                eprintln!("{error}");
+                let mut st = self.state.lock().unwrap();
+                st.last_error = Some(error.to_string());
+                st.reset_required = true;
             }
         }
         let mut st = self.state.lock().unwrap();
@@ -913,6 +913,16 @@ impl Inner {
         st.peripheral = None;
         st.segments.clear();
     }
+}
+
+/// The longest reconnect backoff.
+pub const MAX_RETRY_MS: i64 = 30_000;
+
+/// Milliseconds until `next_retry_at` (an epoch time, as the API reports it),
+/// capped at the longest backoff so a backward system-clock step cannot stall
+/// reconnection.
+pub fn retry_remaining(next_retry_at: i64) -> i64 {
+    (next_retry_at - now_ms()).clamp(0, MAX_RETRY_MS)
 }
 
 pub(crate) fn hex(data: &[u8]) -> String {
@@ -967,5 +977,19 @@ impl std::fmt::Debug for MeshTransport {
         f.debug_struct("MeshTransport")
             .field("status", &self.status())
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn a_backward_clock_step_cannot_stretch_the_backoff() {
+        assert_eq!(retry_remaining(0), 0);
+        let remaining = retry_remaining(now_ms() + 5000);
+        assert!((4900..=5000).contains(&remaining), "{remaining}");
+        // A deadline an hour away can only come from a clock step.
+        assert_eq!(retry_remaining(now_ms() + 3_600_000), MAX_RETRY_MS);
     }
 }

@@ -188,11 +188,13 @@ pub fn parse_subscriptions(model: &MeshModel, response: &[u8]) -> Result<Vec<u16
             "Subscription read failed with mesh status {code}"
         )));
     }
-    if (response.len() - start) % 2 != 0 {
+    if !(response.len() - start).is_multiple_of(2) {
         return Err(Error::invalid("Truncated subscription addresses"));
     }
     Ok(response[start..]
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
         .collect())
 }

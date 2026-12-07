@@ -30,15 +30,17 @@ pub fn automatic_cct_for_device(
             js::max(minimum.unwrap_or(target), target),
         );
     }
-    if let Some(min) = minimum {
-        if target < min && settings.extend_cct_below_native == Some(false) {
-            return min;
-        }
+    if let Some(min) = minimum
+        && target < min
+        && settings.extend_cct_below_native == Some(false)
+    {
+        return min;
     }
-    if let Some(max) = maximum {
-        if target > max && settings.extend_cct_above_native == Some(false) {
-            return max;
-        }
+    if let Some(max) = maximum
+        && target > max
+        && settings.extend_cct_above_native == Some(false)
+    {
+        return max;
     }
     target
 }

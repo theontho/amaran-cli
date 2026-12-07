@@ -69,10 +69,10 @@ impl MediaSource {
             }
             _ => {}
         }
-        if let Some(region) = self.region() {
-            if region.width == 0 || region.height == 0 {
-                issues.push("Media region width and height must be positive".to_owned());
-            }
+        if let Some(region) = self.region()
+            && (region.width == 0 || region.height == 0)
+        {
+            issues.push("Media region width and height must be positive".to_owned());
         }
         if issues.is_empty() {
             Ok(())
@@ -117,10 +117,10 @@ impl MediaSample {
             return Err(invalid());
         }
         let sample: MediaSample = serde_json::from_value(value.clone()).map_err(|_| invalid())?;
-        if let MediaSample::Audio { rms } = sample {
-            if !(0.0..=1.0).contains(&rms) {
-                return Err(invalid());
-            }
+        if let MediaSample::Audio { rms } = sample
+            && !(0.0..=1.0).contains(&rms)
+        {
+            return Err(invalid());
         }
         Ok(sample)
     }
@@ -132,11 +132,11 @@ impl MediaSample {
 
 /// RMS of a mono little-endian `f32` PCM frame, capped at 1.
 pub fn decode_audio(data: &[u8]) -> Result<MediaSample> {
-    if data.is_empty() || data.len() % 4 != 0 {
+    if data.is_empty() || !data.len().is_multiple_of(4) {
         return Err(Error::invalid("Invalid PCM frame"));
     }
     let mut squares = 0.0f64;
-    for chunk in data.chunks_exact(4) {
+    for chunk in data.as_chunks::<4>().0 {
         let value = f64::from(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
         if !value.is_finite() {
             return Err(Error::invalid("Nonfinite audio sample"));
@@ -149,7 +149,7 @@ pub fn decode_audio(data: &[u8]) -> Result<MediaSample> {
 
 /// Average color of an `rgb24` frame.
 pub fn decode_image(data: &[u8]) -> Result<MediaSample> {
-    if data.is_empty() || data.len() % 3 != 0 {
+    if data.is_empty() || !data.len().is_multiple_of(3) {
         return Err(Error::invalid("Invalid RGB frame"));
     }
     let mut sums = [0u64; 3];
@@ -186,14 +186,12 @@ pub fn media_command(
         region: Some(region),
         ..
     } = source
+        && (u64::from(region.x) + u64::from(region.width) > 1280
+            || u64::from(region.y) + u64::from(region.height) > 720)
     {
-        if u64::from(region.x) + u64::from(region.width) > 1280
-            || u64::from(region.y) + u64::from(region.height) > 720
-        {
-            return Err(Error::invalid(
-                "Camera crop is outside the 1280x720 capture",
-            ));
-        }
+        return Err(Error::invalid(
+            "Camera crop is outside the 1280x720 capture",
+        ));
     }
     let audio = source.is_audio();
     let mut args: Vec<String> = [

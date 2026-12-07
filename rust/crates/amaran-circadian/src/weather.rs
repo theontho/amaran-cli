@@ -469,13 +469,13 @@ pub async fn get_weather_data<H: HttpClient>(
         }
         Err(err) => {
             log::debug!("Weather API failed: {err}");
-            if let Ok(Some(cache)) = read_cache(&ctx.paths) {
-                if same_location(&cache, lat, lon) {
-                    log::debug!("API failed, using expired cache for same location");
-                    let mut forecast = weather_for_time(&cache.data, date_ms, &ctx.time_zone);
-                    forecast.raw = Some(cache.data);
-                    return forecast;
-                }
+            if let Ok(Some(cache)) = read_cache(&ctx.paths)
+                && same_location(&cache, lat, lon)
+            {
+                log::debug!("API failed, using expired cache for same location");
+                let mut forecast = weather_for_time(&cache.data, date_ms, &ctx.time_zone);
+                forecast.raw = Some(cache.data);
+                return forecast;
             }
             WeatherData::fallback()
         }
