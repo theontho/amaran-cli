@@ -136,7 +136,7 @@ pub fn decode_audio(data: &[u8]) -> Result<MediaSample> {
         return Err(Error::invalid("Invalid PCM frame"));
     }
     let mut squares = 0.0f64;
-    for chunk in data.chunks_exact(4) {
+    for chunk in data.as_chunks::<4>().0 {
         let value = f64::from(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
         if !value.is_finite() {
             return Err(Error::invalid("Nonfinite audio sample"));

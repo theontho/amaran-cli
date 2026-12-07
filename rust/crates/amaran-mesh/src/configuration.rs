@@ -192,7 +192,9 @@ pub fn parse_subscriptions(model: &MeshModel, response: &[u8]) -> Result<Vec<u16
         return Err(Error::invalid("Truncated subscription addresses"));
     }
     Ok(response[start..]
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
         .collect())
 }

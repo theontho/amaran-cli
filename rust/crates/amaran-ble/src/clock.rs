@@ -1,9 +1,10 @@
 //! Time, cancellation and deadline helpers (ports of `async.ts` and the
 //! `AbortSignal`/`setTimeout` patterns used throughout the TypeScript daemon).
 //!
-//! [`now_ms`] is the system wall clock plus any virtual advance of Tokio's
-//! clock, so tests running with a paused clock see backoff and override expiry
-//! move exactly like `Date.now()` under Vitest fake timers.
+//! [`now_ms`] is wall-clock milliseconds that advance with Tokio's clock, so
+//! tests running with a paused clock see backoff and override expiry move
+//! exactly like `Date.now()` under Vitest fake timers. It follows steps of the
+//! system clock (NTP corrections) larger than a second.
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -13,26 +14,51 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{BleError, Result};
 
-/// Milliseconds since the Unix epoch.
-///
-/// This reads the system wall clock on every call, so NTP corrections are
-/// honoured and persisted expiries stay comparable with `Date.now()` in the
-/// Node.js daemon. Tokio's clock only contributes its offset from real time:
-/// zero normally, and the virtual advance when a test pauses the clock, so
-/// backoff and override expiry move like `Date.now()` under fake timers.
-pub fn now_ms() -> i64 {
-    let wall = SystemTime::now()
+/// How far the system clock may disagree with the anchor before it is taken
+/// as a clock step (an NTP correction) and the anchor moves to follow it.
+const STEP_MS: i64 = 1000;
+
+fn system_ms() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_millis() as i64;
-    let virtual_now = tokio::time::Instant::now().into_std();
-    let real_now = std::time::Instant::now();
-    let offset = if virtual_now >= real_now {
-        virtual_now.duration_since(real_now).as_millis() as i64
+        .as_millis() as i64
+}
+
+/// The anchor after observing `wall` when the anchored clock expected
+/// `expected`: unchanged for sub-second drift, moved by a clock step.
+fn reanchor(anchor: i64, expected: i64, wall: i64) -> i64 {
+    let step = wall - expected;
+    if step.abs() > STEP_MS {
+        anchor + step
     } else {
-        -(real_now.duration_since(virtual_now).as_millis() as i64)
-    };
-    wall + offset
+        anchor
+    }
+}
+
+/// Milliseconds since the Unix epoch.
+///
+/// Elapsed time comes from a monotonic anchor, so it is steady between calls
+/// and advances with Tokio's clock (tests with a paused clock see backoff and
+/// override expiry move like `Date.now()` under fake timers). Every call also
+/// compares the anchor with the system clock and follows a step of more than
+/// a second, so NTP corrections reach persisted hold expiries.
+pub fn now_ms() -> i64 {
+    static BASE: Mutex<Option<(i64, std::time::Instant)>> = Mutex::new(None);
+    let mut base = BASE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (anchor, start) = *base.get_or_insert_with(|| (system_ms(), std::time::Instant::now()));
+    let real_elapsed = std::time::Instant::now()
+        .saturating_duration_since(start)
+        .as_millis() as i64;
+    let anchor = reanchor(anchor, anchor + real_elapsed, system_ms());
+    *base = Some((anchor, start));
+    let elapsed = tokio::time::Instant::now()
+        .into_std()
+        .saturating_duration_since(start)
+        .as_millis() as i64;
+    anchor + elapsed
 }
 
 /// The ISO timestamp of [`now_ms`], like `new Date().toISOString()`.
@@ -196,13 +222,6 @@ pub async fn deadline<T>(
 mod wall_clock_tests {
     use super::*;
 
-    fn system_ms() -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64
-    }
-
     #[tokio::test]
     async fn follows_the_system_clock_on_every_call() {
         // Not cached from the first call, so NTP corrections apply at once.
@@ -211,12 +230,21 @@ mod wall_clock_tests {
         assert!((now_ms() - system_ms()).abs() < 50);
     }
 
+    #[test]
+    fn follows_clock_steps_but_not_sub_second_drift() {
+        assert_eq!(reanchor(1_000, 5_000, 5_400), 1_000);
+        assert_eq!(reanchor(1_000, 5_000, 4_100), 1_000);
+        // NTP steps the clock forward by an hour, then back by 30 s.
+        assert_eq!(reanchor(1_000, 5_000, 3_605_000), 3_601_000);
+        assert_eq!(reanchor(1_000, 5_000, -25_000), -29_000);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn advances_with_a_paused_tokio_clock() {
         let start = now_ms();
         tokio::time::advance(Duration::from_secs(1800)).await;
         let advanced = now_ms() - start;
-        // Whole-millisecond rounding of the real-time drift can cost a millisecond.
-        assert!((1_799_900..1_800_200).contains(&advanced), "{advanced}");
+        // Both readings are floored to whole milliseconds.
+        assert!((1_799_999..=1_800_000).contains(&advanced), "{advanced}");
     }
 }

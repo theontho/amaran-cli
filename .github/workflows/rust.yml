@@ -27,7 +27,8 @@ jobs:
     - name: Install D-Bus headers (BlueZ backend)
       if: runner.os == 'Linux'
       run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
-    - uses: dtolnay/rust-toolchain@stable
+    # Pinned so new lints in a later stable cannot break unrelated PRs; bump deliberately.
+    - uses: dtolnay/rust-toolchain@1.100
       with:
         components: rustfmt, clippy
     - uses: Swatinem/rust-cache@v2
@@ -52,7 +53,7 @@ jobs:
     - uses: actions/checkout@v4
     - name: Install D-Bus headers (BlueZ backend)
       run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
-    - uses: dtolnay/rust-toolchain@1.88
+    - uses: dtolnay/rust-toolchain@1.89
     - uses: Swatinem/rust-cache@v2
       with:
         workspaces: rust
