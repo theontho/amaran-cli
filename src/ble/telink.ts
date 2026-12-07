@@ -31,7 +31,7 @@ export const brightnessPacket = (intensity: number): Buffer => packet(0x8f, inte
 
 export function cctPacket(kelvin: number, intensity: number, gm = 0): Buffer {
   // These fixtures use 10-K units, not raw kelvin or the SDK's extended-CCT flag.
-  const cct = Math.round(numberInRange(kelvin, 'CCT', 2500, 7500) / 10);
+  const cct = Math.round(numberInRange(kelvin, 'CCT', 2300, 10000) / 10);
   const tint = Math.round(numberInRange(gm, 'G/M', -100, 100) / 10) + 10;
   return packet(0x82, intensityBits(intensity) | (BigInt(cct) << 52n) | (BigInt(tint) << 45n));
 }

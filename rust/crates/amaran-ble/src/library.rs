@@ -220,7 +220,7 @@ pub fn validate_saved_state(state: &FixtureState) -> Result<()> {
     if state.intensity > 1000 {
         return invalid("intensity");
     }
-    if state.cct.is_some_and(|cct| !(2500..=7500).contains(&cct)) {
+    if state.cct.is_some_and(|cct| !(2300..=10000).contains(&cct)) {
         return invalid("cct");
     }
     if state.gm.is_some_and(|gm| !(-100..=100).contains(&gm)) {
