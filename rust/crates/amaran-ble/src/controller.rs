@@ -32,7 +32,7 @@ use amaran_mesh::util::js_round;
 use amaran_mesh::{FanMode, FanState, FixtureState, MeshConfig, MeshLight, Mode};
 
 use crate::SharedConfig;
-use crate::clock::{Signal, check, now_ms, sleep};
+use crate::clock::{Signal, check, monotonic_ms, now_ms, sleep};
 use crate::error::{BleError, Result};
 use crate::library::{LightingGroup, LocalLibrary, validate_fan_setting};
 use crate::link::{MeshLink, UnprovisionedDevice};
@@ -507,20 +507,20 @@ impl VerifiedController {
             return Err(BleError::msg("BLE daemon is stopping"));
         }
         if let Some(status) = inner.link.connection_status() {
-            let now = now_ms();
-            if status.reset_required || now < status.next_retry_at {
+            let remaining = crate::transport::retry_remaining(status.next_retry_at);
+            if status.reset_required || remaining > 0 {
                 return Err(BleError::unavailable(
                     status
                         .last_error
                         .unwrap_or_else(|| "Bluetooth is offline".into()),
-                    (status.next_retry_at - now).max(0) as u64,
+                    remaining as u64,
                 ));
             }
         }
         if inner.queued.load(Ordering::SeqCst) >= QUEUE_LIMIT {
             return Err(BleError::msg("BLE command queue is full"));
         }
-        let expires = now_ms() + QUEUE_EXPIRY_MS;
+        let expires = monotonic_ms() + QUEUE_EXPIRY_MS;
         let epoch = inner.epoch.load(Ordering::SeqCst);
         inner.queued.fetch_add(1, Ordering::SeqCst);
         let slot = QueueSlot(inner.clone());
@@ -528,7 +528,7 @@ impl VerifiedController {
         let task = tokio::spawn(async move {
             let _slot = slot;
             let _turn = this.inner.queue.lock().await;
-            if this.inner.stopping.load(Ordering::SeqCst) || now_ms() > expires {
+            if this.inner.stopping.load(Ordering::SeqCst) || monotonic_ms() > expires {
                 return Err(BleError::msg("BLE command expired before execution"));
             }
             if epoch != this.inner.epoch.load(Ordering::SeqCst) {
@@ -1458,12 +1458,12 @@ impl VerifiedController {
             }
             let steps = (duration / 500.0).ceil() as u32;
             this.hold(&keys, 30.0, false, true)?;
-            let start = now_ms();
+            let start = monotonic_ms();
             let run = async {
                 let mut states = States::new();
                 for step in 1..=steps {
                     let at = start as f64 + duration * f64::from(step) / f64::from(steps);
-                    sleep((at - now_ms() as f64).max(0.0) as u64, signal).await?;
+                    sleep((at - monotonic_ms() as f64).max(0.0) as u64, signal).await?;
                     for (light, state) in &starts {
                         check(signal)?;
                         let from = f64::from(state.intensity);
@@ -1664,11 +1664,11 @@ impl VerifiedController {
             }
         }
         let steps = (duration / 500.0).ceil() as u32;
-        let start = now_ms();
+        let start = monotonic_ms();
         let run = async {
             for step in 1..=steps {
                 let at = start as f64 + duration * f64::from(step) / f64::from(steps);
-                sleep((at - now_ms() as f64).max(0.0) as u64, signal).await?;
+                sleep((at - monotonic_ms() as f64).max(0.0) as u64, signal).await?;
                 for light in &lights {
                     check(signal)?;
                     let frame = interpolate_state(

@@ -23,7 +23,7 @@ use amaran_mesh::programs::{Program, ProgramKind, Targets};
 use amaran_mesh::util::js_round;
 use amaran_mesh::{FixtureState, Mode};
 
-use crate::clock::{Signal, iso_now, now_ms, sleep};
+use crate::clock::{Signal, iso_now, monotonic_ms, now_ms, sleep};
 use crate::controller::{Args, VerifiedController};
 use crate::error::{BleError, Result};
 
@@ -371,14 +371,14 @@ async fn run(controller: &VerifiedController, job: &Arc<Job>) {
             .await?;
         held = true;
         job.set_state(ProgramState::Running);
-        let started = now_ms();
+        let started = monotonic_ms();
         if program.kind == ProgramKind::Timeline {
             for step in program.steps.as_deref().unwrap_or_default() {
-                let wait = started as f64 + step.at * 1000.0 - now_ms() as f64;
+                let wait = started as f64 + step.at * 1000.0 - monotonic_ms() as f64;
                 sleep(wait.max(0.0) as u64, Some(cancel)).await?;
                 command(controller, job, step.action.as_str(), step.args.clone()).await?;
             }
-            let wait = started as f64 + program.duration * 1000.0 - now_ms() as f64;
+            let wait = started as f64 + program.duration * 1000.0 - monotonic_ms() as f64;
             sleep(wait.max(0.0) as u64, Some(cancel)).await?;
         } else {
             run_media(controller, job).await?;
@@ -478,7 +478,7 @@ async fn run_media(controller: &VerifiedController, job: &Arc<Job>) -> Result<()
             let started = match media_started {
                 Some(started) => started,
                 None => {
-                    let started = now_ms();
+                    let started = monotonic_ms();
                     media_started = Some(started);
                     timer.abort();
                     let signal = source_signal.clone();
@@ -492,10 +492,10 @@ async fn run_media(controller: &VerifiedController, job: &Arc<Job>) -> Result<()
                     started
                 }
             };
-            if now_ms() as f64 >= started as f64 + program.duration * 1000.0 {
+            if monotonic_ms() as f64 >= started as f64 + program.duration * 1000.0 {
                 break;
             }
-            sleep((next - now_ms()).max(0) as u64, Some(cancel)).await?;
+            sleep((next - monotonic_ms()).max(0) as u64, Some(cancel)).await?;
             job.status.lock().unwrap().last_sample = Some(sample);
             match sample {
                 MediaSample::Audio { rms } => {
@@ -513,7 +513,7 @@ async fn run_media(controller: &VerifiedController, job: &Arc<Job>) -> Result<()
                     }
                 }
             }
-            next = now_ms() + 500;
+            next = monotonic_ms() + 500;
         }
         Ok(())
     }

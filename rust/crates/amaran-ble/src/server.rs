@@ -29,7 +29,7 @@ use amaran_mesh::telink::{parse_fan_mode_value, validate_fan_rpm};
 use amaran_mesh::{FanMode, FixtureState};
 
 use crate::circadian::CircadianService;
-use crate::clock::{Signal, deadline, iso_now, now_ms};
+use crate::clock::{Signal, deadline, iso_now};
 use crate::controller::{Args, NativeAction, VerifiedController};
 use crate::dashboard::{
     DASHBOARD_CSS, DASHBOARD_FAVICON, DASHBOARD_HTML, DASHBOARD_JS, DashboardStatus,
@@ -165,7 +165,7 @@ impl BleServer {
                     .link()
                     .connection_status()
                     .map_or(0, |status| status.next_retry_at);
-                let wait = 10_000.max(next_retry - now_ms()) as u64;
+                let wait = 10_000.max(crate::transport::retry_remaining(next_retry)) as u64;
                 tokio::select! {
                     () = tokio::time::sleep(Duration::from_millis(wait)) => {}
                     () = state.monitor_stop.notified() => break,

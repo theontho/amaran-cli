@@ -61,6 +61,18 @@ pub fn now_ms() -> i64 {
     anchor + elapsed
 }
 
+/// Milliseconds on a monotonic clock that advances with Tokio's clock. Use it
+/// for durations and pacing (fades, timelines, queue expiry), never for
+/// timestamps: unlike [`now_ms`] it ignores system-clock steps.
+pub fn monotonic_ms() -> i64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = *START.get_or_init(std::time::Instant::now);
+    tokio::time::Instant::now()
+        .into_std()
+        .saturating_duration_since(start)
+        .as_millis() as i64
+}
+
 /// The ISO timestamp of [`now_ms`], like `new Date().toISOString()`.
 pub fn iso_now() -> String {
     amaran_mesh::util::iso_from_millis(now_ms())
@@ -228,6 +240,13 @@ mod wall_clock_tests {
         let _ = now_ms();
         std::thread::sleep(Duration::from_millis(20));
         assert!((now_ms() - system_ms()).abs() < 50);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn monotonic_time_advances_with_a_paused_tokio_clock() {
+        let start = monotonic_ms();
+        tokio::time::advance(Duration::from_millis(2500)).await;
+        assert!((2499..=2500).contains(&(monotonic_ms() - start)));
     }
 
     #[test]
