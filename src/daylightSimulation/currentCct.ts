@@ -1,5 +1,11 @@
 import { CurveType, calculateCCT, parseCurveType } from './cctUtil.js';
-import { CCT_DEFAULTS, DEFAULT_CURVE, DEFAULT_CURVE_TYPE, VALIDATION_RANGES } from './constants.js';
+import {
+  CCT_DEFAULTS,
+  DEFAULT_CURVE,
+  DEFAULT_CURVE_TYPE,
+  EXTERNAL_FETCH_TIMEOUT_MS,
+  VALIDATION_RANGES,
+} from './constants.js';
 import { getLocationFromIP, type Location } from './geoipUtil.js';
 import { interpolateMaxLux, parseMaxLuxMap } from './mathUtil.js';
 import { parseCloudCover, parseStrictNumber } from './parseUtils.js';
@@ -304,7 +310,7 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 async function fetchJson(url: string): Promise<unknown> {
-  const response = await fetch(url);
+  const response = await fetch(url, { signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS) });
   const body = await response.text();
   if (!response.ok) {
     throw new Error(`HTTP ${response.status} ${response.statusText} while fetching ${url}`);

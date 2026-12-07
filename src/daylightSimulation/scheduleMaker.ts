@@ -1,4 +1,9 @@
-import { ALL_CURVE_TYPES_ORDERED, DEFAULT_CURVE_TYPE, SPECIAL_TIME_CONFIG } from './constants.js';
+import {
+  ALL_CURVE_TYPES_ORDERED,
+  DEFAULT_CURVE_TYPE,
+  EXTERNAL_FETCH_TIMEOUT_MS,
+  SPECIAL_TIME_CONFIG,
+} from './constants.js';
 import { parseCloudCover } from './parseUtils.js';
 import type { CCTResult, CircadianConfig } from './types.js';
 
@@ -79,7 +84,9 @@ export class ScheduleMaker {
 
     if (lat === undefined || lon === undefined) {
       try {
-        const res = await fetch('https://api.ipify.org?format=json');
+        const res = await fetch('https://api.ipify.org?format=json', {
+          signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS),
+        });
         const data = await res.json();
         const location = getLocationFromIP(data.ip);
         if (!location || !location.ll) throw new Error('Could not determine location');

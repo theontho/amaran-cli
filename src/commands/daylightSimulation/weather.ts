@@ -1,5 +1,6 @@
 import chalk from 'chalk';
 import type { Command } from 'commander';
+import { EXTERNAL_FETCH_TIMEOUT_MS } from '../../daylightSimulation/constants.js';
 import type { CommandDeps } from '../../deviceControl/types.js';
 import { parseStrictNumber } from '../parseUtils.js';
 
@@ -64,7 +65,9 @@ function handleWeather(deps: CommandDeps) {
       let ip = options.ip;
       if (!ip) {
         try {
-          const res = await fetch('https://api.ipify.org?format=json');
+          const res = await fetch('https://api.ipify.org?format=json', {
+            signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS),
+          });
           const data = await res.json();
           ip = data.ip;
         } catch (_err) {

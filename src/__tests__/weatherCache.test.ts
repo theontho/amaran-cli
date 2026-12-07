@@ -53,6 +53,23 @@ describe('weather cache', () => {
     expect(weather.cloudCover).toBeGreaterThan(0);
   });
 
+  it('gives up on a weather service that accepts the connection but never answers', async () => {
+    const fetch = vi.fn(
+      (_url: string, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+        })
+    );
+    vi.stubGlobal('fetch', fetch);
+
+    const started = Date.now();
+    const weather = await getWeatherData(37.8, -122.4, new Date(), false, 50);
+
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(fetch.mock.calls[0][1]?.signal).toBeInstanceOf(AbortSignal);
+    expect(weather).toMatchObject({ cloudCover: 0, precipitation: 'none' });
+  });
+
   it('still reads a cache written by older versions to the home directory', async () => {
     writeFileSync(
       path.join(process.env.HOME as string, '.amaran-cli-weather.json'),

@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
 import { getConfigDir } from '../config.js';
+import { EXTERNAL_FETCH_TIMEOUT_MS } from './constants.js';
 import type { WeatherOptions } from './types.js';
 
 /** Writable for sandboxed services (ProtectHome=read-only plus ReadWritePaths for the config directory). */
@@ -159,7 +160,8 @@ export async function getWeatherData(
   lat: number,
   lon: number,
   date: Date = new Date(),
-  debug = false
+  debug = false,
+  timeoutMs = EXTERNAL_FETCH_TIMEOUT_MS
 ): Promise<
   WeatherOptions & {
     raw?: WttrResponse;
@@ -215,6 +217,7 @@ export async function getWeatherData(
     if (debug) console.log(`Fetching weather from wttr.in for ${lat},${lon}...`);
     const response = await fetch(`https://wttr.in/${lat},${lon}?format=j1`, {
       headers: { 'User-Agent': 'amaran-cli' },
+      signal: AbortSignal.timeout(timeoutMs),
     });
 
     if (!response.ok) {

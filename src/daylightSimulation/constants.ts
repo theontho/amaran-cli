@@ -68,3 +68,9 @@ export const ERROR_MESSAGES = {
 } as const;
 
 export const CURVE_HELP_TEXT = `Curve type (${VALID_CURVES_LIST})`;
+
+/**
+ * Upper bound for each request to an external service (weather, public IP, sunrise data). Without it a service that
+ * accepts the connection but never answers hangs the per-minute circadian run until systemd/launchd kills it.
+ */
+export const EXTERNAL_FETCH_TIMEOUT_MS = 10_000;
