@@ -77,7 +77,17 @@ export async function updateCircadianDashboardSettings(value: unknown, deps: Cir
   if ((typeof config.latitude === 'number') !== (typeof config.longitude === 'number')) {
     throw new Error('Latitude and longitude must both be set or both be automatic');
   }
+  const daemon = currentConfig.circadianDaemon;
+  if (daemon) {
+    // The BLE daemon runs the loop: keep its on/off and interval in the config, which it re-reads every run.
+    config.circadianDaemon = {
+      ...daemon,
+      ...(update.enabled !== undefined ? { enabled: update.enabled } : {}),
+      ...(update.intervalSeconds !== undefined ? { intervalSeconds: update.intervalSeconds } : {}),
+    };
+  }
   deps.saveConfig(ConfigSchema.parse(config));
+  if (daemon) return;
 
   const homeDir = deps.homeDir ?? homedir();
   const platform = deps.platform ?? process.platform;

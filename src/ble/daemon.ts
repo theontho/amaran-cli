@@ -2,6 +2,7 @@ import path from 'node:path';
 import { loadConfig, saveConfig } from '../config.js';
 import { updateCircadianDashboardSettings } from '../daylightSimulation/dashboardSettings.js';
 import { getCircadianDashboardStatus } from '../daylightSimulation/dashboardStatus.js';
+import { CircadianScheduler } from './circadianScheduler.js';
 import { VerifiedController } from './controller.js';
 import { MeshCrypto } from './crypto.js';
 import { DashboardStore } from './dashboard.js';
@@ -22,6 +23,8 @@ export async function serveBle(port = 2708, debug = false): Promise<void> {
     config.lights.map((light) => light.key)
   );
   const controller = new VerifiedController(config, link, library);
+  const circadian = new CircadianScheduler({ controller, lights: config.lights, loadConfig });
+  const circadianStatusDeps = { loadConfig, daemonCircadian: () => circadian.state() };
   let circadianCache: { expiresAt: number; value: Awaited<ReturnType<typeof getCircadianDashboardStatus>> } | undefined;
   const server = createBleServer(controller, library, {
     monitor: true,
@@ -31,7 +34,7 @@ export async function serveBle(port = 2708, debug = false): Promise<void> {
     luxByModel: appConfig?.maxLuxByModel,
     circadianStatus: async () => {
       if (circadianCache && circadianCache.expiresAt > Date.now()) return circadianCache.value;
-      const value = await getCircadianDashboardStatus({ loadConfig });
+      const value = await getCircadianDashboardStatus(circadianStatusDeps);
       circadianCache = { expiresAt: Date.now() + 30_000, value };
       return value;
     },
@@ -41,8 +44,9 @@ export async function serveBle(port = 2708, debug = false): Promise<void> {
         saveConfig,
         fixtureKeys: config.lights.map((light) => light.key),
       });
+      circadian.refresh();
       circadianCache = undefined;
-      const status = await getCircadianDashboardStatus({ loadConfig });
+      const status = await getCircadianDashboardStatus(circadianStatusDeps);
       circadianCache = { expiresAt: Date.now() + 30_000, value: status };
       return status;
     },
@@ -61,6 +65,7 @@ export async function serveBle(port = 2708, debug = false): Promise<void> {
     if (stopping) return;
     stopping = true;
     clearInterval(recovery);
+    await circadian.stop();
     server.stopMonitoring();
     await server.stopPrograms();
     server.close();
@@ -80,6 +85,7 @@ export async function serveBle(port = 2708, debug = false): Promise<void> {
       });
     });
     console.log(`BLE API listening at http://127.0.0.1:${port}`);
+    circadian.start();
   } catch (error) {
     clearInterval(recovery);
     server.stopMonitoring();

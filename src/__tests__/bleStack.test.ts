@@ -1125,6 +1125,7 @@ describe('verified command execution', () => {
     const circadianStatus = {
       generatedAt: '2026-09-13T22:30:00.000Z',
       service: {
+        runner: 'service' as const,
         installed: true,
         loaded: true,
         active: true,

@@ -471,6 +471,22 @@ The built-in installer uses macOS launchd and automatically starts on login. Log
 (`ProtectHome=read-only`) needs `ReadWritePaths=%h/.config/amaran-cli` so it can rotate those logs and keep the
 weather cache (`weather-cache.json` in the config directory).
 
+#### Running the circadian loop inside the BLE daemon
+
+Instead of a timer that starts a new `amaran-cli auto-cct` process every minute, the BLE daemon can run the loop
+itself. This avoids starting Node.js on every run (about 2 s of CPU per run on a Raspberry Pi 4):
+
+```bash
+amaran-cli config --circadian-runner daemon        # the running daemon picks this up within 30 s
+amaran-cli config --circadian-interval 60          # optional, 10-86400 seconds (default 60)
+systemctl --user disable --now amaran-circadian.timer   # or: amaran-cli service uninstall (macOS)
+```
+
+The daemon applies the same rules as `auto-cct` (curve from `--default-curve`, weather, CCT and intensity bounds,
+native-CCT extension and per-light caps) and still skips lights that are off, under a manual override or protecting
+themselves from heat. The dashboard's circadian on/off and interval settings then control the daemon loop. It logs a
+line only when the applied target changes. Switch back with `amaran-cli config --circadian-runner service`.
+
 #### Alternative: Using Cron
 
 If you prefer using cron instead of launchd, the included script handles both global and local installations:

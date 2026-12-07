@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 import type { Config } from '../config.js';
 import { CCT_DEFAULTS, DEFAULT_CURVE } from './constants.js';
 import { calculateCurrentCCT } from './currentCct.js';
+import { type DaemonCircadianState, daemonCircadianSettings } from './daemonCircadianSettings.js';
 
 const execFileAsync = promisify(execFile);
 const SERVICE_LABEL = 'com.hmmfn.amaran.circadian-service';
@@ -25,6 +26,8 @@ export interface CircadianSchedulePoint {
 export interface CircadianDashboardStatus {
   generatedAt: string;
   service: {
+    /** `daemon` when the BLE daemon runs the loop itself, `service` for an external launchd/systemd timer. */
+    runner: 'daemon' | 'service';
     installed: boolean;
     loaded: boolean;
     active: boolean;
@@ -37,6 +40,7 @@ export interface CircadianDashboardStatus {
       cct: number;
       intensity: number;
     };
+    lastError?: string;
   };
   settings: {
     enabled: boolean;
@@ -87,16 +91,34 @@ interface CircadianDashboardDeps {
   isServiceLoaded?: () => Promise<boolean>;
   isSystemdTimerActive?: () => Promise<boolean>;
   readSystemdLog?: () => Promise<string>;
+  /** Live state of the in-daemon scheduler, used when `circadianDaemon` is configured. */
+  daemonCircadian?: () => DaemonCircadianView;
 }
+
+type DaemonCircadianView = Pick<
+  DaemonCircadianState,
+  'enabled' | 'intervalSeconds' | 'lastRunAt' | 'lastTarget' | 'lastError'
+>;
 
 export async function getCircadianDashboardStatus(deps: CircadianDashboardDeps): Promise<CircadianDashboardStatus> {
   const now = deps.now ?? new Date();
   const homeDir = deps.homeDir ?? homedir();
   const platform = deps.platform ?? process.platform;
-  const serviceState =
-    platform === 'linux' ? await readSystemdState(homeDir, deps) : await readLaunchdState(homeDir, deps);
+  const daemonSettings = daemonCircadianSettings(deps.loadConfig());
+  const daemon: DaemonCircadianView | undefined = daemonSettings
+    ? (deps.daemonCircadian?.() ?? daemonSettings)
+    : undefined;
+  const serviceState = daemon
+    ? { installed: true, loaded: daemon.enabled, intervalSeconds: daemon.intervalSeconds, args: [], log: '' }
+    : platform === 'linux'
+      ? await readSystemdState(homeDir, deps)
+      : await readLaunchdState(homeDir, deps);
   const { installed, loaded, intervalSeconds, args, log } = serviceState;
-  const latest = parseLatestTarget(log);
+  const latest = daemon
+    ? daemon.lastRunAt && daemon.lastTarget
+      ? { time: daemon.lastRunAt, ...daemon.lastTarget }
+      : undefined
+    : parseLatestTarget(log);
   const recent =
     latest !== undefined &&
     now.getTime() - new Date(latest.time).getTime() <= Math.max(intervalSeconds * 3 * 1000, 180_000);
@@ -106,6 +128,7 @@ export async function getCircadianDashboardStatus(deps: CircadianDashboardDeps):
   const result: CircadianDashboardStatus = {
     generatedAt: now.toISOString(),
     service: {
+      runner: daemon ? 'daemon' : 'service',
       installed,
       loaded,
       active: loaded,
@@ -119,6 +142,7 @@ export async function getCircadianDashboardStatus(deps: CircadianDashboardDeps):
             lastTarget: { cct: latest.cct, intensity: latest.intensity },
           }
         : {}),
+      ...(daemon?.lastError ? { lastError: daemon.lastError } : {}),
     },
     settings: {
       enabled: loaded,

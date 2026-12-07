@@ -130,6 +130,7 @@ export interface Config {
   intensityMin?: number;
   intensityMax?: number;
   circadianMaxByLight?: Record<string, number>;
+  circadianDaemon?: { enabled: boolean; intervalSeconds?: number };
   autoStartApp?: boolean;
   maxLux?: number | Record<string, number>;
   weather?: boolean;

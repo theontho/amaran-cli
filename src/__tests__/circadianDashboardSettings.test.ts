@@ -216,4 +216,69 @@ describe('circadian dashboard settings', () => {
     expect(status.service.lastTarget).toEqual({ cct: 3200, intensity: 40 });
     expect(status.service.healthy).toBe(true);
   });
+
+  it('stores daemon-runner settings in the config without touching launchd or systemd', async () => {
+    let config: Config = { backend: 'ble', circadianDaemon: { enabled: true, intervalSeconds: 60 } };
+    const homeDir = mkdtempSync(path.join(tmpdir(), 'amaran-circadian-settings-'));
+    roots.push(homeDir);
+    const runSystemctl = vi.fn(async () => undefined);
+    const runLaunchctl = vi.fn(async () => undefined);
+
+    await updateCircadianDashboardSettings(
+      { enabled: false, intervalSeconds: 300, curve: 'physics' },
+      {
+        platform: 'linux',
+        homeDir,
+        loadConfig: () => config,
+        saveConfig: (value) => {
+          config = value;
+        },
+        runSystemctl,
+        runLaunchctl,
+      }
+    );
+
+    expect(config.circadianDaemon).toEqual({ enabled: false, intervalSeconds: 300 });
+    expect(config.defaultCurve).toBe('physics');
+    expect(runSystemctl).not.toHaveBeenCalled();
+    expect(runLaunchctl).not.toHaveBeenCalled();
+  });
+
+  it('reports the daemon runner state on the dashboard', async () => {
+    const config: Config = {
+      backend: 'ble',
+      latitude: 37.8,
+      longitude: -122.4,
+      circadianDaemon: { enabled: true, intervalSeconds: 120 },
+    };
+
+    const status = await getCircadianDashboardStatus({
+      platform: 'linux',
+      homeDir: '/nonexistent',
+      now: new Date('2026-12-07T18:01:00.000Z'),
+      loadConfig: () => config,
+      daemonCircadian: () => ({
+        enabled: true,
+        intervalSeconds: 120,
+        lastRunAt: '2026-12-07T18:00:00.000Z',
+        lastTarget: { cct: 4800, intensity: 72 },
+        lastError: 'desk: BLE access response timed out',
+      }),
+      isSystemdTimerActive: async () => {
+        throw new Error('systemd must not be queried in daemon mode');
+      },
+    });
+
+    expect(status.service).toMatchObject({
+      runner: 'daemon',
+      installed: true,
+      loaded: true,
+      healthy: true,
+      intervalSeconds: 120,
+      lastRunAt: '2026-12-07T18:00:00.000Z',
+      lastTarget: { cct: 4800, intensity: 72 },
+      lastError: 'desk: BLE access response timed out',
+    });
+    expect(status.settings).toMatchObject({ enabled: true, intervalSeconds: 120 });
+  });
 });

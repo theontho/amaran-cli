@@ -42,6 +42,14 @@ export const ConfigSchema = z
     intensityMin: z.number().min(0).max(100).optional(),
     intensityMax: z.number().min(0).max(100).optional(),
     circadianMaxByLight: z.record(z.string().trim().min(1), z.number().int().min(0).max(100)).optional(),
+    // When set, the BLE daemon runs the circadian loop itself instead of an external launchd/systemd timer.
+    circadianDaemon: z
+      .object({
+        enabled: z.boolean(),
+        intervalSeconds: z.number().int().min(10).max(86400).optional(),
+      })
+      .strict()
+      .optional(),
     autoStartApp: z.boolean().optional(),
     maxLux: MaxLuxCalibrationSchema.optional(),
     maxLuxByModel: z

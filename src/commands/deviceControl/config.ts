@@ -20,6 +20,8 @@ interface ConfigOptions {
   intensityMin?: string;
   intensityMax?: string;
   circadianServiceMax?: string[];
+  circadianRunner?: string;
+  circadianInterval?: string;
   defaultCurve?: string;
   autoStartApp?: string;
   maxLux?: string;
@@ -50,6 +52,11 @@ export default function registerConfig(program: Command, deps: CommandDeps) {
       '--circadian-service-max <key=percent...>',
       'Per-light auto-cct intensity caps (0-100%; 100 removes the cap)'
     )
+    .option(
+      '--circadian-runner <runner>',
+      'Who runs auto-cct: "daemon" (inside the BLE daemon) or "service" (external launchd/systemd timer)'
+    )
+    .option('--circadian-interval <seconds>', 'Seconds between daemon circadian runs (10-86400, default: 60)')
     .option('--default-curve <curve>', CURVE_HELP_TEXT)
     .option(
       '--auto-start-app <boolean>',
@@ -83,6 +90,8 @@ function handleConfig(deps: CommandDeps) {
       options.intensityMin !== undefined ||
       options.intensityMax !== undefined ||
       options.circadianServiceMax !== undefined ||
+      options.circadianRunner !== undefined ||
+      options.circadianInterval !== undefined ||
       options.defaultCurve !== undefined ||
       options.autoStartApp !== undefined ||
       options.maxLux !== undefined ||
@@ -242,6 +251,40 @@ function handleConfig(deps: CommandDeps) {
         changes.push(`Circadian service max (${match[1]}): ${percent}%`);
       }
       config.circadianMaxByLight = limits;
+    }
+
+    if (options.circadianRunner !== undefined) {
+      const runner = options.circadianRunner.trim().toLowerCase();
+      if (runner === 'daemon') {
+        config.circadianDaemon = { ...config.circadianDaemon, enabled: true };
+        changes.push('Circadian runner: BLE daemon');
+        changes.push(
+          'Stop the external circadian timer so lights are not updated twice (e.g. `amaran-cli service uninstall` ' +
+            'or `systemctl --user disable --now amaran-circadian.timer`). A running daemon picks this up within 30s.'
+        );
+      } else if (runner === 'service') {
+        config.circadianDaemon = undefined;
+        changes.push('Circadian runner: external service (launchd/systemd timer)');
+      } else {
+        console.error(chalk.red('Circadian runner must be "daemon" or "service"'));
+        process.exit(1);
+      }
+    }
+
+    if (options.circadianInterval !== undefined) {
+      if (!config.circadianDaemon) {
+        console.error(
+          chalk.red('--circadian-interval applies to the daemon runner; set --circadian-runner daemon first')
+        );
+        process.exit(1);
+      }
+      const seconds = parseStrictInteger(options.circadianInterval, 'circadian-interval');
+      if (seconds < 10 || seconds > 86400) {
+        console.error(chalk.red('Circadian interval must be between 10 and 86400 seconds'));
+        process.exit(1);
+      }
+      config.circadianDaemon = { ...config.circadianDaemon, intervalSeconds: seconds };
+      changes.push(`Circadian interval: ${seconds}s`);
     }
 
     // Handle default curve option

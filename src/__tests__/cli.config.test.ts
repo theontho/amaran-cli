@@ -104,6 +104,31 @@ describe('CLI config integration', () => {
     expect(existsSync(configPath)).toBe(false);
   });
 
+  it('switches the circadian runner between the daemon and an external service', () => {
+    const daemon = runCli(['config', '--circadian-runner', 'daemon', '--circadian-interval', '120'], configDir);
+    expect(daemon.status).toBe(0);
+    expect(daemon.stdout).toContain('amaran-circadian.timer');
+    expect(JSON.parse(readFileSync(configPath, 'utf8')).circadianDaemon).toEqual({
+      enabled: true,
+      intervalSeconds: 120,
+    });
+
+    const service = runCli(['config', '--circadian-runner', 'service'], configDir);
+    expect(service.status).toBe(0);
+    expect(JSON.parse(readFileSync(configPath, 'utf8')).circadianDaemon).toBeUndefined();
+  });
+
+  it.each([
+    [['--circadian-runner', 'cron'], /daemon" or "service/],
+    [['--circadian-interval', '60'], /--circadian-runner daemon first/],
+    [['--circadian-runner', 'daemon', '--circadian-interval', '5'], /between 10 and 86400/],
+  ])('rejects invalid circadian runner options without saving: %j', (args, message) => {
+    const proc = runCli(['config', ...args], configDir);
+    expect(proc.status).not.toBe(0);
+    expect(proc.stderr).toMatch(message);
+    expect(existsSync(configPath)).toBe(false);
+  });
+
   it('uses the configured BLE backend for commands without --backend', () => {
     mkdirSync(configDir, { recursive: true });
     writeFileSync(
