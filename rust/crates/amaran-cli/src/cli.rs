@@ -1359,7 +1359,7 @@ fn help_details(path: &str) -> Option<HelpDetails> {
         "config" => HelpDetails {
             notes: &[
                 "--max-lux accepts a positive number or a Kelvin map such as 2700:8000,5600:10000.",
-                "Per-model dashboard curves use maxLuxByModel in config.json with 200x, 200x-s, or 150c keys.",
+                "Per-model dashboard curves use maxLuxByModel in config.json with 200x, 200x-s, 150c, or ray-120c keys.",
             ],
             examples: &[
                 "amaran-cli config --backend ble --ble-url http://localhost:2708",

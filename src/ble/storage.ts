@@ -25,7 +25,7 @@ export const MeshConfigSchema = z
           name: z.string().min(1),
           mac: z.string(),
           address: z.number().int().min(2).max(0x7fff),
-          model: z.enum(['200x', '200x-s', '150c']),
+          model: z.enum(['200x', '200x-s', '150c', 'ray-120c']),
           deviceKey: z
             .string()
             .regex(/^[0-9a-f]{32}$/i)

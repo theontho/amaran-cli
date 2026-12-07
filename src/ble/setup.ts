@@ -18,9 +18,18 @@ export function importMesh(filename: string, source = 0x7ffe, directory = meshDi
     .parse(JSON.parse(readFileSync(filename, 'utf8')));
   const lights: MeshLight[] = old.lights.map((light) => {
     const name = light.name.toLowerCase();
-    const model = name.includes('150c') ? '150c' : name.includes('200x') ? '200x-s' : undefined;
+    const model =
+      name.includes('ray') && name.includes('120c')
+        ? 'ray-120c'
+        : name.includes('150c')
+          ? '150c'
+          : name.includes('200x')
+            ? '200x-s'
+            : undefined;
     if (!model)
-      throw new Error(`Unrecognized fixture model for "${light.name}"; only 200x/200x S and 150c are supported`);
+      throw new Error(
+        `Unrecognized fixture model for "${light.name}"; only 200x/200x S, 150c and Ray 120c are supported`
+      );
     return { ...light, model };
   });
   const config = MeshConfigSchema.parse({ netKey: old.netKey, appKey: old.appKey, lights, source });

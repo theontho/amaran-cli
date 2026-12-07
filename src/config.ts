@@ -57,6 +57,7 @@ export const ConfigSchema = z
         '200x': MaxLuxCalibrationSchema.optional(),
         '200x-s': MaxLuxCalibrationSchema.optional(),
         '150c': MaxLuxCalibrationSchema.optional(),
+        'ray-120c': MaxLuxCalibrationSchema.optional(),
       })
       .strict()
       .optional(),
