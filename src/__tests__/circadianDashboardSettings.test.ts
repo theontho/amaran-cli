@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Config } from '../config.js';
 import { updateCircadianDashboardSettings } from '../daylightSimulation/dashboardSettings.js';
+import { getCircadianDashboardStatus } from '../daylightSimulation/dashboardStatus.js';
 
 const roots: string[] = [];
 
@@ -180,5 +181,39 @@ describe('circadian dashboard settings', () => {
     expect(readFileSync(timerPath, 'utf8')).toContain('OnUnitActiveSec=120s');
     expect(runSystemctl).toHaveBeenNthCalledWith(1, ['daemon-reload']);
     expect(runSystemctl).toHaveBeenNthCalledWith(2, ['restart', 'amaran-circadian.timer']);
+  });
+
+  it('reads the last target from the previous log generation right after a rotation', async () => {
+    const homeDir = mkdtempSync(path.join(tmpdir(), 'amaran-circadian-settings-'));
+    roots.push(homeDir);
+    const unitDirectory = path.join(homeDir, '.config', 'systemd', 'user');
+    const logDirectory = path.join(homeDir, '.config', 'amaran-cli');
+    mkdirSync(unitDirectory, { recursive: true });
+    mkdirSync(logDirectory, { recursive: true });
+    writeFileSync(
+      path.join(unitDirectory, 'amaran-circadian.service'),
+      '[Service]\nExecStart=/usr/local/bin/amaran-cli auto-cct --backend ble --service-mode --curve cie-daylight\n'
+    );
+    writeFileSync(path.join(unitDirectory, 'amaran-circadian.timer'), '[Timer]\nOnUnitActiveSec=60s\n');
+    writeFileSync(
+      path.join(logDirectory, 'circadian.log.1'),
+      '[2026-12-07T06:00:00.000Z] Setting CCT to 3200K at 40% for active lights\n'
+    );
+    writeFileSync(
+      path.join(logDirectory, 'circadian.log'),
+      '[2026-12-07T06:01:00.000Z] Circadian lighting service started\n'
+    );
+
+    const status = await getCircadianDashboardStatus({
+      platform: 'linux',
+      homeDir,
+      now: new Date('2026-12-07T06:01:05.000Z'),
+      loadConfig: () => ({ backend: 'ble', latitude: 37.8, longitude: -122.4 }),
+      isSystemdTimerActive: async () => true,
+    });
+
+    expect(status.service.lastRunAt).toBe('2026-12-07T06:00:00.000Z');
+    expect(status.service.lastTarget).toEqual({ cct: 3200, intensity: 40 });
+    expect(status.service.healthy).toBe(true);
   });
 });

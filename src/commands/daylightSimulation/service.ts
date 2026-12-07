@@ -341,7 +341,7 @@ function handleLogs() {
     try {
       if (options.follow) {
         console.log(chalk.blue(`Following ${logFile}... (Ctrl+C to stop)`));
-        spawn('tail', ['-f', logPath], { stdio: 'inherit' });
+        spawn('tail', ['-F', logPath], { stdio: 'inherit' });
       } else {
         const content = fs.readFileSync(logPath, 'utf8');
         console.log(content);

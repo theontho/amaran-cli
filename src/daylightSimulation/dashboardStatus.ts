@@ -337,6 +337,14 @@ function parseLatestTarget(log: string): { time: string; cct: number; intensity:
 }
 
 function readTail(file: string, maximum = 256 * 1024): string {
+  // Right after a rotation the live log may not yet contain the last target; prepend the previous generation.
+  const current = readFileTail(file, maximum);
+  const previous = `${file}.1`;
+  if (Buffer.byteLength(current) >= maximum || !existsSync(previous)) return current;
+  return readFileTail(previous, maximum - Buffer.byteLength(current)) + current;
+}
+
+function readFileTail(file: string, maximum: number): string {
   const descriptor = openSync(file, 'r');
   try {
     const size = fstatSync(descriptor).size;

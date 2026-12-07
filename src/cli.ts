@@ -7,6 +7,7 @@ import chalk from 'chalk';
 import { Command } from 'commander';
 import registerCommands from './commands.js';
 import { loadConfig, saveConfig } from './config.js';
+import { rotateServiceLogs } from './daylightSimulation/serviceLog.js';
 import { handleAutostart } from './deviceControl/autostart.js';
 import BleHttpController from './deviceControl/bleHttpControl.js';
 import { discoverLocalWebSocket } from './deviceControl/discovery.js';
@@ -16,8 +17,10 @@ import type { Config, Device, LightBackend } from './deviceControl/types.js';
 
 // Enable global timestamps only if running in service mode
 if (process.argv.includes('--service-mode')) {
+  rotateServiceLogs();
   enableGlobalTimestamps();
-  console.error(chalk.blue('Circadian lighting service started'));
+  // A normal run is not an error: keep the per-run marker out of the error log.
+  console.log(chalk.blue('Circadian lighting service started'));
 }
 
 const program = new Command();

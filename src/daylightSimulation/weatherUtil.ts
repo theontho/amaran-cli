@@ -1,8 +1,23 @@
 import * as fs from 'node:fs';
+import { homedir } from 'node:os';
 import * as path from 'node:path';
+import { getConfigDir } from '../config.js';
 import type { WeatherOptions } from './types.js';
 
-const CACHE_FILE = path.join(process.env.HOME || '', '.amaran-cli-weather.json');
+/** Writable for sandboxed services (ProtectHome=read-only plus ReadWritePaths for the config directory). */
+export function weatherCachePath(): string {
+  return path.join(getConfigDir(), 'weather-cache.json');
+}
+/** Read-only fallback for caches written by older versions. */
+function legacyWeatherCachePath(): string {
+  return path.join(process.env.HOME || homedir(), '.amaran-cli-weather.json');
+}
+function readWeatherCacheFile(): string | undefined {
+  for (const file of [weatherCachePath(), legacyWeatherCachePath()]) {
+    if (fs.existsSync(file)) return fs.readFileSync(file, 'utf8');
+  }
+  return undefined;
+}
 const CACHE_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours
 
 interface WeatherCache {
@@ -157,8 +172,8 @@ export async function getWeatherData(
 > {
   // Check cache first
   try {
-    if (fs.existsSync(CACHE_FILE)) {
-      const cacheContent = fs.readFileSync(CACHE_FILE, 'utf8');
+    const cacheContent = readWeatherCacheFile();
+    if (cacheContent !== undefined) {
       const cache: WeatherCache = JSON.parse(cacheContent);
       if (!isWttrResponse(cache.data)) {
         throw new Error('Invalid weather cache format');
@@ -217,7 +232,13 @@ export async function getWeatherData(
       timestamp: Date.now(),
       data,
     };
-    fs.writeFileSync(CACHE_FILE, JSON.stringify(cacheObj, null, 2));
+    // A failed cache write (e.g. a read-only home in a sandboxed service) must not discard fresh weather.
+    try {
+      fs.mkdirSync(path.dirname(weatherCachePath()), { recursive: true });
+      fs.writeFileSync(weatherCachePath(), JSON.stringify(cacheObj));
+    } catch (writeError) {
+      if (debug) console.error('Could not write weather cache:', writeError);
+    }
 
     const options = mapWeatherCode(data.current_condition[0].weatherCode);
     return {
@@ -233,8 +254,8 @@ export async function getWeatherData(
 
     // Last resort: try expired cache if location matches
     try {
-      if (fs.existsSync(CACHE_FILE)) {
-        const cacheContent = fs.readFileSync(CACHE_FILE, 'utf8');
+      const cacheContent = readWeatherCacheFile();
+      if (cacheContent !== undefined) {
         const cache: WeatherCache = JSON.parse(cacheContent);
         if (!isWttrResponse(cache.data)) {
           throw new Error('Invalid weather cache format');
