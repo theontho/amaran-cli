@@ -1,0 +1,568 @@
+//! Ports of `bleHttpControl.test.ts` and `intensityApi.test.ts`, driven through the binary
+//! against an in-process fake daemon.
+
+mod common;
+
+use common::{Cli, FakeDaemon, Request, Response, basic_daemon, health};
+use serde_json::{Value, json};
+
+fn post(url: &str, body: Value, auth: Option<&str>) -> Request {
+    Request {
+        method: "POST".into(),
+        url: url.into(),
+        body: Some(body),
+        authorization: auth.map(str::to_string),
+        content_type: Some("application/json".into()),
+    }
+}
+
+fn get(url: &str) -> Request {
+    Request {
+        method: "GET".into(),
+        url: url.into(),
+        body: None,
+        authorization: None,
+        content_type: None,
+    }
+}
+
+#[test]
+fn loads_ble_daemon_lights_as_cli_light_devices() {
+    let daemon = basic_daemon(json!({ "library": true }));
+    let run = Cli::new().run(&["list", "--url", &daemon.url]);
+    assert_eq!(run.status, 0, "{}", run.output());
+    assert_eq!(
+        run.stdout,
+        "Available lights:\n1. Key Light (key)\n   Type: ble-light\n2. Back Light (back)\n   Type: ble-light\n"
+    );
+    assert!(
+        Cli::new()
+            .run(&["ls", "-u", &daemon.url])
+            .stdout
+            .contains("2. Back Light (back)")
+    );
+}
+
+#[test]
+fn exposes_daemon_health_and_detailed_local_records() {
+    let daemon = basic_daemon(json!({ "library": true, "meshConfig": true, "effects": true }));
+    let cli = Cli::new();
+    let health = cli.run(&["ble", "health", "--url", &daemon.url]);
+    assert_eq!(health.status, 0, "{}", health.output());
+    let parsed: Value = serde_json::from_str(&health.stdout).unwrap();
+    assert_eq!(parsed["data"]["protocolVersion"], 2);
+    assert_eq!(parsed["data"]["features"]["meshConfig"], true);
+
+    let group = cli.run(&["group", "show", "group:work", "--url", &daemon.url]);
+    assert_eq!(group.stdout, "{\n  \"data\": \"ok\"\n}\n");
+    let scene = cli.run(&["scene", "show", "Evening", "--url", &daemon.url]);
+    assert_eq!(scene.stdout, "{\n  \"data\": \"ok\"\n}\n");
+
+    let requests = daemon.requests();
+    assert!(requests.contains(&get("/groups/group%3Awork")));
+    assert!(requests.contains(&get("/library/scenes/Evening")));
+}
+
+#[test]
+fn sends_supported_commands_with_the_configured_api_key() {
+    let daemon = basic_daemon(json!({}));
+    let cli = Cli::new();
+    cli.write_config(&json!({ "bleUrl": daemon.url, "bleApiKey": "test-key" }));
+
+    let cct = cli.run(&["cct", "5600", "all", "--intensity", "75"]);
+    assert_eq!(cct.status, 0, "{}", cct.output());
+    assert_eq!(
+        cct.output(),
+        "",
+        "all-light success is silent in the TypeScript CLI"
+    );
+    let intensity = cli.run(&["intensity", "25", "key"]);
+    assert_eq!(intensity.stdout, "✓ Key Light intensity set to 25%\n");
+    let off = cli.run(&["off", "key"]);
+    assert_eq!(off.status, 0, "204 responses count as ok: {}", off.output());
+    assert_eq!(off.stdout, "✓ Key Light turned off\n");
+
+    let requests = daemon.requests();
+    let auth = Some("Bearer test-key");
+    assert!(requests.contains(&post(
+        "/lights/key/cct",
+        json!({ "kelvin": 5600, "brightness": 75 }),
+        auth
+    )));
+    assert!(requests.contains(&post(
+        "/lights/back/cct",
+        json!({ "kelvin": 5600, "brightness": 75 }),
+        auth
+    )));
+    assert!(requests.contains(&post(
+        "/lights/key/brightness",
+        json!({ "value": 25 }),
+        auth
+    )));
+    assert!(requests.contains(&post("/lights/key/off", json!({}), auth)));
+    assert!(requests.iter().all(|r| r.authorization.as_deref() == auth));
+}
+
+#[test]
+fn routes_effect_animation_target_selection_and_saved_state_transitions() {
+    let daemon = basic_daemon(json!({ "library": true, "effects": true }));
+    let cli = Cli::new();
+    for args in [
+        vec!["effect", "animation-speed", "back", "4"],
+        vec!["scene", "save", "Work", "--targets", "key"],
+        vec!["quickshot", "update", "Workday", "--targets", "all"],
+        vec!["preset", "recall", "back", "Portrait", "--fade", "2"],
+    ] {
+        let mut args = args.clone();
+        args.extend(["--url", &daemon.url]);
+        let run = cli.run(&args);
+        assert_eq!(run.status, 0, "{args:?}: {}", run.output());
+    }
+    let requests = daemon.requests();
+    assert!(requests.contains(&post(
+        "/lights/back/effect-animation-speed",
+        json!({ "value": 4 }),
+        None
+    )));
+    assert!(requests.contains(&post(
+        "/library/scenes",
+        json!({ "name": "Work", "keys": ["key"] }),
+        None
+    )));
+    assert!(requests.contains(&post(
+        "/library/quickshots/Workday",
+        json!({ "keys": "all" }),
+        None
+    )));
+    assert!(requests.contains(&post(
+        "/library/presets/Portrait/recall",
+        json!({ "target": "back", "seconds": 2 }),
+        None
+    )));
+}
+
+#[test]
+fn surfaces_a_friendly_error_when_the_daemon_is_unreachable() {
+    let run = Cli::new().run(&["list", "--url", "http://127.0.0.1:1"]);
+    assert_eq!(run.status, 1);
+    assert_eq!(
+        run.stderr,
+        "Error: Unable to reach BLE backend at http://127.0.0.1:1/. Make sure the BLE service is running.\n"
+    );
+}
+
+#[test]
+fn reports_daemon_errors_and_invalid_json() {
+    let daemon = FakeDaemon::start(|req| match req.url.as_str() {
+        "/" => Response::json(health(json!({}))),
+        "/lights/key/on" => Response::status(400, r#"{"ok":false,"error":"Readback mismatch"}"#),
+        "/lights/back/on" => Response::status(200, "not json"),
+        _ => Response::status(500, ""),
+    });
+    let cli = Cli::new();
+    let run = cli.run(&["on", "key", "-u", &daemon.url]);
+    assert_eq!(run.status, 1);
+    assert_eq!(
+        run.stderr,
+        "✗ Failed to turn on light: Readback mismatch\nError: Readback mismatch\n"
+    );
+    let run = cli.run(&["on", "back", "-u", &daemon.url]);
+    assert!(run.stderr.starts_with(&format!(
+        "✗ Failed to turn on light: Invalid JSON response from BLE backend (200) at {}/lights/back/on: ",
+        daemon.url
+    )));
+    // All-light failures are reported per fixture and only set the exit code.
+    let run = cli.run(&["on", "-u", &daemon.url]);
+    assert_eq!(run.status, 1);
+    assert!(run.stderr.starts_with(
+        "✗ Failed to turn on light: Key Light: Readback mismatch; Back Light: Invalid JSON"
+    ));
+    assert!(!run.stderr.contains("Error:"));
+}
+
+#[test]
+fn rejects_unverified_commands_when_the_daemon_requires_verification() {
+    let daemon = FakeDaemon::start(|req| match req.url.as_str() {
+        "/" => Response::json(health(json!({ "verifiedCommands": true }))),
+        _ => Response::json(json!({ "ok": true, "verified": false })),
+    });
+    let run = Cli::new().run(&["on", "key", "-u", &daemon.url]);
+    assert_eq!(run.status, 1);
+    assert!(
+        run.stderr
+            .contains("BLE daemon did not verify this command")
+    );
+}
+
+#[test]
+fn unknown_devices_and_unsupported_features_fail() {
+    let daemon = basic_daemon(json!({}));
+    let cli = Cli::new();
+    let run = cli.run(&["on", "desk", "-u", &daemon.url]);
+    assert_eq!(
+        (run.status, run.stderr.as_str()),
+        (1, "Device \"desk\" not found\n")
+    );
+    let run = cli.run(&["toggle", "key", "-u", &daemon.url]);
+    assert_eq!(run.status, 1);
+    assert_eq!(
+        run.stderr,
+        "✗ Failed to toggle light: Command is not supported by the BLE backend\nError: Command is not supported by the BLE backend\n"
+    );
+    // Device matching falls back to a case-insensitive name substring.
+    let run = cli.run(&["on", "BACK", "-u", &daemon.url]);
+    assert_eq!(run.stdout, "✓ Back Light turned on\n");
+}
+
+#[test]
+fn intensity_maps_percent_to_the_api_for_all_lights_through_batch() {
+    let daemon = basic_daemon(json!({ "batch": true, "color": true }));
+    let cli = Cli::new();
+    let cases: Vec<(Vec<&str>, &str, Value)> = vec![
+        (
+            vec!["intensity", "25", "all"],
+            "brightness",
+            json!({ "value": 25 }),
+        ),
+        (
+            vec!["intensity", "0", "all"],
+            "brightness",
+            json!({ "value": 0 }),
+        ),
+        (
+            vec!["intensity", "100"],
+            "brightness",
+            json!({ "value": 100 }),
+        ),
+        (
+            vec!["cct", "3000", "--intensity", "30", "all"],
+            "cct",
+            json!({ "kelvin": 3000, "brightness": 30 }),
+        ),
+        (
+            vec!["hsi", "120", "50", "40", "all"],
+            "hsi",
+            json!({ "brightness": 40, "hue": 120, "saturation": 50 }),
+        ),
+        (
+            vec!["color", "red", "--intensity", "12", "all"],
+            "color",
+            json!({ "color": "red", "brightness": 12 }),
+        ),
+    ];
+    for (args, action, body) in cases {
+        let mut full = args.clone();
+        full.extend(["-u", &daemon.url]);
+        let run = cli.run(&full);
+        assert_eq!(run.status, 0, "{args:?}: {}", run.output());
+        let last = daemon.commands().pop().unwrap();
+        assert_eq!(
+            last,
+            post(
+                "/batch",
+                json!({ "targets": "all", "action": action, "args": body, "broadcast": false }),
+                None
+            ),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn validates_values_before_connecting() {
+    let cli = Cli::new();
+    let cases = [
+        (
+            vec!["intensity", "101", "key"],
+            "Intensity must be a number between 0 and 100",
+        ),
+        (
+            vec!["intensity", "-101", "--relative"],
+            "Relative intensity must be between -100 and 100",
+        ),
+        (
+            vec!["intensity"],
+            "Error: value is required unless using --get",
+        ),
+        (
+            vec!["cct", "999"],
+            "Temperature must be between 1000K and 20000K",
+        ),
+        (
+            vec!["cct", "5000", "-i", "x"],
+            "Intensity must be a number between 0 and 100",
+        ),
+        (
+            vec!["hsi", "361", "1", "1"],
+            "Hue must be between 0 and 360",
+        ),
+        (
+            vec!["hsi", "1"],
+            "Hue, saturation, and intensity are required unless using --get",
+        ),
+        (vec!["color"], "error: missing required argument 'color'"),
+    ];
+    for (args, message) in cases {
+        let run = cli.run(&args);
+        assert_eq!(
+            (run.status, run.stderr.trim_end()),
+            (1, message),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn relative_and_applied_values_come_from_daemon_readback() {
+    let daemon = FakeDaemon::start(|req| match req.url.as_str() {
+        "/" => Response::json(health(json!({ "relative": true }))),
+        "/lights/key/cct" => {
+            Response::json(json!({ "ok": true, "result": { "cct": 5610, "intensity": 300 } }))
+        }
+        "/lights/key/increment-brightness" => {
+            Response::json(json!({ "ok": true, "result": { "intensity": 450 } }))
+        }
+        _ => Response::json(json!({ "ok": true })),
+    });
+    let cli = Cli::new();
+    let run = cli.run(&["cct", "5604", "key", "-i", "30", "-u", &daemon.url]);
+    assert_eq!(
+        run.stdout,
+        "✓ Key Light temperature set to 5610K (rounded from 5604K) at 30% intensity\n"
+    );
+    let run = cli.run(&["intensity", "-10", "key", "--relative", "-u", &daemon.url]);
+    assert_eq!(
+        run.stdout,
+        "✓ Key Light intensity adjusted to 45% (relative request -10%)\n"
+    );
+    assert!(daemon.requests().contains(&post(
+        "/lights/key/increment-brightness",
+        json!({ "delta": -10 }),
+        None
+    )));
+}
+
+fn state_daemon() -> FakeDaemon {
+    FakeDaemon::start(|req| {
+        let mut base = health(json!({ "state": true }));
+        base["lights"][0]["capabilities"] =
+            json!({ "cct_support": true, "cct_min": 2500, "cct_max": 7500, "gm_support": true });
+        base["groups"] =
+            json!([{ "id": "group:desk", "name": "Desk", "members": ["key", "back"] }]);
+        let key = json!({ "sleep": false, "intensity": 455, "mode": "cct", "cct": 5600, "gm": 10, "observedAt": "t" });
+        let back = json!({ "sleep": true, "intensity": 200, "mode": "hsi", "hue": 120, "sat": 80, "observedAt": "t" });
+        match req.url.as_str() {
+            "/" => Response::json(base),
+            "/lights/key/state" => Response::json(json!({ "ok": true, "result": key })),
+            "/lights/back/state" => Response::json(json!({ "ok": true, "result": back })),
+            "/lights/group%3Adesk/state" => {
+                Response::json(json!({ "ok": true, "result": { "key": key, "back": back } }))
+            }
+            _ => Response::status(404, r#"{"ok":false,"error":"not found"}"#),
+        }
+    })
+}
+
+#[test]
+fn getters_read_daemon_state() {
+    let daemon = state_daemon();
+    let cli = Cli::new();
+    let url = daemon.url.as_str();
+    assert_eq!(
+        cli.run(&["on", "-g", "-u", url]).stdout,
+        "✓ Key Light: ON\n✓ Back Light: OFF\n"
+    );
+    assert_eq!(
+        cli.run(&["intensity", "-g", "key", "-u", url]).stdout,
+        "✓ Key Light: 45.5%\n"
+    );
+    assert_eq!(
+        cli.run(&["cct", "-g", "-u", url]).stdout,
+        "✓ Key Light: 5600K at 45.5% intensity\n✓ Back Light: unknownK at 20% intensity\n"
+    );
+    assert_eq!(
+        cli.run(&["hsi", "-g", "back", "-u", url]).stdout,
+        "✓ Back Light: H:120 S:80 I:20\n"
+    );
+    assert_eq!(
+        cli.run(&["color", "-g", "-u", url]).stdout,
+        "✓ Key Light: CCT: 5600K, Intensity: 45.5%\n✓ Back Light: HSI(120, 80, 20)\n"
+    );
+    let group = cli.run(&["on", "-g", "desk", "-u", url]);
+    assert_eq!(group.status, 0);
+    assert_eq!(
+        group.stderr,
+        "✗ Desk: Failed to get status: A group has separate fixture states; use status <group> to inspect its members\n"
+    );
+}
+
+#[test]
+fn status_prints_fixture_and_group_state() {
+    let daemon = state_daemon();
+    let cli = Cli::new();
+    let run = cli.run(&["status", "-u", &daemon.url]);
+    assert_eq!(run.status, 0, "{}", run.output());
+    assert_eq!(
+        run.stdout,
+        "Fetching status for 2 light(s)...\n\
+         Status for Key Light (key):\n  State: On\n  Mode: cct\n  Intensity: 45.5%\n  Temperature: 5600K\n  G/M: +10\n\n\
+         Status for Back Light (back):\n  State: Off\n  Mode: hsi\n  Intensity: 20%\n  HSI: Hue:120° Sat:80%\n\n"
+    );
+    let run = cli.run(&["status", "desk", "-u", &daemon.url]);
+    assert_eq!(
+        run.stdout,
+        "Status for Desk (group:desk):\n\
+         Status for key (key):\n  State: On\n  Mode: cct\n  Intensity: 45.5%\n  Temperature: 5600K\n  G/M: +10\n\
+         Status for back (back):\n  State: Off\n  Mode: hsi\n  Intensity: 20%\n  HSI: Hue:120° Sat:80%\n"
+    );
+}
+
+#[test]
+fn info_prints_capabilities() {
+    let daemon = state_daemon();
+    let run = Cli::new().run(&["info", "key", "-u", &daemon.url]);
+    assert_eq!(
+        run.stdout,
+        "Capabilities for Key Light (key):\n\nLighting Support:\n  Correlated Color Temperature (CCT): Yes (2500K - 7500K)\n  \
+         Hue, Saturation, Intensity (HSI):   No\n  Red, Green, Blue (RGB):             No\n  \
+         Green-Magenta (GM):                 Yes (undefined - undefined)\n\nAdvanced Features:\n  \
+         CCT Extension:      No\n  Advanced HSI:       No\n  GM v2 Support:      No\n"
+    );
+}
+
+#[test]
+fn library_lists_and_callback_style_failures() {
+    let daemon = FakeDaemon::start(|req| match (req.method.as_str(), req.url.as_str()) {
+        ("GET", "/") => Response::json(health(json!({ "library": true }))),
+        ("GET", "/library/scenes") => Response::json(
+            json!({ "ok": true, "result": [{ "id": "s1", "name": "Evening" }, { "scene_id": "s2" }] }),
+        ),
+        ("GET", "/groups") => Response::json(json!({ "ok": true, "result": [] })),
+        ("POST", "/groups") => Response::json(
+            json!({ "ok": true, "result": { "id": "group:x", "name": "X", "members": [] } }),
+        ),
+        _ => Response::status(400, r#"{"ok":false,"error":"nope"}"#),
+    });
+    let cli = Cli::new();
+    let url = daemon.url.as_str();
+    assert_eq!(
+        cli.run(&["scene", "list", "-u", url]).stdout,
+        "Saved Scenes:\n1. Evening (s1)\n2. Unnamed (s2)\n"
+    );
+    assert_eq!(
+        cli.run(&["group", "list", "-u", url]).stdout,
+        "No groups found\n"
+    );
+    assert_eq!(
+        cli.run(&["group", "create", "X", "-u", url]).stdout,
+        "Group \"X\" created successfully\nData: { data: { id: 'group:x', name: 'X', members: [] } }\n"
+    );
+    let run = cli.run(&["scene", "delete", "s1", "-u", url]);
+    assert_eq!(
+        (run.status, run.stderr.as_str()),
+        (1, "Error deleting scene: nope\n")
+    );
+}
+
+#[test]
+fn fan_info_prints_parsed_states() {
+    let daemon = FakeDaemon::start(|req| match req.url.as_str() {
+        "/" => Response::json(health(json!({ "fan": true }))),
+        "/lights/key/fan" => Response::json(json!({ "ok": true, "result": {
+            "mode": 1, "speed": 0, "temperature": 31, "highTemperature": false, "modeName": "smart",
+            "allowedModes": ["smart", "medium"], "extra": true,
+            "supported": { "silent": false, "low": false, "medium": true, "high": false, "off": false, "max": false, "smart": true, "manual": false }
+        } })),
+        _ => Response::status(404, r#"{"ok":false}"#),
+    });
+    let cli = Cli::new();
+    let run = cli.run(&["fan", "info", "key", "-u", &daemon.url]);
+    assert_eq!(
+        run.stdout,
+        "Fan Information for Key Light:\n  Mode: smart (1)\n  Reported RPM: 0 (zero reported; not a confirmed fan fault)\n  \
+         Reported temperature: 31\n  Thermal protection: not active\n  Available profiles: smart, medium\n  \
+         Not advertised by this fixture: manual, max, off, high, low, silent\n"
+    );
+    let json_run = cli.run(&["fan", "info", "key", "--json", "-u", &daemon.url]);
+    let parsed: Value = serde_json::from_str(&json_run.stdout).unwrap();
+    assert!(
+        parsed["states"]["key"].get("extra").is_none(),
+        "unknown keys are stripped like zod"
+    );
+    let run = cli.run(&["fan", "info", "-u", &daemon.url]);
+    assert!(
+        run.stderr
+            .contains("Fan group/all control requires the updated BLE daemon")
+    );
+    let run = cli.run(&["fan", "mode", "key", "manual"]);
+    assert_eq!(
+        run.stderr,
+        "Error: Manual fan mode requires an explicit RPM setting (--rpm)\n"
+    );
+}
+
+#[test]
+fn programs_poll_until_completion_or_return_in_background() {
+    let daemon = FakeDaemon::start(|req| match (req.method.as_str(), req.url.as_str()) {
+        ("GET", "/") => Response::json(health(json!({ "programs": true }))),
+        ("POST", "/programs") => Response::json(
+            json!({ "ok": true, "result": { "frames": 0, "state": "running", "id": "job-1" } }),
+        ),
+        ("GET", "/programs/job-1") => Response::json(
+            json!({ "ok": true, "result": { "id": "job-1", "frames": 4, "state": "completed" } }),
+        ),
+        _ => Response::status(404, r#"{"ok":false}"#),
+    });
+    let cli = Cli::new();
+    let file = cli.dir.path().join("timeline.json");
+    std::fs::write(
+        &file,
+        r#"{"cues":[{"at":0,"action":"brightness","args":{"value":10}}],"restore":false}"#,
+    )
+    .unwrap();
+    let file = file.to_str().unwrap();
+
+    let run = cli.run(&[
+        "ble",
+        "program",
+        file,
+        "--targets",
+        "key, back",
+        "-u",
+        &daemon.url,
+    ]);
+    assert_eq!(run.status, 0, "{}", run.output());
+    assert_eq!(
+        run.stdout,
+        "{\n  \"id\": \"job-1\",\n  \"state\": \"completed\",\n  \"frames\": 4\n}\n"
+    );
+    let start = daemon
+        .commands()
+        .into_iter()
+        .find(|r| r.url == "/programs")
+        .unwrap();
+    assert_eq!(
+        start.body.unwrap(),
+        json!({ "cues": [{ "at": 0, "action": "brightness", "args": { "value": 10 } }], "restore": false, "kind": "timeline", "targets": ["key", "back"] })
+    );
+
+    let run = cli.run(&[
+        "ble",
+        "program",
+        file,
+        "--background",
+        "--no-restore",
+        "-u",
+        &daemon.url,
+    ]);
+    assert_eq!(
+        run.stdout,
+        "{\n  \"id\": \"job-1\",\n  \"state\": \"running\",\n  \"frames\": 0\n}\n"
+    );
+
+    let run = cli.run(&["ble", "jobs", "status"]);
+    assert_eq!(
+        run.stderr,
+        "Error: Use jobs list, jobs status ID, or jobs stop ID\n"
+    );
+}

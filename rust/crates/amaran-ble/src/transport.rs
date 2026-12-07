@@ -1,0 +1,971 @@
+//! Authenticated mesh proxy transport (port of `transport.ts`).
+//!
+//! Scans for a powered proxy of the configured network, connects, filters the
+//! proxy to this controller's addresses, and exchanges encrypted Telink and
+//! Device-Key configuration messages. Recovery behavior matches the
+//! TypeScript daemon:
+//!
+//! - one shared connection attempt at a time (`connect` coalesces callers);
+//! - offline backoff of 5 s doubling to 30 s, exposed as `nextRetryAt`;
+//! - three native timeouts from an *advertised* proxy (connect, discovery,
+//!   scan start/stop) or a disconnect that never completes set
+//!   `resetRequired`, after which the daemon exits for its supervisor; missing
+//!   advertisements alone never escalate;
+//! - writes queued for an old connection are rejected, and late callbacks from
+//!   an old proxy are ignored.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use futures::FutureExt;
+use futures::future::{BoxFuture, Shared};
+use tokio::sync::broadcast;
+
+use amaran_mesh::crypto::NetworkMessage;
+use amaran_mesh::product::{ProductInfo, decode_product_info};
+use amaran_mesh::proxy::{DEFAULT_FRAGMENT_SIZE, ProxyAssembler, proxy_fragments};
+use amaran_mesh::telink::{
+    decode_fan, decode_state, read_fan_packet, read_product_packet, read_state_packet,
+};
+use amaran_mesh::{FanState, FixtureState, MeshConfig, MeshCrypto, SequenceStore};
+
+use crate::SharedConfig;
+use crate::availability::{ConnectionState, ConnectionStatus};
+use crate::backend::{BleAdapter, BlePeripheral, MESH_PROXY_SERVICE, PeripheralState};
+use crate::clock::{Signal, deadline, now_ms, sleep};
+use crate::error::{BleError, Result};
+use crate::link::{Accept, MeshLink, UnprovisionedDevice};
+
+const ADAPTER_LABEL: &str = "Bluetooth adapter initialization (check macOS Privacy & Security > Bluetooth permission for Node)";
+/// Deadline labels that count as native stack failures of an advertised proxy.
+const NATIVE_LABELS: [&str; 4] = [
+    "BLE connect",
+    "BLE service discovery",
+    "Bluetooth scan start",
+    "Bluetooth scan stop",
+];
+const SCAN_MS: u64 = 5000;
+const SEGMENT_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone)]
+struct AccessMessage {
+    source: u16,
+    data: Vec<u8>,
+    device_key: bool,
+}
+
+#[derive(Debug, Clone)]
+enum Event {
+    Beacon,
+    Filter(Vec<u8>),
+    Access(AccessMessage),
+    Lost,
+}
+
+struct Segments {
+    chunks: HashMap<u8, Vec<u8>>,
+    count: u8,
+    sequence: u32,
+    mic: bool,
+    started: Instant,
+}
+
+type SharedResult = Shared<BoxFuture<'static, Result<()>>>;
+
+struct State {
+    peripheral: Option<(u64, Arc<dyn BlePeripheral>)>,
+    /// Identity of the current Data In characteristic (the connection generation).
+    input: Option<u64>,
+    without_response: bool,
+    iv: Option<u32>,
+    assembler: ProxyAssembler,
+    segments: HashMap<String, Segments>,
+    received: HashMap<u16, (u32, u32)>,
+    initialized: bool,
+    closing: bool,
+    failures: u32,
+    native_failures: u32,
+    candidate_offset: usize,
+    next_retry_at: i64,
+    last_error: Option<String>,
+    reset_required: bool,
+    abort: Option<Signal>,
+    pending_connect: Option<SharedResult>,
+    notify_task: Option<tokio::task::AbortHandle>,
+}
+
+struct Inner {
+    config: SharedConfig,
+    crypto: MeshCrypto,
+    adapter: Arc<dyn BleAdapter>,
+    sequences: Arc<Mutex<SequenceStore>>,
+    debug: bool,
+    state: Mutex<State>,
+    events: broadcast::Sender<Event>,
+    write_lock: tokio::sync::Mutex<()>,
+    connecting: Mutex<Option<SharedResult>>,
+    generation: std::sync::atomic::AtomicU64,
+}
+
+/// The production [`MeshLink`]: a mesh proxy connection over a [`BleAdapter`].
+#[derive(Clone)]
+pub struct MeshTransport {
+    inner: Arc<Inner>,
+}
+
+fn shared<F>(future: F) -> SharedResult
+where
+    F: std::future::Future<Output = Result<()>> + Send + 'static,
+{
+    let handle = tokio::spawn(future);
+    async move {
+        handle
+            .await
+            .unwrap_or_else(|error| Err(BleError::msg(error.to_string())))
+    }
+    .boxed()
+    .shared()
+}
+
+impl MeshTransport {
+    pub fn new(
+        config: SharedConfig,
+        sequences: Arc<Mutex<SequenceStore>>,
+        adapter: Arc<dyn BleAdapter>,
+        debug: bool,
+    ) -> Result<Self> {
+        let crypto = {
+            let config = config.read().unwrap();
+            MeshCrypto::new(&config.net_key, &config.app_key)?
+        };
+        let (events, _) = broadcast::channel(256);
+        Ok(Self {
+            inner: Arc::new(Inner {
+                config,
+                crypto,
+                adapter,
+                sequences,
+                debug,
+                events,
+                state: Mutex::new(State {
+                    peripheral: None,
+                    input: None,
+                    without_response: true,
+                    iv: None,
+                    assembler: ProxyAssembler::new(),
+                    segments: HashMap::new(),
+                    received: HashMap::new(),
+                    initialized: false,
+                    closing: false,
+                    failures: 0,
+                    native_failures: 0,
+                    candidate_offset: 0,
+                    next_retry_at: 0,
+                    last_error: None,
+                    reset_required: false,
+                    abort: None,
+                    pending_connect: None,
+                    notify_task: None,
+                }),
+                write_lock: tokio::sync::Mutex::new(()),
+                connecting: Mutex::new(None),
+                generation: std::sync::atomic::AtomicU64::new(0),
+            }),
+        })
+    }
+
+    pub fn crypto(&self) -> &MeshCrypto {
+        &self.inner.crypto
+    }
+
+    /// The adapter this transport uses (for daemon-level recovery).
+    pub fn adapter(&self) -> Arc<dyn BleAdapter> {
+        self.inner.adapter.clone()
+    }
+
+    pub fn status(&self) -> ConnectionStatus {
+        let ready = self.inner.ready();
+        let connecting = self.inner.connecting.lock().unwrap().is_some();
+        let st = self.inner.state.lock().unwrap();
+        ConnectionStatus {
+            state: if st.reset_required {
+                ConnectionState::Recovering
+            } else if ready {
+                ConnectionState::Connected
+            } else if connecting {
+                ConnectionState::Connecting
+            } else {
+                ConnectionState::Offline
+            },
+            next_retry_at: st.next_retry_at,
+            last_error: st.last_error.clone(),
+            reset_required: st.reset_required,
+        }
+    }
+}
+
+impl Inner {
+    fn ready(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        st.initialized
+            && st
+                .peripheral
+                .as_ref()
+                .is_some_and(|(_, p)| p.state() == PeripheralState::Connected)
+    }
+
+    fn config(&self) -> MeshConfig {
+        self.config.read().unwrap().clone()
+    }
+
+    fn take_sequence(&self) -> Result<u32> {
+        Ok(self.sequences.lock().unwrap().take()?)
+    }
+
+    fn emit(&self, event: Event) {
+        let _ = self.events.send(event);
+    }
+
+    async fn wait<T>(
+        &self,
+        mut events: broadcast::Receiver<Event>,
+        until: tokio::time::Instant,
+        name: &str,
+        mut accept: impl FnMut(&Event) -> Result<Option<T>>,
+    ) -> Result<T> {
+        loop {
+            tokio::select! {
+                received = events.recv() => match received {
+                    Ok(Event::Lost) | Err(broadcast::error::RecvError::Closed) => {
+                        return Err(BleError::msg("BLE connection lost"));
+                    }
+                    Ok(event) => {
+                        if let Some(value) = accept(&event)? {
+                            return Ok(value);
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                },
+                () = tokio::time::sleep_until(until) => {
+                    return Err(BleError::msg(format!("BLE {name} response timed out")));
+                }
+            }
+        }
+    }
+
+    async fn connect(self: &Arc<Self>) -> Result<()> {
+        if self.ready() {
+            return Ok(());
+        }
+        let attempt = {
+            let mut connecting = self.connecting.lock().unwrap();
+            if let Some(attempt) = connecting.as_ref() {
+                attempt.clone()
+            } else {
+                let abort = {
+                    let mut st = self.state.lock().unwrap();
+                    let now = now_ms();
+                    if st.reset_required || now < st.next_retry_at {
+                        return Err(BleError::unavailable(
+                            st.last_error
+                                .clone()
+                                .unwrap_or_else(|| "Bluetooth is offline".into()),
+                            (st.next_retry_at - now).max(0) as u64,
+                        ));
+                    }
+                    let abort = Signal::new();
+                    st.abort = Some(abort.clone());
+                    abort
+                };
+                let inner = self.clone();
+                let attempt = shared(async move {
+                    let result = inner.connect_once(&abort).await;
+                    let result = inner.finish_connect(result);
+                    *inner.connecting.lock().unwrap() = None;
+                    result
+                });
+                *connecting = Some(attempt.clone());
+                attempt
+            }
+        };
+        attempt.await
+    }
+
+    fn finish_connect(&self, result: Result<()>) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        match result {
+            Ok(()) => {
+                st.failures = 0;
+                st.native_failures = 0;
+                st.next_retry_at = 0;
+                st.last_error = None;
+                Ok(())
+            }
+            Err(error) => {
+                if let BleError::Deadline { label } = &error {
+                    if NATIVE_LABELS.contains(&label.as_str()) {
+                        st.native_failures += 1;
+                        if st.native_failures >= 3 {
+                            st.reset_required = true;
+                        }
+                    }
+                }
+                let message = error.to_string();
+                st.last_error = Some(message.clone());
+                let wait = 30_000u64.min(5000 * 2u64.pow(st.failures.min(3)));
+                st.failures += 1;
+                st.next_retry_at = now_ms() + wait as i64;
+                eprintln!("BLE offline; retrying in {}s: {message}", wait / 1000);
+                Err(BleError::unavailable(message, wait))
+            }
+        }
+    }
+
+    async fn scan(
+        &self,
+        signal: &Signal,
+        addresses: &[u16],
+    ) -> Result<HashMap<String, crate::backend::Advertisement>> {
+        // Per-scan candidate map: only authenticated proxies of this network are
+        // kept, and it is dropped when the attempt ends.
+        let mut candidates = HashMap::new();
+        if !self.adapter.powered_on().await {
+            deadline(self.adapter.wait_powered_on(), 10_000, ADAPTER_LABEL).await?;
+        }
+        let mut advertisements = deadline(
+            self.adapter.start_scan(MESH_PROXY_SERVICE),
+            5000,
+            "Bluetooth scan start",
+        )
+        .await?;
+        let end = tokio::time::Instant::now() + Duration::from_millis(SCAN_MS);
+        let mut open = true;
+        loop {
+            tokio::select! {
+                () = signal.cancelled() => return Err(signal.reason()),
+                () = tokio::time::sleep_until(end) => break,
+                advertisement = advertisements.recv(), if open => match advertisement {
+                    Some(advertisement) => {
+                        if advertisement
+                            .service(MESH_PROXY_SERVICE)
+                            .is_some_and(|data| self.crypto.matches_advertisement(data, addresses))
+                        {
+                            candidates.insert(advertisement.id.clone(), advertisement);
+                        }
+                    }
+                    None => open = false,
+                },
+            }
+        }
+        Ok(candidates)
+    }
+
+    async fn connect_once(self: &Arc<Self>, signal: &Signal) -> Result<()> {
+        self.state.lock().unwrap().closing = false;
+        // Nothing is connected here, so the stack's discovery cache can be dropped safely.
+        self.adapter.clear_scan_cache().await;
+        let config = self.config();
+        let addresses: Vec<u16> = config.lights.iter().map(|light| light.address).collect();
+        let scanned = self.scan(signal, &addresses).await;
+        let stopped = deadline(self.adapter.stop_scan(), 3000, "Bluetooth scan stop").await;
+        stopped?;
+        let candidates = scanned?;
+        if candidates.is_empty() {
+            return Err(BleError::msg(
+                "No powered mesh proxy found; lights may be disconnected from mains power.",
+            ));
+        }
+        signal.check()?;
+        let mut sorted: Vec<_> = candidates.into_values().collect();
+        sorted.sort_by_key(|advertisement| std::cmp::Reverse(advertisement.rssi.unwrap_or(-127)));
+        let chosen = {
+            let mut st = self.state.lock().unwrap();
+            let index = st.candidate_offset % sorted.len();
+            st.candidate_offset = st.candidate_offset.wrapping_add(1);
+            sorted.swap_remove(index)
+        };
+        eprintln!(
+            "Connecting to mesh proxy {} ({} dBm)",
+            chosen.id,
+            chosen
+                .rssi
+                .map_or_else(|| "?".into(), |rssi| rssi.to_string())
+        );
+        let peripheral = self.adapter.peripheral(&chosen.id).await?;
+        let generation = self
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        self.state.lock().unwrap().peripheral = Some((generation, peripheral.clone()));
+        {
+            let inner = Arc::downgrade(self);
+            let watched = peripheral.clone();
+            tokio::spawn(async move {
+                watched.disconnected().await;
+                if let Some(inner) = inner.upgrade() {
+                    inner.on_disconnected(generation);
+                }
+            });
+        }
+        let result = self
+            .establish(generation, &peripheral, signal, &config)
+            .await;
+        if result.is_err() {
+            self.disconnect().await;
+        }
+        result
+    }
+
+    fn on_disconnected(&self, generation: u64) {
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.peripheral.as_ref().map(|(g, _)| *g) != Some(generation) {
+                return;
+            }
+            st.initialized = false;
+            st.input = None;
+            if let Some(task) = st.notify_task.take() {
+                task.abort();
+            }
+        }
+        self.emit(Event::Lost);
+    }
+
+    async fn establish(
+        self: &Arc<Self>,
+        generation: u64,
+        peripheral: &Arc<dyn BlePeripheral>,
+        signal: &Signal,
+        config: &MeshConfig,
+    ) -> Result<()> {
+        let pending = {
+            let peripheral = peripheral.clone();
+            shared(async move { peripheral.connect().await })
+        };
+        self.state.lock().unwrap().pending_connect = Some(pending.clone());
+        deadline(pending, 10_000, "BLE connect").await?;
+        self.state.lock().unwrap().pending_connect = None;
+        signal.check()?;
+        let characteristics =
+            deadline(peripheral.discover_proxy(), 8000, "BLE service discovery").await?;
+        signal.check()?;
+        {
+            let mut st = self.state.lock().unwrap();
+            st.input = Some(generation);
+            st.without_response = !characteristics.supports_write_with_response;
+            st.iv = None;
+            st.assembler = ProxyAssembler::new();
+        }
+        let beacon_events = self.events.subscribe();
+        let beacon_until = tokio::time::Instant::now() + Duration::from_millis(8000);
+        let mut notifications = deadline(peripheral.subscribe(), 5000, "BLE subscribe").await?;
+        let task = {
+            let inner = Arc::downgrade(self);
+            tokio::spawn(async move {
+                while let Some(fragment) = notifications.recv().await {
+                    let Some(inner) = inner.upgrade() else { break };
+                    inner.notify(generation, &fragment);
+                }
+            })
+        };
+        {
+            let mut st = self.state.lock().unwrap();
+            if let Some(old) = st.notify_task.replace(task.abort_handle()) {
+                old.abort();
+            }
+        }
+        self.wait(beacon_events, beacon_until, "beacon", |event| {
+            Ok(matches!(event, Event::Beacon).then_some(()))
+        })
+        .await?;
+        sleep(500, None).await?;
+        self.configure_filter(&[0, 0], 0).await?;
+        let mut addresses = vec![1u8];
+        addresses.extend_from_slice(&config.source.to_be_bytes());
+        // Amaran firmware sends menu replies to the original provisioner, not the request source.
+        addresses.extend_from_slice(&1u16.to_be_bytes());
+        self.configure_filter(&addresses, 2).await?;
+        signal.check()?;
+        let iv = {
+            let mut st = self.state.lock().unwrap();
+            st.initialized = true;
+            st.iv
+        };
+        eprintln!(
+            "Authenticated mesh proxy ready (IV {}, source {})",
+            iv.map_or_else(|| "undefined".into(), |iv| iv.to_string()),
+            config.source
+        );
+        Ok(())
+    }
+
+    async fn configure_filter(&self, data: &[u8], count: u16) -> Result<()> {
+        let events = self.events.subscribe();
+        let until = tokio::time::Instant::now() + Duration::from_millis(4000);
+        self.send_network(0, data, true, true, None).await?;
+        self.wait(events, until, "filter", |event| {
+            Ok(match event {
+                Event::Filter(value)
+                    if value.len() == 4
+                        && value[0] == 3
+                        && value[1] == 0
+                        && u16::from_be_bytes([value[2], value[3]]) == count =>
+                {
+                    Some(())
+                }
+                _ => None,
+            })
+        })
+        .await
+    }
+
+    async fn send_network(
+        &self,
+        destination: u16,
+        transport: &[u8],
+        control: bool,
+        proxy: bool,
+        sequence: Option<u32>,
+    ) -> Result<()> {
+        let sequence = match sequence {
+            Some(sequence) => sequence,
+            None => self.take_sequence()?,
+        };
+        let (iv, input, peripheral, without_response) = {
+            let st = self.state.lock().unwrap();
+            let iv = st
+                .iv
+                .ok_or_else(|| BleError::msg("No authenticated network beacon"))?;
+            (
+                iv,
+                st.input,
+                st.peripheral.as_ref().map(|(_, p)| p.clone()),
+                st.without_response,
+            )
+        };
+        let source = self.config.read().unwrap().source;
+        let data = self.crypto.network(
+            &NetworkMessage {
+                destination,
+                transport: transport.to_vec(),
+                control,
+                sequence,
+                source,
+                iv,
+            },
+            proxy,
+        )?;
+        let _writing = self.write_lock.lock().await;
+        let disconnected = || {
+            let st = self.state.lock().unwrap();
+            input.is_none() || input != st.input || st.closing
+        };
+        let result = async {
+            let Some(peripheral) = peripheral else {
+                return Err(BleError::msg("BLE proxy is disconnected"));
+            };
+            if disconnected() {
+                return Err(BleError::msg("BLE proxy is disconnected"));
+            }
+            for fragment in proxy_fragments(if proxy { 2 } else { 0 }, &data, DEFAULT_FRAGMENT_SIZE)
+            {
+                if disconnected() {
+                    return Err(BleError::msg("BLE proxy is disconnected"));
+                }
+                deadline(
+                    peripheral.write(&fragment, without_response),
+                    3000,
+                    "BLE write",
+                )
+                .await?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = &result {
+            eprintln!("BLE write failed: {error}");
+        }
+        result
+    }
+
+    async fn send(&self, destination: u16, payload: &[u8]) -> Result<()> {
+        let iv = self.state.lock().unwrap().iv;
+        let (true, Some(iv)) = (self.ready(), iv) else {
+            return Err(BleError::msg("BLE proxy is not ready"));
+        };
+        let sequence = self.take_sequence()?;
+        let mut access = vec![0x26];
+        access.extend_from_slice(payload);
+        let source = self.config.read().unwrap().source;
+        let lower = self
+            .crypto
+            .access(&access, sequence, source, destination, iv)?;
+        self.send_network(destination, &lower, false, false, Some(sequence))
+            .await
+    }
+
+    async fn read_packet<T>(
+        &self,
+        address: u16,
+        query: &[u8],
+        decode: fn(&[u8]) -> amaran_mesh::Result<Option<T>>,
+    ) -> Result<T> {
+        let events = self.events.subscribe();
+        let until = tokio::time::Instant::now() + Duration::from_millis(3500);
+        self.send(address, query).await?;
+        self.wait(events, until, "access", |event| match event {
+            Event::Access(message)
+                if !message.device_key
+                    && message.source == address
+                    && matches!(message.data.first(), Some(0x26 | 0x27)) =>
+            {
+                Ok(decode(&message.data[1..])?)
+            }
+            _ => Ok(None),
+        })
+        .await
+    }
+
+    async fn configuration(
+        self: &Arc<Self>,
+        address: u16,
+        request: &[u8],
+        accept: Accept,
+    ) -> Result<Vec<u8>> {
+        if !self.ready() {
+            self.connect().await?;
+        }
+        let iv = self.state.lock().unwrap().iv;
+        let (true, Some(iv)) = (self.ready(), iv) else {
+            return Err(BleError::msg("BLE proxy is not ready"));
+        };
+        let (key, source) = {
+            let config = self.config.read().unwrap();
+            let key = config
+                .lights
+                .iter()
+                .find(|light| light.address == address)
+                .and_then(|light| light.device_key.clone());
+            (key, config.source)
+        };
+        let key = key.ok_or_else(|| {
+            BleError::msg("Device Key is unavailable; import matching Desktop keys first")
+        })?;
+        let sequence = self.take_sequence()?;
+        let payload = self
+            .crypto
+            .device_access(&key, request, sequence, source, address, iv)?;
+        let events = self.events.subscribe();
+        let until = tokio::time::Instant::now() + Duration::from_millis(5000);
+        self.send_network(address, &payload, false, false, Some(sequence))
+            .await?;
+        let debug = self.debug;
+        self.wait(events, until, "access", |event| {
+            Ok(match event {
+                Event::Access(message) if message.device_key && message.source == address => {
+                    let data = &message.data;
+                    if debug
+                        && data.first() == Some(&0x80)
+                        && matches!(data.get(1), Some(0x1f | 0x2a | 0x2c))
+                    {
+                        eprintln!("Configuration status {address}: {}", hex(data));
+                    }
+                    accept(data).then(|| data.clone())
+                }
+                _ => None,
+            })
+        })
+        .await
+    }
+
+    fn notify(self: &Arc<Self>, generation: u64, fragment: &[u8]) {
+        if let Err(error) = self.try_notify(generation, fragment) {
+            eprintln!("Rejected BLE notification: {error}");
+        }
+    }
+
+    fn try_notify(self: &Arc<Self>, generation: u64, fragment: &[u8]) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        if st.input != Some(generation) {
+            return Ok(());
+        }
+        let Some(pdu) = st.assembler.push(fragment)? else {
+            return Ok(());
+        };
+        if pdu.kind == 1 {
+            let iv = self.crypto.read_beacon(&pdu.data)?;
+            st.iv = Some(iv);
+            drop(st);
+            self.emit(Event::Beacon);
+            return Ok(());
+        }
+        let Some(iv) = st.iv else { return Ok(()) };
+        if pdu.kind != 0 && pdu.kind != 2 {
+            return Ok(());
+        }
+        let message = self.crypto.read_network(&pdu.data, iv, pdu.kind == 2)?;
+        if pdu.kind == 2 {
+            drop(st);
+            self.emit(Event::Filter(message.transport));
+            return Ok(());
+        }
+        if self.debug {
+            eprintln!(
+                "Mesh network RX source={} destination={} control={} transport={}",
+                message.source,
+                message.destination,
+                message.control,
+                hex(&message.transport)
+            );
+        }
+        let config = self.config.read().unwrap();
+        if message.control || ![config.source, 1].contains(&message.destination) {
+            return Ok(());
+        }
+        let Some(light) = config
+            .lights
+            .iter()
+            .find(|light| light.address == message.source)
+        else {
+            return Ok(());
+        };
+        let lower = &message.transport;
+        let Some(&first) = lower.first() else {
+            return Err(BleError::msg("Truncated mesh transport"));
+        };
+        let device_key = first & 0x40 == 0;
+        let key = if device_key {
+            light.device_key.clone()
+        } else {
+            None
+        };
+        drop(config);
+        if device_key {
+            if first & 63 != 0 || key.is_none() {
+                return Ok(());
+            }
+        } else if first & 127 != 0x40 | self.crypto.aid() {
+            return Ok(());
+        }
+        let decode = |data: &[u8], sequence: u32, mic: bool| -> Result<Vec<u8>> {
+            Ok(match &key {
+                Some(key) => self
+                    .crypto
+                    .read_device_access(key, data, &message, sequence, mic)?,
+                None => self.crypto.read_access(data, &message, sequence, mic)?,
+            })
+        };
+        if first & 128 == 0 {
+            let data = decode(&lower[1..], message.sequence, false)?;
+            drop(st);
+            self.emit_access(&message, data, message.sequence, device_key);
+            return Ok(());
+        }
+        if lower.len() < 5 {
+            return Err(BleError::msg("Truncated segmented transport"));
+        }
+        let zero = (u32::from(lower[1] & 127) << 6) | u32::from(lower[2] >> 2);
+        let index = ((lower[2] & 3) << 3) | (lower[3] >> 5);
+        let count = (lower[3] & 31) + 1;
+        let key_name = format!(
+            "{}:{}:{}:{}",
+            message.source,
+            message.iv,
+            zero,
+            if device_key { "device" } else { "app" }
+        );
+        let now = Instant::now();
+        st.segments
+            .retain(|_, entry| now.duration_since(entry.started) <= SEGMENT_TIMEOUT);
+        let segments = st.segments.entry(key_name.clone()).or_insert_with(|| {
+            let mut sequence = (message.sequence & !8191) | zero;
+            if sequence > message.sequence {
+                sequence = sequence.wrapping_sub(8192) & 0xff_ffff;
+            }
+            Segments {
+                chunks: HashMap::new(),
+                count,
+                sequence,
+                mic: lower[1] & 128 != 0,
+                started: now,
+            }
+        });
+        if index >= count || count != segments.count {
+            return Err(BleError::msg("Inconsistent segmented transport"));
+        }
+        segments.chunks.insert(index, lower[4..].to_vec());
+        if segments.chunks.len() != usize::from(count) {
+            return Ok(());
+        }
+        let encrypted: Vec<u8> = (0..count)
+            .flat_map(|i| segments.chunks.get(&i).cloned().unwrap_or_default())
+            .collect();
+        let (sequence, mic) = (segments.sequence, segments.mic);
+        let decoded = decode(&encrypted, sequence, mic)?;
+        let mut ack = vec![0u8; 7];
+        ack[1..3].copy_from_slice(&((zero << 2) as u16).to_be_bytes());
+        let blocks: u32 = if count == 32 {
+            u32::MAX
+        } else {
+            (1u32 << count) - 1
+        };
+        ack[3..7].copy_from_slice(&blocks.to_be_bytes());
+        st.segments.remove(&key_name);
+        drop(st);
+        let inner = self.clone();
+        let source = message.source;
+        tokio::spawn(async move {
+            if let Err(error) = inner.send_network(source, &ack, true, false, None).await {
+                eprintln!("Segment acknowledgement failed: {error}");
+            }
+        });
+        self.emit_access(&message, decoded, sequence, device_key);
+        Ok(())
+    }
+
+    fn emit_access(
+        &self,
+        message: &NetworkMessage,
+        data: Vec<u8>,
+        sequence: u32,
+        device_key: bool,
+    ) {
+        {
+            let mut st = self.state.lock().unwrap();
+            if let Some(&(iv, last)) = st.received.get(&message.source) {
+                if message.iv < iv || (message.iv == iv && sequence <= last) {
+                    return;
+                }
+            }
+            st.received.insert(message.source, (message.iv, sequence));
+        }
+        if self.debug && !device_key {
+            eprintln!(
+                "Mesh RX source={} sequence={sequence} access={}",
+                message.source,
+                hex(&data)
+            );
+        }
+        self.emit(Event::Access(AccessMessage {
+            source: message.source,
+            data,
+            device_key,
+        }));
+    }
+
+    async fn disconnect(&self) {
+        let (abort, peripheral, pending) = {
+            let mut st = self.state.lock().unwrap();
+            st.closing = true;
+            st.initialized = false;
+            st.input = None;
+            if let Some(task) = st.notify_task.take() {
+                task.abort();
+            }
+            (
+                st.abort.clone(),
+                st.peripheral.as_ref().map(|(_, p)| p.clone()),
+                st.pending_connect.clone(),
+            )
+        };
+        if let Some(abort) = abort {
+            abort.abort_with(BleError::unavailable("BLE connection cancelled", 0));
+        }
+        self.emit(Event::Lost);
+        if let Some(peripheral) = peripheral {
+            if peripheral.state() != PeripheralState::Disconnected {
+                let result = async {
+                    if peripheral.state() == PeripheralState::Connecting {
+                        peripheral.cancel_connect();
+                        if let Some(pending) = pending {
+                            deadline(
+                                async {
+                                    if let Err(error) = pending.await {
+                                        eprintln!("BLE connection cancelled: {error}");
+                                    }
+                                    Ok(())
+                                },
+                                3000,
+                                "BLE connect cancellation",
+                            )
+                            .await?;
+                        }
+                        sleep(200, None).await?;
+                    }
+                    if peripheral.state() != PeripheralState::Disconnected {
+                        deadline(peripheral.disconnect(), 3000, "BLE disconnect").await?;
+                    }
+                    Ok::<(), BleError>(())
+                }
+                .await;
+                if let Err(error) = result {
+                    eprintln!("{error}");
+                    let mut st = self.state.lock().unwrap();
+                    st.last_error = Some(error.to_string());
+                    st.reset_required = true;
+                }
+            }
+        }
+        let mut st = self.state.lock().unwrap();
+        st.pending_connect = None;
+        st.peripheral = None;
+        st.segments.clear();
+    }
+}
+
+pub(crate) fn hex(data: &[u8]) -> String {
+    data.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[async_trait]
+impl MeshLink for MeshTransport {
+    fn ready(&self) -> bool {
+        self.inner.ready()
+    }
+    fn connection_status(&self) -> Option<ConnectionStatus> {
+        Some(self.status())
+    }
+    async fn connect(&self) -> Result<()> {
+        self.inner.connect().await
+    }
+    async fn disconnect(&self) {
+        self.inner.disconnect().await;
+    }
+    async fn send(&self, address: u16, payload: &[u8]) -> Result<()> {
+        self.inner.send(address, payload).await
+    }
+    async fn read_state(&self, address: u16) -> Result<FixtureState> {
+        self.inner
+            .read_packet(address, &read_state_packet(), decode_state)
+            .await
+    }
+    async fn read_fan(&self, address: u16) -> Result<FanState> {
+        self.inner
+            .read_packet(address, &read_fan_packet(), decode_fan)
+            .await
+    }
+    async fn read_product_info(&self, address: u16) -> Result<ProductInfo> {
+        self.inner
+            .read_packet(address, &read_product_packet(), decode_product_info)
+            .await
+    }
+    fn supports_configuration(&self) -> bool {
+        true
+    }
+    async fn configuration(&self, address: u16, request: &[u8], accept: Accept) -> Result<Vec<u8>> {
+        self.inner.configuration(address, request, accept).await
+    }
+    async fn discover_unprovisioned(&self) -> Result<Vec<UnprovisionedDevice>> {
+        crate::provisioning::discover_unprovisioned(self.inner.adapter.as_ref()).await
+    }
+}
+
+impl std::fmt::Debug for MeshTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MeshTransport")
+            .field("status", &self.status())
+            .finish_non_exhaustive()
+    }
+}

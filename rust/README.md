@@ -1,0 +1,140 @@
+# amaran-cli (Rust port)
+
+A Cargo workspace that ports the TypeScript CLI, the circadian engine and the
+direct-BLE daemon to Rust. The binary is called `amaran-cli` and accepts the same
+commands, options, config files and output as the Node.js CLI.
+
+| Crate | Contents |
+| --- | --- |
+| `amaran-mesh` | Bluetooth Mesh crypto, fixture packets, state decoding, `mesh.json` and sequence-store compatibility |
+| `amaran-circadian` | Daylight curves, sun position, schedules, weather and per-light targets |
+| `amaran-ble` | btleplug transport, `VerifiedController`, the loopback HTTP API and dashboard, daemon startup and shutdown |
+| `amaran-cli` | The clap CLI, config handling, the HTTP client for the daemon, and `ble serve` with the in-daemon circadian scheduler |
+
+Dependencies point one way only: `amaran-cli` → `amaran-ble` → `amaran-mesh`,
+and `amaran-cli` → `amaran-circadian`. The circadian scheduler lives in
+`amaran-cli` (`src/circadian_scheduler.rs`, `src/dashboard_status.rs`,
+`src/ble_daemon.rs`), because it needs the CLI config, and plugs into the daemon
+through `amaran_ble::circadian::CircadianService`.
+
+## Build and install
+
+```sh
+# from a checkout
+cargo install --path rust/crates/amaran-cli
+# or straight from GitHub
+cargo install --git https://github.com/theontho/amaran-cli amaran-cli
+```
+
+This installs `~/.cargo/bin/amaran-cli`. It has the same name as the Node.js CLI,
+so check which one comes first on `PATH` (or call it by its full path).
+
+On Linux, btleplug uses BlueZ over D-Bus, so the build needs the D-Bus headers:
+
+```sh
+sudo apt install libdbus-1-dev pkg-config
+```
+
+The daemon needs a running `bluetoothd`. Its user also needs permission to use
+BlueZ over the system bus. On Debian and Raspberry Pi OS that means membership
+of the `bluetooth` group.
+
+To type-check the Linux Bluetooth backend from macOS without the Debian
+headers, point pkg-config at a stub `dbus-1.pc` (it only has to declare
+`Version: 1.14`). Checking does not link, so the stub is enough:
+
+```sh
+PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_LIBDIR=/path/to/stub-dir \
+  cargo check -p amaran-ble --target x86_64-unknown-linux-gnu
+```
+
+`amaran-cli` itself also compiles C code for TLS (`ring`, `aws-lc-sys`). That
+needs a Linux C toolchain and libc headers, so build it on the target machine
+(Debian's `build-essential` is enough).
+
+## Running the daemon
+
+```sh
+amaran-cli ble import lights.json        # once: writes <config>/ble/mesh.json and sequence.json
+amaran-cli ble serve --port 2708         # foreground, loopback only
+amaran-cli ble service install           # macOS LaunchAgent (install|start|stop|status)
+```
+
+`ble serve` runs the circadian loop itself when the config has
+`circadianDaemon` (`amaran-cli config --circadian-runner daemon`). The first run
+happens 5 s after startup, then every `intervalSeconds` (10–86400, default 60).
+A disabled loop re-reads the config every 30 s, and a change made from the
+dashboard applies at once. The daemon logs a `Circadian: …` line only when the
+outcome changes. With `--service-mode`, every line gets an ISO timestamp and
+oversized service logs are rotated, as in the Node.js CLI.
+
+When the native Bluetooth stack is stuck, the daemon logs
+`BLE native transport is stuck; exiting for supervised adapter recovery: …` and
+exits with status 1 so that its service manager restarts it.
+
+### Linux systemd
+
+[`scripts/amaran-ble-rust.conf`](scripts/amaran-ble-rust.conf) is a drop-in for
+an existing system-level `amaran-ble.service`. Install it as
+`/etc/systemd/system/amaran-ble.service.d/rust.conf`, set its `ExecStart` to the
+Rust binary, then run `systemctl daemon-reload` and restart the service.
+
+Do **not** use the Node.js drop-in
+[`../scripts/amaran-ble-recovery.conf`](../scripts/amaran-ble-recovery.conf)
+with the Rust daemon. That drop-in takes `hci0` down for noble's exclusive HCI
+user channel. The Rust drop-in does the following instead:
+
+- keeps `hci0` up and managed by `bluetoothd`;
+- unsets `HCI_CHANNEL_USER`;
+- keeps the `rfkill unblock` and `hciconfig hci0 up` pre-steps;
+- keeps `Restart=on-failure`.
+
+A sandboxed unit must still allow `AF_UNIX`, so the daemon can reach
+`/run/dbus/system_bus_socket`.
+
+## What is ported
+
+Ported:
+
+- every command that talks to the daemon over HTTP;
+- `config`;
+- the circadian commands (`auto-cct`, `schedule`, the service and weather commands);
+- the full BLE daemon (`ble serve`), including the in-daemon circadian
+  scheduler and the dashboard's circadian status and settings routes;
+- `ble service` and `ble import`.
+
+Not ported yet (the commands exist, but fail with a clear error):
+
+- the Amaran Desktop (WebSocket) backend, `desktop discover` and
+  `desktop firmware update`;
+- live capture in `ble microphone` and `ble picker --camera`. `ble audio` and
+  `ble picker --image` work.
+
+## Parity and tests
+
+Behaviour is checked against the TypeScript implementation rather than
+re-specified:
+
+- **Golden vectors.** Scripts under `crates/*/tests/fixtures/` (run with `tsx`)
+  generate the vectors from the TypeScript code. They cover the mesh crypto and
+  packets (`amaran-mesh/tests/*_vectors.rs`) and the circadian math
+  (`amaran-circadian/tests/golden.rs`). Integers must match exactly. Floats are
+  compared to within 1e-12 relative.
+- **Ported test suites.** The Vitest suites are translated test by test. For
+  example, `amaran-cli/tests/circadian_scheduler.rs` is
+  `circadianScheduler.test.ts`, with the same fake controller, timers and
+  expectations.
+- **CLI output.** `amaran-cli/tests/*.rs` run the binary against a fake daemon
+  and temp config directories (`AMARAN_CLI_CONFIG_DIR`). They compare stdout,
+  stderr and exit codes with the Node.js CLI's output.
+- **Daemon end to end.** `amaran-ble/tests/daemon.rs` and
+  `amaran-cli/tests/ble_daemon.rs` run the real daemon over a fake Bluetooth
+  adapter. No test touches real Bluetooth, a running daemon or the user's
+  config.
+
+```sh
+cd rust
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```

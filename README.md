@@ -33,6 +33,18 @@ It's not as obvious, but this repo is published on npm too: https://www.npmjs.co
    npm install -g .
    ```
 
+### Rust build
+
+A native Rust port with the same commands, config files and BLE daemon lives in
+[`rust/`](rust/README.md). It starts in milliseconds and the daemon uses about a
+tenth of the memory, which suits a Raspberry Pi:
+
+```bash
+cargo install --git https://github.com/theontho/amaran-cli amaran-cli
+```
+
+The binary is also called `amaran-cli`, so check which one comes first on `PATH`.
+
 ## Prerequisites
 
 - Default direct BLE backend: macOS with Bluetooth permission for Node and a private mesh configuration imported from the previous BLE project. The included daemon listens on `http://127.0.0.1:2708`; Amaran Desktop is not required at runtime.

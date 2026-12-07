@@ -1,0 +1,51 @@
+//! Sets `AMARAN_CLI_VERSION` to the npm package version (`../../../package.json`) so the Rust
+//! binary reports the same version as the TypeScript CLI. Outside the repository (e.g. a
+//! crates.io install) it falls back to the crate version.
+
+use std::path::Path;
+
+fn main() {
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+    let package_json = Path::new(&manifest).join("../../../package.json");
+    println!("cargo:rerun-if-changed={}", package_json.display());
+    let version = std::fs::read_to_string(&package_json)
+        .ok()
+        .and_then(|text| npm_version(&text))
+        .unwrap_or_else(|| std::env::var("CARGO_PKG_VERSION").unwrap_or_default());
+    println!("cargo:rustc-env=AMARAN_CLI_VERSION={version}");
+}
+
+/// The top-level `"version"` string of a package.json, found without a JSON parser so the
+/// build script needs no dependencies.
+fn npm_version(text: &str) -> Option<String> {
+    let mut depth = 0usize;
+    let mut chars = text.char_indices().peekable();
+    while let Some((index, c)) = chars.next() {
+        match c {
+            '{' | '[' => depth += 1,
+            '}' | ']' => depth = depth.saturating_sub(1),
+            '"' => {
+                let start = index + 1;
+                let mut end = start;
+                let mut escaped = false;
+                for (i, ch) in chars.by_ref() {
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        end = i;
+                        break;
+                    }
+                }
+                if depth == 1 && &text[start..end] == "version" {
+                    let rest = text[end + 1..].trim_start().strip_prefix(':')?.trim_start();
+                    let value = rest.strip_prefix('"')?;
+                    return Some(value[..value.find('"')?].to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}

@@ -57,3 +57,6 @@ Desktop.ini
 
 # Local hardware captures and reports (may contain private images)
 /artifacts/
+
+# Rust
+/rust/target/

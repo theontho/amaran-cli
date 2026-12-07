@@ -1,0 +1,1226 @@
+//! Loopback HTTP API and dashboard (port of `server.ts`).
+//!
+//! Routes, methods, JSON shapes and status codes match the TypeScript daemon
+//! so the CLI's HTTP client and the dashboard work unchanged: `{ok:true,
+//! result}` on success (`verified:true` for read-back results), `{ok:false,
+//! error}` with 400, 503 (+`retry-after`) when Bluetooth is unavailable or a
+//! deadline passed, 403 for cross-origin browser requests and 404 for
+//! unknown routes.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::response::Response;
+use futures::FutureExt;
+use futures::future::{BoxFuture, Shared};
+use indexmap::IndexMap;
+use serde_json::{Map, Value, json};
+use tokio::sync::Notify;
+
+use amaran_mesh::capabilities::{capabilities, validate_action};
+use amaran_mesh::programs::Targets;
+use amaran_mesh::telink::{parse_fan_mode_value, validate_fan_rpm};
+use amaran_mesh::{FanMode, FixtureState};
+
+use crate::circadian::CircadianService;
+use crate::clock::{Signal, deadline, iso_now, now_ms};
+use crate::controller::{Args, NativeAction, VerifiedController};
+use crate::dashboard::{
+    DASHBOARD_CSS, DASHBOARD_FAVICON, DASHBOARD_HTML, DASHBOARD_JS, DashboardStatus,
+    DashboardStore, JsNumber, LuxSettings, estimate_lux, simulated_cct_for_state,
+};
+use crate::error::{BleError, Result};
+use crate::library::{Collection, LocalLibrary, NativeStatus};
+use crate::programs::{Programs, TargetResolver};
+
+const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+
+pub use crate::controller::PersistMesh;
+
+#[derive(Default)]
+pub struct ServerOptions {
+    pub persist_mesh: Option<PersistMesh>,
+    /// Dashboard store; defaults to an in-memory store.
+    pub dashboard: Option<Arc<DashboardStore>>,
+    pub lux: LuxSettings,
+    pub circadian: Option<Arc<dyn CircadianService>>,
+    /// Refresh the dashboard status in the background (`monitor` in TypeScript).
+    pub monitor: bool,
+    /// When set, API routes require `Authorization: Bearer <key>`. The
+    /// TypeScript daemon never enforced the key the CLI sends; leave unset
+    /// for parity (and for the dashboard, which cannot send it).
+    pub api_key: Option<String>,
+}
+
+type SharedStatus = Shared<BoxFuture<'static, Result<DashboardStatus>>>;
+
+struct AppState {
+    controller: VerifiedController,
+    library: Arc<LocalLibrary>,
+    programs: Arc<Programs>,
+    dashboard: Arc<DashboardStore>,
+    options: ServerOptions,
+    status_refresh: Mutex<Option<SharedStatus>>,
+    monitoring: AtomicBool,
+    monitor_stop: Notify,
+}
+
+/// The HTTP API. Clone handles share state.
+#[derive(Clone)]
+pub struct BleServer {
+    state: Arc<AppState>,
+}
+
+fn resolve_targets(
+    controller: &VerifiedController,
+    library: &LocalLibrary,
+    targets: &Targets,
+) -> Result<Vec<String>> {
+    match targets {
+        Targets::All(_) => Ok(controller.light_keys()),
+        Targets::Keys(keys) => {
+            let mut out: Vec<String> = Vec::new();
+            for key in keys {
+                let members = if key.starts_with("group:") {
+                    library.group(key)?.members
+                } else {
+                    vec![key.clone()]
+                };
+                for member in members {
+                    if !out.contains(&member) {
+                        out.push(member);
+                    }
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+impl BleServer {
+    pub fn new(
+        controller: VerifiedController,
+        library: Arc<LocalLibrary>,
+        mut options: ServerOptions,
+    ) -> Result<Self> {
+        let dashboard = match options.dashboard.take() {
+            Some(dashboard) => dashboard,
+            None => Arc::new(DashboardStore::new(None, &controller.light_keys())?),
+        };
+        let resolver: TargetResolver = {
+            let (controller, library) = (controller.clone(), library.clone());
+            Arc::new(move |targets: &Targets| resolve_targets(&controller, &library, targets))
+        };
+        let programs = Arc::new(Programs::new(controller.clone(), resolver));
+        Ok(Self {
+            state: Arc::new(AppState {
+                controller,
+                library,
+                programs,
+                dashboard,
+                options,
+                status_refresh: Mutex::new(None),
+                monitoring: AtomicBool::new(false),
+                monitor_stop: Notify::new(),
+            }),
+        })
+    }
+
+    pub fn router(&self) -> Router {
+        Router::new()
+            .fallback(handle)
+            .with_state(self.state.clone())
+    }
+
+    pub fn programs(&self) -> &Arc<Programs> {
+        &self.state.programs
+    }
+
+    pub fn dashboard(&self) -> &Arc<DashboardStore> {
+        &self.state.dashboard
+    }
+
+    /// Starts background readback if `monitor` was requested (call once listening).
+    pub fn start_monitoring(&self) {
+        if !self.state.options.monitor || self.state.monitoring.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let state = self.state.clone();
+        tokio::spawn(async move {
+            while state.monitoring.load(Ordering::SeqCst) {
+                if let Err(error) = refresh_status(&state).await {
+                    eprintln!("BLE background readback unavailable: {error}");
+                }
+                if !state.monitoring.load(Ordering::SeqCst) {
+                    break;
+                }
+                let next_retry = state
+                    .controller
+                    .link()
+                    .connection_status()
+                    .map_or(0, |status| status.next_retry_at);
+                let wait = 10_000.max(next_retry - now_ms()) as u64;
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_millis(wait)) => {}
+                    () = state.monitor_stop.notified() => break,
+                }
+            }
+        });
+    }
+
+    pub fn stop_monitoring(&self) {
+        self.state.monitoring.store(false, Ordering::SeqCst);
+        self.state.monitor_stop.notify_waiters();
+    }
+
+    pub async fn stop_programs(&self) {
+        self.state.programs.close().await;
+    }
+}
+
+fn refresh_status(state: &Arc<AppState>) -> SharedStatus {
+    let mut slot = state.status_refresh.lock().unwrap();
+    if let Some(refresh) = slot.as_ref() {
+        return refresh.clone();
+    }
+    let owner = state.clone();
+    let task = tokio::spawn(async move {
+        let result = refresh_once(&owner).await;
+        *owner.status_refresh.lock().unwrap() = None;
+        result
+    });
+    let refresh = async move {
+        task.await
+            .unwrap_or_else(|error| Err(BleError::msg(error.to_string())))
+    }
+    .boxed()
+    .shared();
+    *slot = Some(refresh.clone());
+    refresh
+}
+
+async fn refresh_once(state: &AppState) -> Result<DashboardStatus> {
+    let signal = Signal::timeout(8000);
+    let controller = &state.controller;
+    let keys = controller.light_keys();
+    let lighting = controller
+        .snapshot(Some(keys.clone()), false, Some(signal.clone()))
+        .await?;
+    let fans = controller.fans(keys, None, Some(signal), None).await?;
+    let config = controller.config();
+    let mut simulated_cct = IndexMap::new();
+    let mut estimated_lux = IndexMap::new();
+    for light in &config.lights {
+        let caps = capabilities(light);
+        let state_of = lighting.get(&light.key);
+        let simulated =
+            state_of.and_then(|state| simulated_cct_for_state(state, caps.cct_min, caps.cct_max));
+        simulated_cct.insert(light.key.clone(), simulated);
+        let lux = state_of.and_then(|s| {
+            estimate_lux(
+                state.options.lux.for_model(light.model.as_str()),
+                s,
+                simulated,
+            )
+        });
+        estimated_lux.insert(light.key.clone(), lux.map(JsNumber));
+    }
+    state.dashboard.save_status(DashboardStatus {
+        version: 1,
+        updated_at: iso_now(),
+        connected: controller.link().ready(),
+        lighting,
+        fans,
+        simulated_cct,
+        estimated_lux,
+    })
+}
+
+fn respond(status: StatusCode, content_type: &str, body: String, cache: &str) -> Response {
+    let mut response = Response::new(Body::from(body));
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    let set = |headers: &mut HeaderMap, name: header::HeaderName, value: &str| {
+        if let Ok(value) = HeaderValue::from_str(value) {
+            headers.insert(name, value);
+        }
+    };
+    set(headers, header::CONTENT_TYPE, content_type);
+    set(headers, header::CACHE_CONTROL, cache);
+    set(headers, header::CONTENT_SECURITY_POLICY, CSP);
+    set(headers, header::REFERRER_POLICY, "no-referrer");
+    set(headers, header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    set(headers, header::X_FRAME_OPTIONS, "DENY");
+    response
+}
+
+fn reply(status: StatusCode, value: Value) -> Response {
+    respond(status, "application/json", value.to_string(), "no-store")
+}
+
+fn ok(result: impl serde::Serialize) -> Result<Response> {
+    Ok(reply(
+        StatusCode::OK,
+        json!({ "ok": true, "result": serde_json::to_value(result)? }),
+    ))
+}
+
+fn verified(result: impl serde::Serialize) -> Result<Response> {
+    Ok(reply(
+        StatusCode::OK,
+        json!({ "ok": true, "verified": true, "result": serde_json::to_value(result)? }),
+    ))
+}
+
+fn decode_component(value: &str) -> Result<String> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = value
+                .get(i + 1..i + 3)
+                .ok_or_else(|| BleError::msg("URI malformed"))?;
+            out.push(u8::from_str_radix(hex, 16).map_err(|_| BleError::msg("URI malformed"))?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| BleError::msg("URI malformed"))
+}
+
+/// Request body reader with the TypeScript size limits.
+struct BodyReader(Option<Body>);
+
+impl BodyReader {
+    async fn object(&mut self, maximum: usize) -> Result<Args> {
+        let body = self.0.take().unwrap_or_default();
+        let bytes = axum::body::to_bytes(body, maximum)
+            .await
+            .map_err(|_| BleError::msg(format!("Request body exceeds {maximum} bytes")))?;
+        if bytes.is_empty() {
+            return Ok(Args::new());
+        }
+        match serde_json::from_slice::<Value>(&bytes) {
+            Ok(Value::Object(map)) => Ok(map),
+            Ok(_) => Err(BleError::msg("Expected a JSON object")),
+            Err(error) => Err(BleError::msg(format!("Invalid JSON: {error}"))),
+        }
+    }
+}
+
+// ----- zod-style body validation -----
+
+fn strict(body: &Args, allowed: &[&str]) -> Result<()> {
+    let unknown: Vec<String> = body
+        .keys()
+        .filter(|key| !allowed.contains(&key.as_str()))
+        .map(|key| format!("'{key}'"))
+        .collect();
+    if unknown.is_empty() {
+        Ok(())
+    } else {
+        Err(BleError::msg(format!(
+            "Unrecognized key(s) in object: {}",
+            unknown.join(", ")
+        )))
+    }
+}
+
+fn targets_field(body: &Args, key: &str) -> Result<Targets> {
+    match body.get(key) {
+        Some(Value::String(all)) if all == "all" => {
+            Ok(Targets::All(amaran_mesh::programs::AllTargets::All))
+        }
+        Some(Value::Array(items)) if !items.is_empty() => items
+            .iter()
+            .map(|item| item.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+            .map(Targets::Keys)
+            .ok_or_else(|| BleError::msg(format!("{key}: Expected string"))),
+        Some(Value::Array(_)) => Err(BleError::msg(format!(
+            "{key}: Array must contain at least 1 element(s)"
+        ))),
+        _ => Err(BleError::msg(format!(
+            "{key}: Expected \"all\" or an array of fixture keys"
+        ))),
+    }
+}
+
+fn optional_number(
+    body: &Args,
+    key: &str,
+    min: f64,
+    max: f64,
+    integer: bool,
+) -> Result<Option<f64>> {
+    match body.get(key) {
+        None => Ok(None),
+        Some(Value::Number(number)) => {
+            let value = number.as_f64().unwrap_or(f64::NAN);
+            if !(min..=max).contains(&value) || (integer && value.fract() != 0.0) {
+                return Err(BleError::msg(format!(
+                    "{key}: Number must be {}between {min} and {max}",
+                    if integer { "an integer " } else { "" }
+                )));
+            }
+            Ok(Some(value))
+        }
+        Some(_) => Err(BleError::msg(format!("{key}: Expected number"))),
+    }
+}
+
+fn required_number(body: &Args, key: &str, min: f64, max: f64) -> Result<f64> {
+    optional_number(body, key, min, max, false)?
+        .ok_or_else(|| BleError::msg(format!("{key}: Required")))
+}
+
+fn optional_string(body: &Args, key: &str) -> Result<Option<String>> {
+    match body.get(key) {
+        None => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(BleError::msg(format!("{key}: Expected string"))),
+    }
+}
+
+fn required_string(body: &Args, key: &str) -> Result<String> {
+    optional_string(body, key)?.ok_or_else(|| BleError::msg(format!("{key}: Required")))
+}
+
+fn optional_bool(body: &Args, key: &str) -> Result<Option<bool>> {
+    match body.get(key) {
+        None => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(BleError::msg(format!("{key}: Expected boolean"))),
+    }
+}
+
+fn record(body: &Args, key: &str) -> Result<Args> {
+    match body.get(key) {
+        Some(Value::Object(map)) => Ok(map.clone()),
+        _ => Err(BleError::msg(format!("{key}: Expected object"))),
+    }
+}
+
+fn fan_mode_field(body: &Args) -> Result<Option<Value>> {
+    match body.get("mode") {
+        None => Ok(None),
+        Some(value @ (Value::String(_) | Value::Number(_))) => Ok(Some(value.clone())),
+        Some(_) => Err(BleError::msg("mode: Expected string or number")),
+    }
+}
+
+impl AppState {
+    fn keys(&self, targets: &Targets) -> Result<Vec<String>> {
+        resolve_targets(&self.controller, &self.library, targets)
+    }
+
+    async fn manual(&self, keys: &[String], action: &str, args: &Args) -> Result<()> {
+        let unique: std::collections::HashSet<_> = keys.iter().collect();
+        if keys.is_empty() || unique.len() != keys.len() {
+            return Err(BleError::msg(
+                "Manual control requires unique, nonempty targets",
+            ));
+        }
+        for key in keys {
+            let light = self
+                .controller
+                .light(key)
+                .map_err(|_| BleError::msg(format!("Unknown fixture {key}")))?;
+            validate_action(&light, action, args)?;
+        }
+        self.programs.cancel_targets(keys).await;
+        Ok(())
+    }
+
+    async fn stop_for_fan(
+        &self,
+        keys: &[String],
+        mode: Option<&Value>,
+        rpm: Option<f64>,
+    ) -> Result<()> {
+        let Some(mode) = mode else { return Ok(()) };
+        let selected = parse_fan_mode_value(mode)?;
+        validate_fan_rpm(selected, rpm)?;
+        if selected != FanMode::Off && !(selected == FanMode::Manual && rpm == Some(0.0)) {
+            return Ok(());
+        }
+        let states = self
+            .controller
+            .fans(keys.to_vec(), None, None, None)
+            .await?;
+        for (key, state) in &states {
+            if !state.supported.supports(selected) {
+                return Err(BleError::msg(format!(
+                    "{key} does not advertise {selected} fan mode"
+                )));
+            }
+            if state.high_temperature {
+                return Err(BleError::msg(format!(
+                    "{key}: Thermal protection is active"
+                )));
+            }
+        }
+        self.programs.cancel_targets(keys).await;
+        Ok(())
+    }
+
+    fn health(&self) -> Value {
+        let config = self.controller.config();
+        let link = self.controller.link();
+        let circadian = self.options.circadian.as_ref();
+        let mut health = json!({
+            "ok": true,
+            "daemon": true,
+            "protocolVersion": 2,
+            "connected": link.ready(),
+        });
+        if let Some(status) = link.connection_status() {
+            health["connection"] = serde_json::to_value(status).unwrap_or(Value::Null);
+        }
+        health["features"] = json!({
+            "state": true,
+            "verifiedCommands": true,
+            "toggle": true,
+            "gm": true,
+            "fan": true,
+            "fanTargets": true,
+            "fanManualRpm": true,
+            "automaticCct": true,
+            "productInfo": true,
+            "transitions": true,
+            "effectTrigger": true,
+            "meshConfig": link.supports_configuration(),
+            "desktopImport": false,
+            "programs": true,
+            "effects": true,
+            "color": true,
+            "relative": true,
+            "batch": true,
+            "library": true,
+            "fade": true,
+            "dashboard": true,
+            "dashboardStatus": true,
+            "circadianDashboard": circadian.is_some(),
+            "circadianSettings": circadian.is_some_and(|c| c.supports_settings()),
+            "effectAnimationSpeed": true,
+            "savedTargetSelection": true,
+        });
+        health["lights"] = Value::Array(
+            config
+                .lights
+                .iter()
+                .map(|light| {
+                    let mut entry = json!({
+                        "key": light.key,
+                        "name": light.name,
+                        "mac": light.mac,
+                        "address": light.address,
+                        "model": light.model,
+                        "capabilities": capabilities(light),
+                    });
+                    if let Some(calibration) = self.options.lux.for_model(light.model.as_str()) {
+                        entry["luxCalibration"] =
+                            serde_json::to_value(calibration).unwrap_or(Value::Null);
+                    }
+                    entry
+                })
+                .collect(),
+        );
+        health["groups"] = serde_json::to_value(self.library.groups()).unwrap_or(Value::Null);
+        health
+    }
+}
+
+fn authorized(state: &AppState, method: &Method, route: &str, headers: &HeaderMap) -> bool {
+    let Some(key) = state
+        .options
+        .api_key
+        .as_deref()
+        .filter(|key| !key.is_empty())
+    else {
+        return true;
+    };
+    if method == Method::GET
+        && [
+            "/",
+            "/dashboard",
+            "/dashboard.css",
+            "/dashboard.js",
+            "/favicon.svg",
+        ]
+        .contains(&route)
+    {
+        return true;
+    }
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value == format!("Bearer {key}"))
+}
+
+async fn handle(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let signal = Signal::new();
+    let guard = signal.abort_on_drop("HTTP client disconnected");
+    let route = parts
+        .uri
+        .path_and_query()
+        .map_or_else(|| "/".to_owned(), |pq| pq.as_str().to_owned());
+    let mut body = BodyReader(Some(body));
+    let response = match dispatch(
+        &state,
+        &parts.method,
+        &route,
+        &parts.headers,
+        &mut body,
+        &signal,
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            eprintln!("BLE API request failed: {error}");
+            let status = if error.is_service_unavailable() {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            let mut response = reply(status, json!({ "ok": false, "error": error.to_string() }));
+            if let Some(seconds) = error.retry_after_seconds() {
+                response
+                    .headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+            }
+            response
+        }
+    };
+    guard.disarm();
+    response
+}
+
+fn captures<'a>(route: &'a str, prefix: &str) -> Option<Vec<&'a str>> {
+    route
+        .strip_prefix(prefix)
+        .map(|rest| rest.split('/').collect())
+}
+
+#[allow(clippy::too_many_lines)]
+async fn dispatch(
+    state: &Arc<AppState>,
+    method: &Method,
+    route: &str,
+    headers: &HeaderMap,
+    body: &mut BodyReader,
+    signal: &Signal,
+) -> Result<Response> {
+    let header_text =
+        |name: header::HeaderName| headers.get(name).and_then(|value| value.to_str().ok());
+    let origin = header_text(header::ORIGIN);
+    let fetch_site = headers
+        .get("sec-fetch-site")
+        .and_then(|value| value.to_str().ok());
+    let expected_origin = header_text(header::HOST).map(|host| format!("http://{host}"));
+    if origin.is_some_and(|origin| expected_origin.as_deref() != Some(origin))
+        || fetch_site.is_some_and(|site| site != "same-origin" && site != "none")
+    {
+        return Ok(reply(
+            StatusCode::FORBIDDEN,
+            json!({ "ok": false, "error": "Browser-origin requests are not permitted" }),
+        ));
+    }
+    if !authorized(state, method, route, headers) {
+        return Ok(reply(
+            StatusCode::UNAUTHORIZED,
+            json!({ "ok": false, "error": "Missing or invalid BLE API key" }),
+        ));
+    }
+    let get = method == Method::GET;
+    let post = method == Method::POST;
+    let delete = method == Method::DELETE;
+    let accepts_html =
+        header_text(header::ACCEPT).is_some_and(|accept| accept.contains("text/html"));
+    if get && (route == "/dashboard" || (route == "/" && accepts_html)) {
+        return Ok(respond(
+            StatusCode::OK,
+            "text/html; charset=utf-8",
+            DASHBOARD_HTML.into(),
+            "no-store",
+        ));
+    }
+    if get && route == "/dashboard.css" {
+        return Ok(respond(
+            StatusCode::OK,
+            "text/css; charset=utf-8",
+            DASHBOARD_CSS.into(),
+            "no-store",
+        ));
+    }
+    if get && route == "/dashboard.js" {
+        return Ok(respond(
+            StatusCode::OK,
+            "text/javascript; charset=utf-8",
+            DASHBOARD_JS.into(),
+            "no-store",
+        ));
+    }
+    if get && route == "/favicon.svg" {
+        return Ok(respond(
+            StatusCode::OK,
+            "image/svg+xml; charset=utf-8",
+            DASHBOARD_FAVICON.into(),
+            "public, max-age=86400",
+        ));
+    }
+    let controller = &state.controller;
+    if route == "/dashboard/settings" {
+        if get {
+            return ok(state.dashboard.settings());
+        }
+        if post {
+            let value = body.object(4096).await?;
+            return ok(state
+                .dashboard
+                .update_settings(&value, &controller.light_keys())?);
+        }
+    }
+    if route == "/dashboard/status-cache" && get {
+        let cached = state
+            .dashboard
+            .status()
+            .ok_or_else(|| BleError::msg("No dashboard status has been observed yet"))?;
+        return ok(cached);
+    }
+    if route == "/dashboard/circadian" && get {
+        let circadian = state
+            .options
+            .circadian
+            .as_ref()
+            .ok_or_else(|| BleError::msg("Circadian dashboard status is unavailable"))?;
+        return ok(circadian.status().await?);
+    }
+    if route == "/dashboard/circadian/settings" && post {
+        let circadian = state
+            .options
+            .circadian
+            .as_ref()
+            .filter(|circadian| circadian.supports_settings())
+            .ok_or_else(|| BleError::msg("Circadian settings are unavailable"))?;
+        let value = body.object(4096).await?;
+        return ok(circadian.update_settings(value).await?);
+    }
+    if route == "/dashboard/status" && get {
+        let refresh = refresh_status(state);
+        let result = deadline(refresh, 2000, "Dashboard readback").await?;
+        return verified(result);
+    }
+    if get && (route == "/" || route == "/lights" || route == "/health") {
+        return Ok(reply(StatusCode::OK, state.health()));
+    }
+    if route == "/effects" && get {
+        let mut effects = Vec::new();
+        for light in &controller.config().lights {
+            for effect in capabilities(light).effects {
+                if !effects.contains(&effect) {
+                    effects.push(effect);
+                }
+            }
+        }
+        return ok(effects);
+    }
+    if route == "/programs" {
+        if get {
+            return ok(state.programs.list());
+        }
+        if post {
+            let value = body.object(65536).await?;
+            let status = state.programs.start(&Value::Object(value)).await?;
+            return Ok(reply(
+                StatusCode::ACCEPTED,
+                json!({ "ok": true, "result": status }),
+            ));
+        }
+    }
+    if let Some(parts) = captures(route, "/programs/") {
+        if let ([id, "sample"], true) = (parts.as_slice(), post) {
+            if !id.is_empty() {
+                let value = body.object(4096).await?;
+                state
+                    .programs
+                    .sample(&decode_component(id)?, &Value::Object(value))?;
+                return ok(json!({ "accepted": true }));
+            }
+        }
+        if let [id] = parts.as_slice() {
+            if !id.is_empty() {
+                if get {
+                    return ok(state.programs.get(&decode_component(id)?)?);
+                }
+                if delete {
+                    return ok(state.programs.stop(&decode_component(id)?).await?);
+                }
+            }
+        }
+    }
+    if route == "/desktop/import" && post {
+        return Err(BleError::msg(
+            "Desktop library import is not supported by this daemon; use the TypeScript CLI for amaran-cli ble import-desktop",
+        ));
+    }
+    if route == "/mesh/inspect" && get {
+        return verified(
+            controller
+                .native_group(
+                    state.library.clone(),
+                    None,
+                    NativeAction::Inspect,
+                    None,
+                    None,
+                )
+                .await?,
+        );
+    }
+    if route == "/mesh/discover" && get {
+        return ok(controller.discover_unprovisioned().await?);
+    }
+    if route == "/mesh/keys" && post {
+        let persist = state
+            .options
+            .persist_mesh
+            .clone()
+            .ok_or_else(|| BleError::msg("Private mesh persistence is unavailable"))?;
+        let value = body.object(4096).await?;
+        strict(&value, &["database"])?;
+        let database = PathBuf::from(required_string(&value, "database")?);
+        let imported = controller.import_device_keys(&database, persist).await?;
+        return ok(json!({ "imported": imported }));
+    }
+    if route == "/overrides" && post {
+        let value = body.object(4096).await?;
+        strict(&value, &["targets", "minutes"])?;
+        let keys = state.keys(&targets_field(&value, "targets")?)?;
+        let minutes = optional_number(&value, "minutes", 0.0, 1440.0, false)?;
+        let result = match minutes {
+            None => controller.override_status(&keys)?,
+            Some(minutes) => {
+                state.programs.cancel_targets(&keys).await;
+                controller
+                    .override_hold(keys, minutes, Some(signal.clone()))
+                    .await?
+            }
+        };
+        return ok(result);
+    }
+    if route == "/transition" && post {
+        let value = body.object(4096).await?;
+        strict(&value, &["targets", "action", "args", "seconds"])?;
+        let targets = targets_field(&value, "targets")?;
+        let action = required_string(&value, "action")?;
+        if !["cct", "hsi", "brightness"].contains(&action.as_str()) {
+            return Err(BleError::msg(
+                "action: Expected 'cct' | 'hsi' | 'brightness'",
+            ));
+        }
+        let args = record(&value, "args")?;
+        let seconds = required_number(&value, "seconds", 0.5, 20.0)?;
+        let keys = state.keys(&targets)?;
+        state.manual(&keys, &action, &args).await?;
+        return verified(
+            controller
+                .transition(keys, &action, args, seconds, Some(signal.clone()))
+                .await?,
+        );
+    }
+    if let Some(parts) = captures(route, "/lights/") {
+        if let [key, "auto-cct"] = parts.as_slice() {
+            if post && !key.is_empty() {
+                let value = body.object(4096).await?;
+                let result = controller
+                    .automatic_cct(&decode_component(key)?, value, Some(signal.clone()))
+                    .await?;
+                return Ok(reply(
+                    StatusCode::OK,
+                    json!({ "ok": true, "verified": !result.skipped, "result": result }),
+                ));
+            }
+        }
+        if let [key, "info"] = parts.as_slice() {
+            if get && !key.is_empty() {
+                let key = decode_component(key)?;
+                if key.starts_with("group:") {
+                    let keys = state.keys(&Targets::Keys(vec![key]))?;
+                    if keys.is_empty() {
+                        return Err(BleError::msg("Group has no fixtures"));
+                    }
+                    let mut result = Map::new();
+                    for member in keys {
+                        let info = controller.product_info(&member).await?;
+                        result.insert(member, serde_json::to_value(info)?);
+                    }
+                    return verified(result);
+                }
+                return verified(controller.product_info(&key).await?);
+            }
+        }
+    }
+    if route == "/fans" && (get || post) {
+        let (targets, mode, rpm) = if get {
+            (
+                Targets::All(amaran_mesh::programs::AllTargets::All),
+                None,
+                None,
+            )
+        } else {
+            let value = body.object(4096).await?;
+            strict(&value, &["targets", "mode", "rpm"])?;
+            (
+                targets_field(&value, "targets")?,
+                fan_mode_field(&value)?,
+                optional_number(&value, "rpm", 0.0, 65535.0, true)?,
+            )
+        };
+        let keys = state.keys(&targets)?;
+        state.stop_for_fan(&keys, mode.as_ref(), rpm).await?;
+        let states = controller
+            .fans(keys, mode, Some(signal.clone()), rpm)
+            .await?;
+        return verified(json!({ "states": states }));
+    }
+    if route == "/batch" && post {
+        let value = body.object(4096).await?;
+        strict(&value, &["targets", "action", "args", "broadcast"])?;
+        let keys = state.keys(&targets_field(&value, "targets")?)?;
+        let action = required_string(&value, "action")?;
+        let args = record(&value, "args")?;
+        let broadcast = optional_bool(&value, "broadcast")?.unwrap_or(false);
+        state.manual(&keys, &action, &args).await?;
+        return verified(
+            controller
+                .batch(keys, &action, args, broadcast, Some(signal.clone()), None)
+                .await?,
+        );
+    }
+    if route == "/fade" && post {
+        let value = body.object(4096).await?;
+        strict(&value, &["targets", "brightness", "seconds"])?;
+        let keys = state.keys(&targets_field(&value, "targets")?)?;
+        let brightness = required_number(&value, "brightness", 0.0, 100.0)?;
+        let seconds = required_number(&value, "seconds", 0.5, 20.0)?;
+        let args = Args::from_iter([("value".to_owned(), json!(brightness))]);
+        state.manual(&keys, "brightness", &args).await?;
+        return verified(
+            controller
+                .fade(keys, brightness, seconds, Some(signal.clone()))
+                .await?,
+        );
+    }
+    if let Some(response) = library_route(state, method, route, body, signal).await? {
+        return Ok(response);
+    }
+    if let Some(response) = group_route(state, method, route, body).await? {
+        return Ok(response);
+    }
+    light_route(state, method, route, body, signal).await
+}
+
+async fn library_route(
+    state: &Arc<AppState>,
+    method: &Method,
+    route: &str,
+    body: &mut BodyReader,
+    signal: &Signal,
+) -> Result<Option<Response>> {
+    let Some(parts) = captures(route, "/library/") else {
+        return Ok(None);
+    };
+    let (collection, key, recall) = match parts.as_slice() {
+        [collection] => (*collection, None, false),
+        [collection, key] if !key.is_empty() => (*collection, Some(*key), false),
+        [collection, key, "recall"] if !key.is_empty() => (*collection, Some(*key), true),
+        _ => return Ok(None),
+    };
+    let Some(collection) = Collection::parse(collection) else {
+        return Ok(None);
+    };
+    let key = key.map(decode_component).transpose()?;
+    let library = &state.library;
+    let controller = &state.controller;
+    if method == Method::GET {
+        return Ok(Some(match &key {
+            Some(key) => ok(library.find(collection, key)?)?,
+            None => ok(library.list(collection))?,
+        }));
+    }
+    if let (Some(key), true) = (&key, method == Method::DELETE) {
+        library.delete(collection, key)?;
+        return Ok(Some(ok(json!({ "deleted": key }))?));
+    }
+    if method != Method::POST {
+        return Ok(None);
+    }
+    if let (Some(key), true) = (&key, recall) {
+        let value = body.object(4096).await?;
+        strict(&value, &["target", "seconds"])?;
+        let target = optional_string(&value, "target")?;
+        let seconds = optional_number(&value, "seconds", 0.5, 20.0, false)?;
+        let saved = library.find(collection, key)?;
+        if target.is_some() && (collection != Collection::Presets || saved.states.len() != 1) {
+            return Err(BleError::msg(
+                "Only a single-fixture preset can be retargeted",
+            ));
+        }
+        let states: IndexMap<String, FixtureState> = match target {
+            Some(target) => IndexMap::from_iter([(target, saved.states[0].clone())]),
+            None => saved.states,
+        };
+        let keys: Vec<String> = states.keys().cloned().collect();
+        state.programs.cancel_targets(&keys).await;
+        let result = match seconds {
+            None => serde_json::to_value(controller.restore(states, Some(signal.clone())).await?)?,
+            Some(seconds) => serde_json::to_value(
+                controller
+                    .transition_scene(states, seconds, Some(signal.clone()))
+                    .await?,
+            )?,
+        };
+        return Ok(Some(verified(result)?));
+    }
+    let value = body.object(4096).await?;
+    strict(&value, &["name", "keys"])?;
+    let name = optional_string(&value, "name")?;
+    let keys = match value.get("keys") {
+        None => None,
+        Some(_) => Some(targets_field(&value, "keys")?),
+    };
+    let existing = key
+        .as_deref()
+        .map(|key| library.find(collection, key))
+        .transpose()?;
+    let targets = match (&keys, &existing) {
+        (Some(keys), _) => Some(state.keys(keys)?),
+        (None, Some(existing)) => Some(existing.states.keys().cloned().collect()),
+        (None, None) => None,
+    };
+    let states = controller.snapshot(targets, true, None).await?;
+    signal.check()?;
+    let name = name.or_else(|| existing.as_ref().map(|entry| entry.name.clone()));
+    let result = library.save(collection, name.as_deref(), states, key.as_deref())?;
+    Ok(Some(ok(result)?))
+}
+
+async fn group_route(
+    state: &Arc<AppState>,
+    method: &Method,
+    route: &str,
+    body: &mut BodyReader,
+) -> Result<Option<Response>> {
+    let parts: Vec<&str> = if route == "/groups" {
+        Vec::new()
+    } else if let Some(parts) = captures(route, "/groups/") {
+        parts
+    } else {
+        return Ok(None);
+    };
+    let (key, suffix) = match parts.as_slice() {
+        [] => (None, None),
+        [key] if !key.is_empty() => (Some(*key), None),
+        [key, suffix @ ("members" | "rename" | "native")] if !key.is_empty() => {
+            (Some(*key), Some(*suffix))
+        }
+        _ => return Ok(None),
+    };
+    let key = key.map(decode_component).transpose()?;
+    let library = &state.library;
+    let controller = &state.controller;
+    if method == Method::GET {
+        return Ok(Some(match &key {
+            Some(key) => ok(library.group(key)?)?,
+            None => ok(library.groups())?,
+        }));
+    }
+    if let (Some(key), true) = (&key, method == Method::DELETE) {
+        if library.group(key)?.native.is_some() {
+            controller
+                .native_group(
+                    library.clone(),
+                    Some(key.clone()),
+                    NativeAction::Disable,
+                    None,
+                    None,
+                )
+                .await?;
+        }
+        library.delete_group(key)?;
+        return Ok(Some(ok(json!({ "deleted": key }))?));
+    }
+    if method != Method::POST {
+        return Ok(None);
+    }
+    if let (Some(key), Some("native")) = (&key, suffix) {
+        let value = body.object(4096).await?;
+        strict(&value, &["action", "address"])?;
+        let action = match required_string(&value, "action")?.as_str() {
+            "enable" => NativeAction::Enable,
+            "sync" => NativeAction::Sync,
+            "disable" => NativeAction::Disable,
+            _ => {
+                return Err(BleError::msg(
+                    "action: Expected 'enable' | 'sync' | 'disable'",
+                ));
+            }
+        };
+        let address = optional_number(&value, "address", 49152.0, 65279.0, true)?.map(|a| a as u16);
+        let result = controller
+            .native_group(library.clone(), Some(key.clone()), action, address, None)
+            .await?;
+        return Ok(Some(verified(result)?));
+    }
+    if let (Some(key), Some("members")) = (&key, suffix) {
+        let value = body.object(4096).await?;
+        strict(&value, &["member", "remove"])?;
+        let member = required_string(&value, "member")?;
+        let remove = optional_bool(&value, "remove")?.unwrap_or(false);
+        if controller.light(&member).is_err() {
+            return Err(BleError::msg(format!("Unknown fixture: {member}")));
+        }
+        if library.group(key)?.native.is_some() {
+            let action = if remove {
+                NativeAction::Remove
+            } else {
+                NativeAction::Add
+            };
+            controller
+                .native_group(
+                    library.clone(),
+                    Some(key.clone()),
+                    action,
+                    None,
+                    Some(member),
+                )
+                .await?;
+        } else {
+            library.update_group(key, &member, remove)?;
+        }
+        return Ok(Some(ok(library.group(key)?)?));
+    }
+    let value = body.object(4096).await?;
+    strict(&value, &["name"])?;
+    let name = required_string(&value, "name")?;
+    let lower = name.trim().to_lowercase();
+    let config = controller.config();
+    if lower == "all"
+        || config
+            .lights
+            .iter()
+            .any(|light| light.key.to_lowercase() == lower || light.name.to_lowercase() == lower)
+    {
+        return Err(BleError::msg(
+            "Group names must be distinct from all and physical fixture names/keys",
+        ));
+    }
+    let result = match (&key, suffix) {
+        (Some(key), Some("rename")) => library.rename_group(key, &name)?,
+        _ => library.create_group(&name)?,
+    };
+    Ok(Some(ok(result)?))
+}
+
+async fn light_route(
+    state: &Arc<AppState>,
+    method: &Method,
+    route: &str,
+    body: &mut BodyReader,
+    signal: &Signal,
+) -> Result<Response> {
+    let not_found = || {
+        Ok(reply(
+            StatusCode::NOT_FOUND,
+            json!({ "ok": false, "error": "Unknown BLE API route" }),
+        ))
+    };
+    let Some(parts) = captures(route, "/lights/") else {
+        return not_found();
+    };
+    let [key, action] = parts.as_slice() else {
+        return not_found();
+    };
+    if key.is_empty()
+        || action.is_empty()
+        || !action.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+    {
+        return not_found();
+    }
+    let readable = ["state", "fan"].contains(action);
+    if method != Method::POST && !(method == Method::GET && readable) {
+        return not_found();
+    }
+    let value = if method == Method::GET {
+        Args::new()
+    } else {
+        body.object(4096).await?
+    };
+    let key = decode_component(key)?;
+    let controller = &state.controller;
+    if !readable {
+        let keys = state.keys(&Targets::Keys(vec![key.clone()]))?;
+        state.manual(&keys, action, &value).await?;
+    }
+    let result = if *action == "fan" {
+        strict(&value, &["mode", "rpm"])?;
+        let mode = fan_mode_field(&value)?;
+        let rpm = optional_number(&value, "rpm", 0.0, 65535.0, true)?;
+        let keys = state.keys(&Targets::Keys(vec![key.clone()]))?;
+        state.stop_for_fan(&keys, mode.as_ref(), rpm).await?;
+        if key.starts_with("group:") {
+            json!({ "states": controller.fans(keys, mode, Some(signal.clone()), rpm).await? })
+        } else {
+            serde_json::to_value(
+                controller
+                    .fan(&key, mode, Some(signal.clone()), rpm)
+                    .await?,
+            )?
+        }
+    } else if key.starts_with("group:") {
+        let group = state.library.group(&key)?;
+        if *action == "state" {
+            serde_json::to_value(
+                controller
+                    .snapshot(Some(group.members), false, None)
+                    .await?,
+            )?
+        } else {
+            let address = group
+                .native
+                .as_ref()
+                .filter(|native| native.status == NativeStatus::Ready)
+                .map(|native| native.address);
+            serde_json::to_value(
+                controller
+                    .batch(
+                        group.members,
+                        action,
+                        value,
+                        false,
+                        Some(signal.clone()),
+                        address,
+                    )
+                    .await?,
+            )?
+        }
+    } else {
+        serde_json::to_value(
+            controller
+                .execute(&key, action, value, Some(signal.clone()))
+                .await?,
+        )?
+    };
+    verified(result)
+}

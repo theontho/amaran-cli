@@ -1,0 +1,557 @@
+//! Persistent local library (port of `library.ts`): logical/native groups,
+//! scenes, presets, quickshots, remembered steady states, manual override
+//! expiry and the automatic-off flags used by automatic CCT.
+//!
+//! Stored as `library.json` in the BLE directory with the same schema as the
+//! TypeScript daemon, so both implementations can read each other's files.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+
+use amaran_mesh::storage::atomic_json;
+use amaran_mesh::telink::validate_fan_rpm;
+use amaran_mesh::{FanMode, FixtureState, Mode};
+
+use crate::error::{BleError, Result};
+
+pub const LIBRARY_FILE: &str = "library.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Collection {
+    Scenes,
+    Presets,
+    Quickshots,
+}
+
+impl Collection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Scenes => "scenes",
+            Self::Presets => "presets",
+            Self::Quickshots => "quickshots",
+        }
+    }
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "scenes" => Some(Self::Scenes),
+            "presets" => Some(Self::Presets),
+            "quickshots" => Some(Self::Quickshots),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LibraryEntry {
+    pub id: String,
+    pub name: String,
+    pub states: IndexMap<String, FixtureState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NativeStatus {
+    Pending,
+    Ready,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeGroup {
+    pub address: u16,
+    pub status: NativeStatus,
+    pub managed: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LightingGroup {
+    pub id: String,
+    pub name: String,
+    pub members: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<NativeGroup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Data {
+    version: u8,
+    scenes: Vec<LibraryEntry>,
+    presets: Vec<LibraryEntry>,
+    quickshots: Vec<LibraryEntry>,
+    groups: Vec<LightingGroup>,
+    steady: IndexMap<String, FixtureState>,
+    #[serde(default)]
+    overrides: IndexMap<String, i64>,
+    #[serde(default)]
+    automatic_off: IndexMap<String, bool>,
+}
+
+impl Default for Data {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            scenes: Vec::new(),
+            presets: Vec::new(),
+            quickshots: Vec::new(),
+            groups: Vec::new(),
+            steady: IndexMap::new(),
+            overrides: IndexMap::new(),
+            automatic_off: IndexMap::new(),
+        }
+    }
+}
+
+impl Data {
+    fn collection(&self, collection: Collection) -> &Vec<LibraryEntry> {
+        match collection {
+            Collection::Scenes => &self.scenes,
+            Collection::Presets => &self.presets,
+            Collection::Quickshots => &self.quickshots,
+        }
+    }
+    fn collection_mut(&mut self, collection: Collection) -> &mut Vec<LibraryEntry> {
+        match collection {
+            Collection::Scenes => &mut self.scenes,
+            Collection::Presets => &mut self.presets,
+            Collection::Quickshots => &mut self.quickshots,
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.version != 1 {
+            return Err(BleError::msg("Invalid library version"));
+        }
+        for collection in [
+            Collection::Scenes,
+            Collection::Presets,
+            Collection::Quickshots,
+        ] {
+            let entries = self.collection(collection);
+            if entries.len() > 128 {
+                return Err(BleError::msg(format!(
+                    "{}: Array must contain at most 128 element(s)",
+                    collection.as_str()
+                )));
+            }
+            for entry in entries {
+                normalize_name(&entry.name)?;
+                for state in entry.states.values() {
+                    validate_saved_state(state)?;
+                }
+            }
+        }
+        if self.groups.len() > 128 {
+            return Err(BleError::msg(
+                "groups: Array must contain at most 128 element(s)",
+            ));
+        }
+        for group in &self.groups {
+            normalize_name(&group.name)?;
+            if group.members.len() > 128 {
+                return Err(BleError::msg(
+                    "Group members must contain at most 128 element(s)",
+                ));
+            }
+            if let Some(native) = &group.native {
+                if !(0xc000..=0xfeff).contains(&native.address) || native.managed.is_empty() {
+                    return Err(BleError::msg("Invalid native group configuration"));
+                }
+            }
+        }
+        for state in self.steady.values() {
+            validate_saved_state(state)?;
+        }
+        if self.overrides.values().any(|until| *until < 0) {
+            return Err(BleError::msg("Override expiry must be nonnegative"));
+        }
+        Ok(())
+    }
+}
+
+/// Trims and checks a display name (1..=80 characters).
+pub fn normalize_name(value: &str) -> Result<String> {
+    let trimmed = value.trim();
+    let length = trimmed.chars().count();
+    if length == 0 {
+        return Err(BleError::msg("Name must contain at least 1 character(s)"));
+    }
+    if length > 80 {
+        return Err(BleError::msg("Name must contain at most 80 character(s)"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn is_iso_datetime(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let digits = |range: std::ops::Range<usize>| {
+        bytes
+            .get(range)
+            .is_some_and(|b| b.iter().all(u8::is_ascii_digit))
+    };
+    if bytes.len() < 20 || !digits(0..4) || bytes[4] != b'-' || !digits(5..7) || bytes[7] != b'-' {
+        return false;
+    }
+    if !digits(8..10)
+        || bytes[10] != b'T'
+        || !digits(11..13)
+        || bytes[13] != b':'
+        || !digits(14..16)
+    {
+        return false;
+    }
+    if bytes[16] != b':' || !digits(17..19) || !value.ends_with('Z') {
+        return false;
+    }
+    let fraction = &value[19..value.len() - 1];
+    fraction.is_empty()
+        || (fraction.starts_with('.')
+            && fraction.len() > 1
+            && fraction[1..].bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `SavedStateSchema`: a remembered fixture state with every active-mode
+/// parameter present and in range.
+pub fn validate_saved_state(state: &FixtureState) -> Result<()> {
+    let invalid = |field: &str| Err(BleError::msg(format!("Invalid saved state: {field}")));
+    if state.intensity > 1000 {
+        return invalid("intensity");
+    }
+    if state.cct.is_some_and(|cct| !(2500..=7500).contains(&cct)) {
+        return invalid("cct");
+    }
+    if state.gm.is_some_and(|gm| !(-100..=100).contains(&gm)) {
+        return invalid("gm");
+    }
+    if state.hue.is_some_and(|hue| hue > 360) {
+        return invalid("hue");
+    }
+    if state.sat.is_some_and(|sat| sat > 100) {
+        return invalid("sat");
+    }
+    if state.frequency.is_some_and(|f| !(1..=10).contains(&f)) {
+        return invalid("frequency");
+    }
+    if state.speed.is_some_and(|speed| speed > 10) {
+        return invalid("speed");
+    }
+    if state.trigger.is_some_and(|trigger| trigger > 2) {
+        return invalid("trigger");
+    }
+    if state.palette.is_some_and(|palette| palette > 2) {
+        return invalid("palette");
+    }
+    if !is_iso_datetime(&state.observed_at) {
+        return invalid("observedAt");
+    }
+    if let Some(fan) = &state.fan {
+        validate_fan_setting(fan.mode, fan.rpm)?;
+    }
+    let missing = match state.mode {
+        Mode::Cct => state.cct.is_none(),
+        Mode::Hsi => state.hue.is_none() || state.sat.is_none(),
+        Mode::Effect => state.effect.is_none() || state.frequency.is_none(),
+    };
+    if missing {
+        return Err(BleError::msg(
+            "Saved state is missing active-mode parameters",
+        ));
+    }
+    Ok(())
+}
+
+/// `FanSettingSchema` plus `validateFanRpm`.
+pub fn validate_fan_setting(mode: FanMode, rpm: Option<u32>) -> Result<()> {
+    if (mode == FanMode::Manual) != rpm.is_some() {
+        return Err(BleError::msg(
+            "Only manual fan mode requires an explicit RPM setpoint",
+        ));
+    }
+    validate_fan_rpm(mode, rpm.map(f64::from))?;
+    Ok(())
+}
+
+/// The local library. All methods are synchronous and persist before returning.
+#[derive(Debug)]
+pub struct LocalLibrary {
+    data: Mutex<Data>,
+    filename: Option<PathBuf>,
+}
+
+impl Default for LocalLibrary {
+    fn default() -> Self {
+        Self::in_memory()
+    }
+}
+
+impl LocalLibrary {
+    /// A library that is never written to disk.
+    pub fn in_memory() -> Self {
+        Self {
+            data: Mutex::new(Data::default()),
+            filename: None,
+        }
+    }
+
+    /// Loads `<directory>/library.json` (an absent file is an empty library).
+    pub fn open(directory: &Path) -> Result<Self> {
+        let filename = directory.join(LIBRARY_FILE);
+        let data = if filename.exists() {
+            let data: Data = serde_json::from_str(&std::fs::read_to_string(&filename)?)?;
+            data.validate()?;
+            data
+        } else {
+            Data::default()
+        };
+        Ok(Self {
+            data: Mutex::new(data),
+            filename: Some(filename),
+        })
+    }
+
+    fn commit(&self, current: &mut Data, next: Data) -> Result<()> {
+        next.validate()?;
+        if let Some(filename) = &self.filename {
+            atomic_json(filename, &next)?;
+        }
+        *current = next;
+        Ok(())
+    }
+
+    fn update<T>(&self, change: impl FnOnce(&mut Data) -> Result<T>) -> Result<T> {
+        let mut data = self.data.lock().unwrap();
+        let mut next = data.clone();
+        let result = change(&mut next)?;
+        if next != *data {
+            self.commit(&mut data, next)?;
+        }
+        Ok(result)
+    }
+
+    pub fn list(&self, collection: Collection) -> Vec<LibraryEntry> {
+        self.data.lock().unwrap().collection(collection).clone()
+    }
+
+    fn find_in(data: &Data, collection: Collection, key: &str) -> Result<LibraryEntry> {
+        let lower = key.to_lowercase();
+        data.collection(collection)
+            .iter()
+            .find(|item| item.id == key || item.name.to_lowercase() == lower)
+            .cloned()
+            .ok_or_else(|| BleError::msg(format!("Unknown {} entry: {key}", collection.as_str())))
+    }
+
+    pub fn find(&self, collection: Collection, key: &str) -> Result<LibraryEntry> {
+        Self::find_in(&self.data.lock().unwrap(), collection, key)
+    }
+
+    pub fn save(
+        &self,
+        collection: Collection,
+        name: Option<&str>,
+        states: IndexMap<String, FixtureState>,
+        key: Option<&str>,
+    ) -> Result<LibraryEntry> {
+        let normalized = normalize_name(name.ok_or_else(|| BleError::msg("Name is required"))?)?;
+        self.update(|data| {
+            let existing = key
+                .map(|key| Self::find_in(data, collection, key))
+                .transpose()?;
+            if states.is_empty() {
+                return Err(BleError::msg("Cannot save an empty lighting state"));
+            }
+            if collection == Collection::Presets && states.len() != 1 {
+                return Err(BleError::msg("A preset stores exactly one fixture state"));
+            }
+            let lower = normalized.to_lowercase();
+            let existing_id = existing.as_ref().map(|entry| entry.id.as_str());
+            if data.collection(collection).iter().any(|item| {
+                item.name.to_lowercase() == lower && Some(item.id.as_str()) != existing_id
+            }) {
+                return Err(BleError::msg(format!("Name already exists: {normalized}")));
+            }
+            for state in states.values() {
+                validate_saved_state(state)?;
+            }
+            let entry = LibraryEntry {
+                id: existing_id.map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned),
+                name: normalized.clone(),
+                states,
+            };
+            let items = data.collection_mut(collection);
+            items.retain(|item| item.id != entry.id);
+            items.push(entry.clone());
+            Ok(entry)
+        })
+    }
+
+    pub fn delete(&self, collection: Collection, key: &str) -> Result<()> {
+        self.update(|data| {
+            let entry = Self::find_in(data, collection, key)?;
+            data.collection_mut(collection)
+                .retain(|item| item.id != entry.id);
+            Ok(())
+        })
+    }
+
+    pub fn groups(&self) -> Vec<LightingGroup> {
+        self.data.lock().unwrap().groups.clone()
+    }
+
+    fn group_in(data: &Data, key: &str) -> Result<LightingGroup> {
+        let lower = key.to_lowercase();
+        data.groups
+            .iter()
+            .find(|item| item.id == key || item.name.to_lowercase() == lower)
+            .cloned()
+            .ok_or_else(|| BleError::msg(format!("Unknown group: {key}")))
+    }
+
+    pub fn group(&self, key: &str) -> Result<LightingGroup> {
+        Self::group_in(&self.data.lock().unwrap(), key)
+    }
+
+    pub fn create_group(&self, name: &str) -> Result<LightingGroup> {
+        let normalized = normalize_name(name)?;
+        self.update(|data| {
+            let lower = normalized.to_lowercase();
+            if data
+                .groups
+                .iter()
+                .any(|item| item.name.to_lowercase() == lower)
+            {
+                return Err(BleError::msg(format!(
+                    "Group name already exists: {normalized}"
+                )));
+            }
+            let group = LightingGroup {
+                id: format!("group:{}", uuid::Uuid::new_v4()),
+                name: normalized.clone(),
+                members: Vec::new(),
+                native: None,
+            };
+            data.groups.push(group.clone());
+            Ok(group)
+        })
+    }
+
+    pub fn delete_group(&self, key: &str) -> Result<()> {
+        self.update(|data| {
+            let group = Self::group_in(data, key)?;
+            if group.native.is_some() {
+                return Err(BleError::msg(
+                    "Disable native subscriptions before deleting the group",
+                ));
+            }
+            data.groups.retain(|item| item.id != group.id);
+            Ok(())
+        })
+    }
+
+    fn replace_group(data: &mut Data, group: &LightingGroup) {
+        for item in &mut data.groups {
+            if item.id == group.id {
+                *item = group.clone();
+            }
+        }
+    }
+
+    pub fn rename_group(&self, key: &str, name: &str) -> Result<LightingGroup> {
+        self.update(|data| {
+            let mut group = Self::group_in(data, key)?;
+            let normalized = normalize_name(name)?;
+            let lower = normalized.to_lowercase();
+            if data
+                .groups
+                .iter()
+                .any(|item| item.id != group.id && item.name.to_lowercase() == lower)
+            {
+                return Err(BleError::msg(format!(
+                    "Group name already exists: {normalized}"
+                )));
+            }
+            group.name = normalized;
+            Self::replace_group(data, &group);
+            Ok(group)
+        })
+    }
+
+    pub fn update_group(&self, key: &str, member: &str, remove: bool) -> Result<()> {
+        self.update(|data| {
+            let mut group = Self::group_in(data, key)?;
+            if group
+                .native
+                .as_ref()
+                .is_some_and(|native| native.status == NativeStatus::Ready)
+            {
+                return Err(BleError::msg(
+                    "Native membership changes must be synchronized with the fixtures",
+                ));
+            }
+            if remove && !group.members.iter().any(|item| item == member) {
+                return Err(BleError::msg(format!("{member} is not in {}", group.name)));
+            }
+            if remove {
+                group.members.retain(|item| item != member);
+            } else if !group.members.iter().any(|item| item == member) {
+                group.members.push(member.to_owned());
+            }
+            Self::replace_group(data, &group);
+            Ok(())
+        })
+    }
+
+    pub fn set_native_group(
+        &self,
+        key: &str,
+        native: Option<NativeGroup>,
+    ) -> Result<LightingGroup> {
+        self.update(|data| {
+            let mut group = Self::group_in(data, key)?;
+            group.native = native;
+            Self::replace_group(data, &group);
+            Ok(group)
+        })
+    }
+
+    pub fn get_steady(&self, key: &str) -> Option<FixtureState> {
+        self.data.lock().unwrap().steady.get(key).cloned()
+    }
+
+    pub fn save_steady(&self, key: &str, state: &FixtureState) -> Result<()> {
+        validate_saved_state(state)?;
+        self.update(|data| {
+            data.steady.insert(key.to_owned(), state.clone());
+            Ok(())
+        })
+    }
+
+    pub fn get_override(&self, key: &str) -> Option<i64> {
+        self.data.lock().unwrap().overrides.get(key).copied()
+    }
+
+    pub fn set_override(&self, key: &str, until: i64) -> Result<()> {
+        self.update(|data| {
+            data.overrides.insert(key.to_owned(), until.max(0));
+            Ok(())
+        })
+    }
+
+    pub fn get_automatic_off(&self, key: &str) -> bool {
+        self.data.lock().unwrap().automatic_off.get(key) == Some(&true)
+    }
+
+    pub fn set_automatic_off(&self, key: &str, off: bool) -> Result<()> {
+        self.update(|data| {
+            if off {
+                data.automatic_off.insert(key.to_owned(), true);
+            } else {
+                data.automatic_off.shift_remove(key);
+            }
+            Ok(())
+        })
+    }
+}

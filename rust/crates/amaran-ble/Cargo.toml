@@ -1,0 +1,33 @@
+[package]
+name = "amaran-ble"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Bluetooth mesh transport, verified controller and HTTP daemon for Aputure Amaran lights"
+
+[features]
+default = ["btleplug"]
+# Real Bluetooth through btleplug (BlueZ over D-Bus on Linux, CoreBluetooth on macOS).
+# Without it the crate still builds and every component works with a custom `BleAdapter`.
+btleplug = ["dep:btleplug"]
+
+[dependencies]
+amaran-mesh = { path = "../amaran-mesh" }
+async-trait = "0.1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
+btleplug = { version = "0.13", optional = true }
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+indexmap = { version = "2", features = ["serde"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal", "net", "process", "io-util"] }
+tokio-util = "0.7"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
