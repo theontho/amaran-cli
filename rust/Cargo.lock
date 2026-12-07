@@ -84,9 +84,11 @@ dependencies = [
 name = "amaran-cli"
 version = "0.1.0"
 dependencies = [
+ "amaran-ble",
  "amaran-circadian",
  "amaran-mesh",
  "anyhow",
+ "async-trait",
  "clap",
  "futures-util",
  "jiff",

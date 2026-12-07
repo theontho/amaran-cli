@@ -1,0 +1,196 @@
+//! The status parts of `src/__tests__/circadianDashboardSettings.test.ts`
+//! (`getCircadianDashboardStatus`); the settings parts are in `tests/service.rs`.
+
+use amaran_circadian::{CurrentCctDeps, DaylightError, Location, WeatherData};
+use amaran_cli::circadian_scheduler::{CircadianTarget, DaemonCircadianState};
+use amaran_cli::config::Config;
+use amaran_cli::dashboard_status::{StatusDeps, get_circadian_dashboard_status};
+use amaran_cli::service::Platform;
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
+use serde_json::{Value, json};
+
+/// Every test config has coordinates and no weather, so nothing may reach the network.
+struct Offline;
+
+impl CurrentCctDeps for Offline {
+    async fn fetch_json(&self, _url: &str) -> Result<Value, DaylightError> {
+        panic!("network access in a test")
+    }
+    fn location_from_ip(&self, _ip: Option<&str>) -> Result<Option<Location>, DaylightError> {
+        panic!("geoip lookup in a test")
+    }
+    async fn weather_data(
+        &self,
+        _lat: f64,
+        _lon: f64,
+        _time: Timestamp,
+    ) -> Result<WeatherData, DaylightError> {
+        panic!("weather lookup in a test")
+    }
+}
+
+fn temp() -> tempfile::TempDir {
+    let root = std::env::var_os("AMARAN_TEST_TMP").map_or_else(std::env::temp_dir, Into::into);
+    std::fs::create_dir_all(&root).unwrap();
+    tempfile::Builder::new()
+        .prefix("amaran-circadian-settings-")
+        .tempdir_in(root)
+        .unwrap()
+}
+
+fn config(value: Value) -> Config {
+    serde_json::from_value(value).unwrap()
+}
+
+#[tokio::test]
+async fn reads_the_last_target_from_the_previous_log_generation_right_after_a_rotation() {
+    let root = temp();
+    let home = root.path();
+    let units = home.join(".config/systemd/user");
+    let logs = home.join(".config/amaran-cli");
+    std::fs::create_dir_all(&units).unwrap();
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(
+        units.join("amaran-circadian.service"),
+        "[Service]\nExecStart=/usr/local/bin/amaran-cli auto-cct --backend ble --service-mode --curve cie-daylight\n",
+    )
+    .unwrap();
+    std::fs::write(
+        units.join("amaran-circadian.timer"),
+        "[Timer]\nOnUnitActiveSec=60s\n",
+    )
+    .unwrap();
+    std::fs::write(
+        logs.join("circadian.log.1"),
+        "[2026-12-07T06:00:00.000Z] Setting CCT to 3200K at 40% for active lights\n",
+    )
+    .unwrap();
+    std::fs::write(
+        logs.join("circadian.log"),
+        "[2026-12-07T06:01:00.000Z] Circadian lighting service started\n",
+    )
+    .unwrap();
+    let load = || {
+        Ok(Some(config(
+            json!({ "backend": "ble", "latitude": 37.8, "longitude": -122.4 }),
+        )))
+    };
+    let deps = StatusDeps {
+        home: home.to_path_buf(),
+        now: "2026-12-07T06:01:05.000Z".parse().unwrap(),
+        tz: TimeZone::get("America/Los_Angeles").unwrap(),
+        platform: Platform::Systemd,
+        load_config: &load,
+        is_service_loaded: &|| false,
+        is_systemd_timer_active: &|| true,
+        read_systemd_log: &|| panic!("the log file exists"),
+        daemon_circadian: None,
+    };
+
+    let status = get_circadian_dashboard_status(&deps, &Offline)
+        .await
+        .unwrap();
+
+    assert_eq!(status["service"]["runner"], "service");
+    assert_eq!(status["service"]["lastRunAt"], "2026-12-07T06:00:00.000Z");
+    assert_eq!(
+        status["service"]["lastTarget"],
+        json!({ "cct": 3200, "intensity": 40 })
+    );
+    assert_eq!(status["service"]["healthy"], true);
+    assert_eq!(status["service"]["curve"], "cie-daylight");
+    assert!(status.get("calculationError").is_none(), "{status}");
+    let schedule = &status["schedule"];
+    assert_eq!(schedule["date"], "2026-12-06");
+    assert_eq!(schedule["timeZone"], "America/Los_Angeles");
+    assert_eq!(schedule["points"].as_array().unwrap().len(), 97);
+    assert_eq!(schedule["points"][0]["time"], "2026-12-06T08:00:00.000Z");
+}
+
+#[tokio::test]
+async fn reports_the_daemon_runner_state_on_the_dashboard() {
+    let load = || {
+        Ok(Some(config(json!({
+            "backend": "ble",
+            "latitude": 37.8,
+            "longitude": -122.4,
+            "circadianDaemon": { "enabled": true, "intervalSeconds": 120 },
+        }))))
+    };
+    let daemon = || DaemonCircadianState {
+        enabled: true,
+        interval_seconds: 120.0,
+        last_run_at: Some("2026-12-07T18:00:00.000Z".into()),
+        last_target: Some(CircadianTarget {
+            cct: 4800.0,
+            intensity: 72.0,
+        }),
+        last_error: Some("desk: BLE access response timed out".into()),
+        ..DaemonCircadianState::default()
+    };
+    let deps = StatusDeps {
+        home: "/nonexistent".into(),
+        now: "2026-12-07T18:01:00.000Z".parse().unwrap(),
+        tz: TimeZone::UTC,
+        platform: Platform::Systemd,
+        load_config: &load,
+        is_service_loaded: &|| panic!("launchd must not be queried in daemon mode"),
+        is_systemd_timer_active: &|| panic!("systemd must not be queried in daemon mode"),
+        read_systemd_log: &|| panic!("systemd must not be queried in daemon mode"),
+        daemon_circadian: Some(&daemon),
+    };
+
+    let status = get_circadian_dashboard_status(&deps, &Offline)
+        .await
+        .unwrap();
+
+    let service = &status["service"];
+    assert_eq!(service["runner"], "daemon");
+    assert_eq!(service["installed"], true);
+    assert_eq!(service["loaded"], true);
+    assert_eq!(service["healthy"], true);
+    assert_eq!(service["intervalSeconds"], 120);
+    assert_eq!(service["lastRunAt"], "2026-12-07T18:00:00.000Z");
+    assert_eq!(
+        service["lastTarget"],
+        json!({ "cct": 4800, "intensity": 72 })
+    );
+    assert_eq!(service["lastError"], "desk: BLE access response timed out");
+    assert_eq!(status["settings"]["enabled"], true);
+    assert_eq!(status["settings"]["intervalSeconds"], 120);
+    assert_eq!(status["current"]["weatherSource"], "none");
+}
+
+#[tokio::test]
+async fn reports_a_stale_daemon_run_as_unhealthy_and_a_configured_but_unscheduled_runner() {
+    let load = || {
+        Ok(Some(config(json!({
+            "latitude": 37.8,
+            "longitude": -122.4,
+            "circadianDaemon": { "enabled": false },
+        }))))
+    };
+    let deps = StatusDeps {
+        home: "/nonexistent".into(),
+        now: "2026-12-07T18:01:00.000Z".parse().unwrap(),
+        tz: TimeZone::UTC,
+        platform: Platform::Launchd,
+        load_config: &load,
+        is_service_loaded: &|| panic!("launchd must not be queried in daemon mode"),
+        is_systemd_timer_active: &|| panic!("systemd must not be queried in daemon mode"),
+        read_systemd_log: &|| panic!("systemd must not be queried in daemon mode"),
+        daemon_circadian: None,
+    };
+
+    let status = get_circadian_dashboard_status(&deps, &Offline)
+        .await
+        .unwrap();
+
+    assert_eq!(status["service"]["runner"], "daemon");
+    assert_eq!(status["service"]["loaded"], false);
+    assert_eq!(status["service"]["healthy"], false);
+    assert_eq!(status["service"]["intervalSeconds"], 60);
+    assert!(status["service"].get("lastRunAt").is_none());
+    assert_eq!(status["settings"]["enabled"], false);
+}

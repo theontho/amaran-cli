@@ -11,6 +11,9 @@
 
 use std::sync::{Arc, RwLock};
 
+#[macro_use]
+pub mod console;
+
 pub mod availability;
 pub mod backend;
 #[cfg(feature = "btleplug")]

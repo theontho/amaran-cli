@@ -1,6 +1,6 @@
-//! `ble ...` (ports of `src/commands/deviceControl/ble.ts` and `program.ts`). Everything that
-//! only talks to the daemon's HTTP API is implemented; the daemon itself (`serve`), its
-//! service management, mesh import and local camera/microphone capture are later phases.
+//! `ble ...` (ports of `src/commands/deviceControl/ble.ts` and `program.ts`), including the
+//! daemon itself (`serve`), its macOS service and the one-time mesh import. Local camera and
+//! microphone capture are not ported.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -365,9 +365,48 @@ pub async fn run(command: BleCommand) -> Result<()> {
             print_json(data.as_ref());
             Ok(())
         }
-        BleCommand::Service { .. } => not_implemented("ble service"),
-        BleCommand::Import { .. } => not_implemented("ble import"),
-        BleCommand::Serve { .. } => not_implemented("ble serve (the BLE daemon)"),
+        BleCommand::Service { action } => {
+            if !cfg!(target_os = "macos") {
+                bail!("BLE LaunchAgent management requires macOS");
+            }
+            let action = amaran_ble::service::ServiceAction::parse(&action)?;
+            let exe = std::env::current_exe()?;
+            let program = vec![
+                exe.to_string_lossy().into_owned(),
+                "ble".to_string(),
+                "serve".to_string(),
+            ];
+            amaran_ble::service::manage_service(action, &program, &crate::config::config_dir())
+                .await?;
+            Ok(())
+        }
+        BleCommand::Import { config, source } => {
+            let source = js::js_number(&source);
+            if source.fract() != 0.0 || !(0.0..=f64::from(u16::MAX)).contains(&source) {
+                bail!("source: Number must be an integer between 2 and 32767");
+            }
+            let directory = amaran_ble::daemon::mesh_directory(&crate::config::config_dir());
+            let (output, count) = amaran_ble::setup::import_mesh(
+                std::path::Path::new(&config),
+                source as u16,
+                &directory,
+            )?;
+            println!(
+                "Imported {count} fixtures to {}. Keep this private; back up its sequence state with it.",
+                output.display()
+            );
+            Ok(())
+        }
+        BleCommand::Serve { port, debug } => {
+            let port = js::js_number(&port);
+            if port.fract() != 0.0 || !(1.0..=65535.0).contains(&port) {
+                bail!("Port must be an integer from 1 to 65535");
+            }
+            let code = crate::ble_daemon::serve(port as u16, debug).await?;
+            // Exit like `process.exit`: a stuck native stack must not hold the process open
+            // through runtime shutdown.
+            std::process::exit(code);
+        }
     }
 }
 

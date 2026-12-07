@@ -3,12 +3,15 @@
 #[macro_use]
 pub mod console;
 
+pub mod ble_daemon;
 pub mod ble_http;
 pub mod circadian;
+pub mod circadian_scheduler;
 pub mod cli;
 pub mod commands;
 pub mod config;
 pub mod dashboard_settings;
+pub mod dashboard_status;
 pub mod devices;
 pub mod graph;
 pub mod js;
@@ -62,10 +65,20 @@ where
         return 1;
     };
 
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
+    // The daemon serves HTTP while driving Bluetooth and the circadian loop: give it worker
+    // threads. Every other command is a short client run.
+    let daemon = matches!(
+        &subcommand,
+        cli::Command::Ble {
+            command: cli::BleCommand::Serve { .. }
+        }
+    );
+    let mut builder = if daemon {
+        tokio::runtime::Builder::new_multi_thread()
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+    };
+    let runtime = match builder.enable_all().build() {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("{} {error}", style::red("Error:"));

@@ -3,7 +3,7 @@
 mod common;
 
 use common::Cli;
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[test]
 fn shows_help_and_version() {
@@ -391,10 +391,7 @@ fn validates_config_option_values() {
 #[test]
 fn later_phase_commands_fail_clearly() {
     let cli = Cli::new();
-    for args in [
-        vec!["ble", "serve", "--port", "2708"],
-        vec!["desktop", "discover"],
-    ] {
+    for args in [vec!["desktop", "discover"], vec!["ble", "microphone"]] {
         let run = cli.run(&args);
         assert_eq!(run.status, 1, "{args:?}");
         assert!(
@@ -418,5 +415,104 @@ fn later_phase_commands_fail_clearly() {
         run.stderr.starts_with('[') && run.stderr.ends_with("Z] Latitude must be a number\n"),
         "{}",
         run.stderr
+    );
+}
+
+#[test]
+fn ble_serve_validates_the_port_and_needs_an_imported_mesh() {
+    let cli = Cli::new();
+    for port in ["0", "65536", "1.5", "abc"] {
+        let run = cli.run(&["ble", "serve", "--port", port]);
+        assert_eq!(run.status, 1, "{port}");
+        assert_eq!(
+            run.stderr, "Error: Port must be an integer from 1 to 65535\n",
+            "{port}"
+        );
+    }
+    // Without ble/mesh.json the daemon stops before touching Bluetooth.
+    let run = cli.run(&["ble", "serve", "--port", "2799"]);
+    assert_eq!(run.status, 1);
+    assert_eq!(
+        run.stderr,
+        format!(
+            "Error: ENOENT: no such file or directory, open '{}'\n",
+            cli.config_dir().join("ble").join("mesh.json").display()
+        )
+    );
+    assert!(run.stdout.is_empty(), "{}", run.stdout);
+}
+
+#[test]
+fn ble_import_writes_the_mesh_and_a_fresh_sequence_once() {
+    let cli = Cli::new();
+    let old = cli.dir.path().join("lights.json");
+    std::fs::write(
+        &old,
+        json!({
+            "netKey": "00112233445566778899aabbccddeeff",
+            "appKey": "ffeeddccbbaa99887766554433221100",
+            "lights": [
+                { "key": "desk", "name": "Amaran 200x desk", "mac": "A4:C1:38:00:00:01", "address": 2 },
+                { "key": "back", "name": "amaran 150c back", "mac": "A4:C1:38:00:00:02", "address": 10 },
+            ],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let old = old.to_string_lossy().into_owned();
+    let run = cli.run(&["ble", "import", &old]);
+    assert_eq!(run.status, 0, "{}", run.stderr);
+    let mesh = cli.config_dir().join("ble").join("mesh.json");
+    assert_eq!(
+        run.stdout,
+        format!(
+            "Imported 2 fixtures to {}. Keep this private; back up its sequence state with it.\n",
+            mesh.display()
+        )
+    );
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&mesh).unwrap()).unwrap();
+    assert_eq!(saved["source"], 32766);
+    assert_eq!(saved["lights"][0]["model"], "200x-s");
+    assert_eq!(saved["lights"][1]["model"], "150c");
+    let sequence: Value = serde_json::from_str(
+        &std::fs::read_to_string(cli.config_dir().join("ble").join("sequence.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sequence["next"], 0);
+    assert_eq!(sequence["source"], 32766);
+
+    let again = cli.run(&["ble", "import", &old, "--source", "100"]);
+    assert_eq!(again.status, 1);
+    assert_eq!(
+        again.stderr,
+        "Error: BLE configuration already exists. Do not reset sequence state on a provisioned network.\n"
+    );
+    let bad = Cli::new();
+    let run = bad.run(&["ble", "import", &old, "--source", "1.5"]);
+    assert_eq!(run.status, 1);
+    assert!(run.stderr.contains("source"), "{}", run.stderr);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn ble_service_requires_macos() {
+    let cli = Cli::new();
+    let run = cli.run(&["ble", "service", "status"]);
+    assert_eq!(run.status, 1);
+    assert_eq!(
+        run.stderr,
+        "Error: BLE LaunchAgent management requires macOS\n"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ble_service_rejects_unknown_actions_before_calling_launchctl() {
+    let cli = Cli::new();
+    let run = cli.run(&["ble", "service", "restart"]);
+    assert_eq!(run.status, 1);
+    assert_eq!(
+        run.stderr,
+        "Error: Service action must be install, start, stop or status\n"
     );
 }

@@ -130,7 +130,8 @@ fn default_adapter() -> Result<Arc<dyn BleAdapter>> {
     }
 }
 
-async fn shutdown_signal() {
+/// Resolves on SIGINT or SIGTERM.
+pub async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -161,10 +162,13 @@ pub async fn serve(options: DaemonOptions) -> Result<()> {
     .await?
     {
         DaemonExit::Stopped => Ok(()),
-        DaemonExit::ResetRequired(error) => Err(BleError::msg(format!(
-            "BLE native transport is stuck; exiting for supervised adapter recovery: {error}"
-        ))),
+        DaemonExit::ResetRequired(error) => Err(BleError::msg(reset_message(&error))),
     }
+}
+
+/// The line the TypeScript daemon logs before exiting for adapter recovery.
+pub fn reset_message(error: &str) -> String {
+    format!("BLE native transport is stuck; exiting for supervised adapter recovery: {error}")
 }
 
 /// Runs the daemon until `shutdown` resolves or the transport requires a
@@ -314,12 +318,10 @@ pub async fn run(
         circadian.stop().await;
     }
     server.stop_monitoring();
-    if let DaemonExit::ResetRequired(error) = &exit {
+    if matches!(exit, DaemonExit::ResetRequired(_)) {
         // Reserved sequence blocks are already durable; never replay queued
-        // work or wait on a native stack that is stuck.
-        eprintln!(
-            "BLE native transport is stuck; exiting for supervised adapter recovery: {error}"
-        );
+        // work or wait on a native stack that is stuck. The caller reports it
+        // (see [`reset_message`]) and exits non-zero.
         close_sequence(&sequence);
         return Ok(exit);
     }

@@ -21,7 +21,9 @@ path = "src/main.rs"
 [dependencies]
 amaran-mesh = { path = "../amaran-mesh" }
 amaran-circadian = { path = "../amaran-circadian" }
+amaran-ble = { path = "../amaran-ble" }
 anyhow = "1"
+async-trait = "0.1"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 jiff = "0.2"
 log = "0.4"
@@ -32,10 +34,11 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-tokio = { version = "1", features = ["rt", "macros", "time", "signal"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "signal", "sync"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
