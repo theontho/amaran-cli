@@ -13,6 +13,16 @@ export function provisioningAdvertisement(data: Buffer): { uuid: string; oobInfo
   if (data.length !== 18 && data.length !== 22) return undefined;
   return { uuid: data.subarray(0, 16).toString('hex'), oobInformation: data.subarray(16, 18).toString('hex') };
 }
+/**
+ * noble's HCI bindings keep every advertising address ever heard in `Gap._discoveries` and never evict it. Phones and
+ * other devices rotate random addresses, so a long-running daemon that rescans while lights are unpowered grows without
+ * bound (143k entries and ~110 MB after 45 days on a Pi). The cache only merges scan responses within one scan, so it is
+ * safe to drop once scanning has stopped.
+ */
+export function clearScanCache(noble: unknown): void {
+  const gap = (noble as { _bindings?: { _gap?: { _discoveries?: unknown } } } | undefined)?._bindings?._gap;
+  if (gap && typeof gap._discoveries === 'object' && gap._discoveries !== null) gap._discoveries = {};
+}
 export async function discoverUnprovisioned(): Promise<UnprovisionedDevice[]> {
   const { default: noble } = await import('@abandonware/noble');
   if (noble._state !== 'poweredOn') throw new Error('Bluetooth must be powered on before discovery');
@@ -36,7 +46,11 @@ export async function discoverUnprovisioned(): Promise<UnprovisionedDevice[]> {
     await delay(5000);
   } finally {
     noble.removeListener('discover', discover);
-    await deadline(noble.stopScanningAsync(), 3000, 'Provisioning scan stop');
+    try {
+      await deadline(noble.stopScanningAsync(), 3000, 'Provisioning scan stop');
+    } finally {
+      clearScanCache(noble);
+    }
   }
   return [...devices.values()];
 }

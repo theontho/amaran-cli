@@ -1,4 +1,3 @@
-import { ChartJSNodeCanvas } from 'chartjs-node-canvas';
 import type { Schedule } from './scheduleMaker.js';
 
 export interface GraphScheduleOptions {
@@ -35,6 +34,8 @@ export async function graphSchedule(schedule: Schedule, options: GraphScheduleOp
   const height = options.height || 600;
   const metrics = options.metrics || 'both';
 
+  // Loaded on demand: chart.js and the native canvas add ~0.4s to every CLI start on a Raspberry Pi.
+  const { ChartJSNodeCanvas } = await import('chartjs-node-canvas');
   const canvas = new ChartJSNodeCanvas({ width, height });
 
   const datasets: ChartDataset[] = [];

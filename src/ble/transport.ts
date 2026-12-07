@@ -5,7 +5,7 @@ import { DeadlineError, deadline } from './async.js';
 import { BleUnavailableError, type ConnectionStatus } from './availability.js';
 import { MeshCrypto, type NetworkMessage } from './crypto.js';
 import { packet } from './packets.js';
-import { discoverUnprovisioned, type UnprovisionedDevice } from './provisioning.js';
+import { clearScanCache, discoverUnprovisioned, type UnprovisionedDevice } from './provisioning.js';
 
 export { deadline } from './async.js';
 
@@ -234,7 +234,11 @@ export class MeshTransport {
     } finally {
       if (stateListener) noble.removeListener('stateChange', stateListener);
       noble.removeListener('discover', discover);
-      await deadline(noble.stopScanningAsync(), 3000, 'Bluetooth scan stop');
+      try {
+        await deadline(noble.stopScanningAsync(), 3000, 'Bluetooth scan stop');
+      } finally {
+        clearScanCache(noble);
+      }
     }
     if (!candidates.size) throw new Error('No powered mesh proxy found; lights may be disconnected from mains power.');
     signal.throwIfAborted();
