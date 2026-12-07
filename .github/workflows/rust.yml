@@ -1,0 +1,43 @@
+name: Rust CI
+
+on:
+  push:
+    branches: [ "main" ]
+    paths: [ "rust/**", "package.json", ".github/workflows/rust.yml" ]
+  pull_request:
+    branches: [ "main" ]
+    paths: [ "rust/**", "package.json", ".github/workflows/rust.yml" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, macos-latest ]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install D-Bus headers (BlueZ backend)
+      if: runner.os == 'Linux'
+      run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: rustfmt, clippy
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: rust
+    - run: cargo fmt --all --check
+    - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+    - run: cargo test --workspace --locked
+    - name: Smoke test built CLI
+      run: |
+        cargo build --release -p amaran-cli --locked
+        ./target/release/amaran-cli --version
+        ./target/release/amaran-cli --help > /dev/null
