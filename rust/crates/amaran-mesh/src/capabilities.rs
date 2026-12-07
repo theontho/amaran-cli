@@ -34,11 +34,19 @@ pub struct Capabilities {
 impl LightModel {
     /// The capability table for this model.
     pub fn capabilities(self) -> Capabilities {
-        let color = self == LightModel::Amaran150c;
+        let color = self.is_color();
         Capabilities {
             cct_support: true,
-            cct_min: if color { 2500 } else { 2700 },
-            cct_max: if color { 7500 } else { 6500 },
+            cct_min: match self {
+                LightModel::AmaranRay120c => 2300,
+                LightModel::Amaran150c => 2500,
+                _ => 2700,
+            },
+            cct_max: match self {
+                LightModel::AmaranRay120c => 10000,
+                LightModel::Amaran150c => 7500,
+                _ => 6500,
+            },
             cct_step: 100,
             hsi_support: color,
             rgb_support: false,

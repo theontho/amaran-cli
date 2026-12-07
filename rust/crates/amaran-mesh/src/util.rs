@@ -51,7 +51,7 @@ pub(crate) fn is_hex_key(key: &str) -> bool {
     key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-pub(crate) fn decode_hex_key(key: &str) -> Option<[u8; 16]> {
+pub fn decode_hex_key(key: &str) -> Option<[u8; 16]> {
     if !is_hex_key(key) {
         return None;
     }

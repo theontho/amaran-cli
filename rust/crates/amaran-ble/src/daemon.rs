@@ -117,7 +117,7 @@ pub enum DaemonExit {
     ResetRequired(String),
 }
 
-fn default_adapter() -> Result<Arc<dyn BleAdapter>> {
+pub fn default_adapter() -> Result<Arc<dyn BleAdapter>> {
     #[cfg(feature = "btleplug")]
     {
         Ok(Arc::new(crate::btle::BtleplugAdapter::new()))

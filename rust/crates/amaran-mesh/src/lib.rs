@@ -17,6 +17,7 @@ pub mod media;
 pub mod packets;
 pub mod product;
 pub mod programs;
+pub mod provision;
 pub mod proxy;
 pub mod storage;
 pub mod telink;

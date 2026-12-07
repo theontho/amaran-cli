@@ -1356,7 +1356,7 @@ impl VerifiedController {
                     ("cct", body)
                 }
             };
-            if light.model == amaran_mesh::LightModel::Amaran150c && state.mode != Mode::Hsi {
+            if light.model.is_color() && state.mode != Mode::Hsi {
                 insert_some(&mut body, "gm", state.gm);
             }
             validate_action(&light, action, &body)?;
