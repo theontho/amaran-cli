@@ -1,7 +1,8 @@
 //! `amaran-cli ble serve` (port of `ble/daemon.ts`): runs the `amaran-ble` daemon with the
 //! in-daemon circadian scheduler and the circadian dashboard routes.
 
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use amaran_ble::circadian::{CircadianContext, CircadianFactory, CircadianService};
 use amaran_ble::controller::Args;
@@ -16,15 +17,16 @@ use crate::circadian::{live_deps, local_tz, settings_from_config};
 use crate::circadian_scheduler::{
     Calculate, CircadianScheduler, CircadianTarget, SchedulerDeps, TokioTimers,
 };
-use crate::config::{Config, home_dir, load_config, save_config};
+use crate::config::{Config, home_dir, load_config_in, save_config_in};
 use crate::dashboard_settings::{SettingsDeps, update_circadian_dashboard_settings};
 use crate::dashboard_status::{StatusDeps, get_circadian_dashboard_status};
 use crate::service::{
     LAUNCHD_LABEL, Platform, Runner, SYSTEMD_SERVICE, SYSTEMD_TIMER, SystemRunner,
 };
 
-fn load() -> Result<Option<Config>, String> {
-    load_config().map_err(|error| error.to_string())
+/// Loads `config.json` from the daemon's config directory.
+fn loader(dir: PathBuf) -> impl Fn() -> Result<Option<Config>, String> + Send + Sync + Clone {
+    move || load_config_in(&dir).map_err(|error| error.to_string())
 }
 
 /// `calculateCurrentCCT({ time, curve }, { loadConfig: () => config })` with the live services.
@@ -85,6 +87,12 @@ pub struct DaemonCircadian {
     scheduler: CircadianScheduler,
     fixture_keys: Vec<String>,
     calc: Arc<LiveDeps<ReqwestClient>>,
+    /// The config directory the daemon was started with; never the default
+    /// one when an explicit directory was given.
+    config_dir: PathBuf,
+    /// Serializes the settings read-merge-save so concurrent requests cannot
+    /// overwrite each other's edits.
+    settings_lock: Mutex<()>,
 }
 
 impl DaemonCircadian {
@@ -93,7 +101,7 @@ impl DaemonCircadian {
         let scheduler = CircadianScheduler::new(SchedulerDeps {
             controller: Arc::new(context.controller),
             lights: context.lights.clone(),
-            load_config: Arc::new(load),
+            load_config: Arc::new(loader(context.config_dir.clone())),
             calculate: live_calculate(calc.clone()),
             now: Arc::new(Timestamp::now),
             log: Arc::new(|line| println!("{line}")),
@@ -103,6 +111,8 @@ impl DaemonCircadian {
             scheduler,
             fixture_keys: context.lights.into_iter().map(|light| light.key).collect(),
             calc,
+            config_dir: context.config_dir,
+            settings_lock: Mutex::new(()),
         }
     }
 
@@ -116,6 +126,7 @@ impl CircadianService for DaemonCircadian {
     async fn status(&self) -> BleResult<Value> {
         let scheduler = self.scheduler.clone();
         let daemon_state = move || scheduler.state();
+        let load = loader(self.config_dir.clone());
         let deps = StatusDeps {
             home: home_dir(),
             now: Timestamp::now(),
@@ -133,9 +144,14 @@ impl CircadianService for DaemonCircadian {
     }
 
     async fn update_settings(&self, body: Args) -> BleResult<Value> {
-        let current = load().map_err(BleError::msg)?;
+        let _settings = self
+            .settings_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = loader(self.config_dir.clone())().map_err(BleError::msg)?;
         let load_current = move || current.clone();
-        let mut save = |config: Config| save_config(&config).map_err(|e| e.to_string());
+        let dir = self.config_dir.clone();
+        let mut save = |config: Config| save_config_in(&dir, &config).map_err(|e| e.to_string());
         let launchctl = |args: &[String]| {
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             SystemRunner.run("launchctl", &args).map(|_| ())

@@ -1,35 +1,38 @@
 //! Time, cancellation and deadline helpers (ports of `async.ts` and the
 //! `AbortSignal`/`setTimeout` patterns used throughout the TypeScript daemon).
 //!
-//! [`now_ms`] is wall-clock milliseconds that advance with Tokio's clock, so
-//! tests running with a paused clock see backoff and override expiry move
-//! exactly like `Date.now()` under Vitest fake timers.
+//! [`now_ms`] is the system wall clock plus any virtual advance of Tokio's
+//! clock, so tests running with a paused clock see backoff and override expiry
+//! move exactly like `Date.now()` under Vitest fake timers.
 
 use std::future::Future;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{BleError, Result};
 
-fn base() -> &'static (i64, std::time::Instant) {
-    static BASE: OnceLock<(i64, std::time::Instant)> = OnceLock::new();
-    BASE.get_or_init(|| {
-        let wall = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64;
-        (wall, std::time::Instant::now())
-    })
-}
-
-/// Milliseconds since the Unix epoch, advancing with `tokio::time`.
+/// Milliseconds since the Unix epoch.
+///
+/// This reads the system wall clock on every call, so NTP corrections are
+/// honoured and persisted expiries stay comparable with `Date.now()` in the
+/// Node.js daemon. Tokio's clock only contributes its offset from real time:
+/// zero normally, and the virtual advance when a test pauses the clock, so
+/// backoff and override expiry move like `Date.now()` under fake timers.
 pub fn now_ms() -> i64 {
-    let (wall, start) = *base();
-    let now = tokio::time::Instant::now().into_std();
-    let elapsed = now.saturating_duration_since(start).as_millis() as i64;
-    wall + elapsed
+    let wall = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    let virtual_now = tokio::time::Instant::now().into_std();
+    let real_now = std::time::Instant::now();
+    let offset = if virtual_now >= real_now {
+        virtual_now.duration_since(real_now).as_millis() as i64
+    } else {
+        -(real_now.duration_since(virtual_now).as_millis() as i64)
+    };
+    wall + offset
 }
 
 /// The ISO timestamp of [`now_ms`], like `new Date().toISOString()`.
@@ -103,10 +106,10 @@ impl Signal {
         if let Some(reason) = self.reason.lock().unwrap().clone() {
             return reason;
         }
-        if let Some(parent) = &self.parent {
-            if parent.is_aborted() {
-                return parent.reason();
-            }
+        if let Some(parent) = &self.parent
+            && parent.is_aborted()
+        {
+            return parent.reason();
         }
         BleError::Aborted {
             message: DEFAULT_ABORT.into(),
@@ -186,5 +189,34 @@ pub async fn deadline<T>(
     match tokio::time::timeout(Duration::from_millis(ms), operation).await {
         Ok(result) => result,
         Err(_) => Err(BleError::deadline(label)),
+    }
+}
+
+#[cfg(test)]
+mod wall_clock_tests {
+    use super::*;
+
+    fn system_ms() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+    }
+
+    #[tokio::test]
+    async fn follows_the_system_clock_on_every_call() {
+        // Not cached from the first call, so NTP corrections apply at once.
+        let _ = now_ms();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!((now_ms() - system_ms()).abs() < 50);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn advances_with_a_paused_tokio_clock() {
+        let start = now_ms();
+        tokio::time::advance(Duration::from_secs(1800)).await;
+        let advanced = now_ms() - start;
+        // Whole-millisecond rounding of the real-time drift can cost a millisecond.
+        assert!((1_799_900..1_800_200).contains(&advanced), "{advanced}");
     }
 }

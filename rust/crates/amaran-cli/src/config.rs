@@ -150,19 +150,35 @@ pub fn legacy_config_path() -> PathBuf {
 
 /// The file `load_config` reads: the platform config, else (without an override) the legacy file.
 pub fn config_read_path() -> Option<PathBuf> {
-    let path = config_path();
+    config_read_path_in(&config_dir(), env_nonempty(CONFIG_DIR_ENV).is_none())
+}
+
+/// The file to read in `dir`; the legacy `~/.amaran-cli.json` is only a
+/// fallback when `allow_legacy` (the default directory with no override).
+fn config_read_path_in(dir: &Path, allow_legacy: bool) -> Option<PathBuf> {
+    let path = dir.join("config.json");
     if path.exists() {
         return Some(path);
     }
     let legacy = legacy_config_path();
-    if env_nonempty(CONFIG_DIR_ENV).is_none() && legacy.exists() {
+    if allow_legacy && legacy.exists() {
         return Some(legacy);
     }
     None
 }
 
+/// Whether `dir` is the default config directory, where the legacy file still applies.
+pub fn is_default_config_dir(dir: &Path) -> bool {
+    env_nonempty(CONFIG_DIR_ENV).is_none() && dir == config_dir()
+}
+
 pub fn load_config() -> anyhow::Result<Option<Config>> {
-    let Some(path) = config_read_path() else {
+    load_config_in(&config_dir())
+}
+
+/// Loads `config.json` from `dir` (the legacy file only for the default directory).
+pub fn load_config_in(dir: &Path) -> anyhow::Result<Option<Config>> {
+    let Some(path) = config_read_path_in(dir, is_default_config_dir(dir)) else {
         return Ok(None);
     };
     let fail =
@@ -176,7 +192,12 @@ pub fn load_config() -> anyhow::Result<Option<Config>> {
 }
 
 pub fn save_config(config: &Config) -> anyhow::Result<()> {
-    let path = config_path();
+    save_config_in(&config_dir(), config)
+}
+
+/// Atomically writes `config.json` in `dir`.
+pub fn save_config_in(dir: &Path, config: &Config) -> anyhow::Result<()> {
+    let path = dir.join("config.json");
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     create_private_dir(&dir)?;
     let validated = validate(&config.to_json())?;
