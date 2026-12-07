@@ -958,6 +958,15 @@ describe('verified command execution', () => {
     expect(link.send).not.toHaveBeenCalled();
     expect(link.readState).not.toHaveBeenCalled();
   });
+  it('accepts the Ray 120c as a colour fixture with its wider native range', () => {
+    const ray = { key: 'ray', name: 'Ray 120c', mac: '', address: 12, model: 'ray-120c' as const };
+    expect(MeshConfigSchema.parse({ ...config, lights: [...config.lights, ray] }).lights.at(-1)?.model).toBe(
+      'ray-120c'
+    );
+    expect(capabilities(ray)).toMatchObject({ hsi_support: true, gm_support: true, cct_min: 2300, cct_max: 10000 });
+    expect(() => validateAction(ray, 'cct', { kelvin: 10000, gm: 20 })).not.toThrow();
+    expect(() => validateAction(ray, 'cct', { kelvin: 2200 })).toThrow('2300');
+  });
   it('preserves actual brightness when CCT omits brightness', async () => {
     const link = fakeLink();
     const controller = new VerifiedController(config, link);

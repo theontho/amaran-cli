@@ -46,23 +46,36 @@ export interface MeshLink {
   discoverUnprovisioned?(): Promise<UnprovisionedDevice[]>;
 }
 
+/** Full-colour fixtures (HSI, G/M and colour effects). */
+export function isColorModel(model: MeshLight['model']): boolean {
+  return model === '150c' || model === 'ray-120c';
+}
+
+const CCT_RANGE: Record<MeshLight['model'], [number, number]> = {
+  '200x': [2700, 6500],
+  '200x-s': [2700, 6500],
+  '150c': [2500, 7500],
+  'ray-120c': [2300, 10000],
+};
+
 export function capabilities(light: MeshLight) {
+  const color = isColorModel(light.model);
   return {
     cct_support: true,
-    cct_min: light.model === '150c' ? 2500 : 2700,
-    cct_max: light.model === '150c' ? 7500 : 6500,
+    cct_min: CCT_RANGE[light.model][0],
+    cct_max: CCT_RANGE[light.model][1],
     cct_step: 100,
-    hsi_support: light.model === '150c',
+    hsi_support: color,
     rgb_support: false,
     advanced_hsi_support: false,
-    gm_support: light.model === '150c',
+    gm_support: color,
     gm_min: -100,
     gm_max: 100,
     gm_step: 10,
     fan_support: true,
     fan_policy: 'native-profile',
     intensity_step: 10,
-    effects: light.model === '150c' ? COLOR_EFFECTS : WHITE_EFFECTS,
+    effects: color ? COLOR_EFFECTS : WHITE_EFFECTS,
   };
 }
 
@@ -550,7 +563,7 @@ export class VerifiedController {
                 ...(state.sat === undefined ? {} : { saturation: state.sat }),
               }
             : { kelvin: state.cct, brightness: state.intensity / 10 };
-      if (light.model === '150c' && state.mode !== 'hsi' && state.gm !== undefined) body.gm = state.gm;
+      if (isColorModel(light.model) && state.mode !== 'hsi' && state.gm !== undefined) body.gm = state.gm;
       validateAction(light, action, body);
       return { light, action, body, state };
     });
