@@ -1,0 +1,41 @@
+[package]
+name = "amaran-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "CLI and BLE mesh daemon for Aputure Amaran lights (Rust port)"
+
+build = "build.rs"
+include = ["src/**/*", "tests/**/*", "assets/**/*", "build.rs", "Cargo.toml"]
+
+[lib]
+name = "amaran_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "amaran-cli"
+path = "src/main.rs"
+
+[dependencies]
+amaran-mesh = { path = "../amaran-mesh" }
+amaran-circadian = { path = "../amaran-circadian" }
+anyhow = "1"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+jiff = "0.2"
+log = "0.4"
+png = "0.17"
+plotters = { version = "0.3.7", default-features = false, features = ["bitmap_backend", "ab_glyph", "line_series"] }
+clap = { version = "4.5", features = ["derive"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt", "macros", "time", "signal"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

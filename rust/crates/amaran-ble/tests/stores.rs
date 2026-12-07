@@ -1,0 +1,485 @@
+//! Dashboard store and lux estimates (`dashboard.test.ts`), native group
+//! lifecycle (`nativeGroups.test.ts`), local library and mesh import.
+
+mod common;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use indexmap::IndexMap;
+use serde_json::{Value, json};
+
+use amaran_ble::dashboard::{
+    DashboardStatus, DashboardStore, JsNumber, LuxCalibration, brightness_for_lux, estimate_lux,
+    simulated_cct_for_state,
+};
+use amaran_ble::library::{LocalLibrary, NativeStatus};
+use amaran_ble::native_groups::NativeGroups;
+use amaran_ble::setup::import_mesh;
+use amaran_mesh::{FixtureState, LightModel, MeshConfig, Mode};
+use common::*;
+
+fn keys() -> Vec<String> {
+    vec!["desk".into(), "back".into()]
+}
+
+fn table(points: &[(u32, f64)]) -> Option<LuxCalibration> {
+    Some(LuxCalibration::ByKelvin(
+        points
+            .iter()
+            .map(|(k, v)| (k.to_string(), JsNumber(*v)))
+            .collect(),
+    ))
+}
+
+fn object(value: Value) -> serde_json::Map<String, Value> {
+    value.as_object().unwrap().clone()
+}
+
+#[test]
+fn persists_validated_settings_and_a_timestamped_status_cache() {
+    let dir = temp_dir();
+    let store = DashboardStore::new(Some(dir.path()), &keys()).unwrap();
+    let settings = store
+        .update_settings(
+            &object(json!({"title": "Studio", "fixtureOrder": ["back"]})),
+            &keys(),
+        )
+        .unwrap();
+    assert_eq!(settings.title, "Studio");
+    assert_eq!(settings.fixture_order, ["back", "desk"]);
+    store
+        .save_status(DashboardStatus {
+            version: 1,
+            updated_at: "2026-01-01T12:00:00.000Z".into(),
+            connected: true,
+            lighting: IndexMap::new(),
+            fans: IndexMap::new(),
+            simulated_cct: IndexMap::new(),
+            estimated_lux: IndexMap::new(),
+        })
+        .unwrap();
+    let reopened = DashboardStore::new(Some(dir.path()), &keys()).unwrap();
+    let status = reopened.status().unwrap();
+    assert_eq!(status.updated_at, "2026-01-01T12:00:00.000Z");
+    assert!(status.connected);
+    let saved: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join("dashboard-settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(saved["title"], "Studio");
+    assert_eq!(
+        saved["defaultTransitionSeconds"], 2,
+        "integral numbers serialize like JavaScript"
+    );
+    let cached: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join("dashboard-status.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cached["connected"], true);
+}
+
+#[test]
+fn rejects_unknown_and_duplicate_fixture_registrations() {
+    let store = DashboardStore::new(None, &keys()).unwrap();
+    let error = store
+        .update_settings(&object(json!({"fixtureOrder": ["missing"]})), &keys())
+        .unwrap_err();
+    assert!(error.to_string().contains("unknown"), "{error}");
+    let error = store
+        .update_settings(&object(json!({"fixtureOrder": ["desk", "desk"]})), &keys())
+        .unwrap_err();
+    assert!(error.to_string().contains("duplicate"), "{error}");
+    assert!(
+        store
+            .update_settings(&object(json!({"refreshSeconds": 4})), &keys())
+            .is_err()
+    );
+    assert!(
+        store
+            .update_settings(&object(json!({"bogus": 1})), &keys())
+            .is_err()
+    );
+    assert!(
+        store
+            .update_settings(&object(json!({"title": "   "})), &keys())
+            .is_err()
+    );
+}
+
+#[test]
+fn drops_removed_fixtures_and_appends_new_ones_on_load() {
+    let dir = temp_dir();
+    let store = DashboardStore::new(Some(dir.path()), &keys()).unwrap();
+    store
+        .update_settings(
+            &object(json!({"fixtureLabels": {"desk": "Key"}, "fixtureOrder": ["back", "desk"]})),
+            &keys(),
+        )
+        .unwrap();
+    let reopened = DashboardStore::new(Some(dir.path()), &["desk".into(), "fill".into()]).unwrap();
+    let settings = reopened.settings();
+    assert_eq!(settings.fixture_order, ["desk", "fill"]);
+    assert_eq!(settings.fixture_labels["desk"], "Key");
+}
+
+#[test]
+fn interpolates_calibrated_cct_output_and_scales_it_by_live_brightness() {
+    let state = FixtureState {
+        sleep: false,
+        intensity: 500,
+        mode: Mode::Cct,
+        cct: Some(4500),
+        ..FixtureState::default()
+    };
+    let fixed = Some(LuxCalibration::Fixed(JsNumber(8000.0)));
+    assert_eq!(
+        estimate_lux(
+            table(&[(4000, 10000.0), (5000, 14000.0)]).as_ref(),
+            &state,
+            None
+        ),
+        Some(6000.0)
+    );
+    assert_eq!(
+        estimate_lux(
+            fixed.as_ref(),
+            &FixtureState {
+                intensity: 250,
+                ..state.clone()
+            },
+            None
+        ),
+        Some(2000.0)
+    );
+    assert_eq!(
+        estimate_lux(
+            fixed.as_ref(),
+            &FixtureState {
+                sleep: true,
+                ..state.clone()
+            },
+            None
+        ),
+        Some(0.0)
+    );
+    let red = FixtureState {
+        mode: Mode::Hsi,
+        hue: Some(0),
+        sat: Some(100),
+        ..state.clone()
+    };
+    assert_eq!(estimate_lux(fixed.as_ref(), &red, None), None);
+    let amber = FixtureState {
+        mode: Mode::Hsi,
+        hue: Some(32),
+        sat: Some(90),
+        ..state.clone()
+    };
+    assert_eq!(
+        estimate_lux(
+            table(&[(1000, 1900.0), (2500, 4160.0)]).as_ref(),
+            &amber,
+            Some(1000)
+        ),
+        Some(950.0)
+    );
+    assert_eq!(
+        brightness_for_lux(
+            table(&[(2500, 4160.0), (7500, 5600.0)]).as_ref(),
+            5000.0,
+            2500.0
+        ),
+        Some(51.0)
+    );
+    assert_eq!(
+        brightness_for_lux(table(&[(2500, 4160.0)]).as_ref(), 2500.0, 9000.0),
+        Some(100.0)
+    );
+    let cool = FixtureState {
+        mode: Mode::Hsi,
+        hue: Some(210),
+        sat: Some(20),
+        ..state.clone()
+    };
+    assert_eq!(simulated_cct_for_state(&cool, 2500, 7500), Some(9000));
+    let green = FixtureState {
+        mode: Mode::Hsi,
+        hue: Some(120),
+        sat: Some(50),
+        ..state
+    };
+    assert_eq!(simulated_cct_for_state(&green, 2500, 7500), None);
+}
+
+#[test]
+fn lux_calibration_parses_from_app_config_shapes() {
+    let lux: amaran_ble::dashboard::LuxSettings =
+        serde_json::from_value(json!({"maxLux": 9000, "maxLuxByModel": {"150c": {"2500": 4160, "7500": 5600}}, "other": 1}))
+            .unwrap();
+    assert_eq!(
+        lux.for_model("200x-s"),
+        Some(&LuxCalibration::Fixed(JsNumber(9000.0)))
+    );
+    assert!(matches!(
+        lux.for_model("150c"),
+        Some(LuxCalibration::ByKelvin(_))
+    ));
+}
+
+#[test]
+fn renames_local_groups_without_changing_identity_or_membership() {
+    let library = LocalLibrary::in_memory();
+    let group = library.create_group("Old").unwrap();
+    library.update_group(&group.id, "desk", false).unwrap();
+    let renamed = library.rename_group(&group.id, "New").unwrap();
+    assert_eq!(
+        (renamed.id.as_str(), renamed.name.as_str()),
+        (group.id.as_str(), "New")
+    );
+    assert_eq!(renamed.members, ["desk"]);
+    library.create_group("Other").unwrap();
+    let error = library.rename_group(&group.id, "OTHER").unwrap_err();
+    assert!(error.to_string().contains("already exists"), "{error}");
+}
+
+#[test]
+fn library_persists_steady_states_overrides_and_automatic_off_markers() {
+    let dir = temp_dir();
+    let library = LocalLibrary::open(dir.path()).unwrap();
+    library.set_override("desk", 1234).unwrap();
+    library.set_automatic_off("back", true).unwrap();
+    library.save_steady("desk", &initial_state()).unwrap();
+    let reopened = LocalLibrary::open(dir.path()).unwrap();
+    assert_eq!(reopened.get_override("desk"), Some(1234));
+    assert!(reopened.get_automatic_off("back"));
+    assert_eq!(reopened.get_steady("desk").unwrap().cct, Some(3200));
+}
+
+/// The TypeScript native-group fake: per-fixture subscription sets.
+struct Subscriptions {
+    groups: Mutex<HashMap<u16, HashSet<u16>>>,
+    fail: AtomicBool,
+}
+
+fn native_link(config: &MeshConfig) -> (Arc<FakeLink>, Arc<Subscriptions>) {
+    let link = FakeLink::new(config);
+    let state = Arc::new(Subscriptions {
+        groups: Mutex::new([(6, HashSet::from([0xc000])), (10, HashSet::from([0xc000]))].into()),
+        fail: AtomicBool::new(false),
+    });
+    let shared = state.clone();
+    let hex = |text: &str| -> Vec<u8> {
+        (0..text.len() / 2)
+            .map(|i| u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).unwrap())
+            .collect()
+    };
+    *link.configuration.lock().unwrap() = Some(Box::new(move |address, request| {
+        let opcode = u16::from_be_bytes([request[0], request[1]]);
+        if opcode == 0x8008 {
+            return Ok(hex("020011020000000001000300000001000010"));
+        }
+        if opcode == 0x8015 {
+            return Ok(hex("801700000000"));
+        }
+        let mut groups = shared.groups.lock().unwrap();
+        let set = groups.get_mut(&address).expect("unknown fixture");
+        if opcode == 0x801b || opcode == 0x801c {
+            if shared.fail.load(Ordering::SeqCst) && address == 10 && opcode == 0x801b {
+                return Err(amaran_ble::BleError::msg("lost connection"));
+            }
+            let group = u16::from_le_bytes([request[4], request[5]]);
+            if opcode == 0x801b {
+                set.insert(group);
+            } else {
+                set.remove(&group);
+            }
+            let mut data = vec![0x80, 0x1f, 0];
+            data.extend_from_slice(&request[2..]);
+            return Ok(data);
+        }
+        let mut data = vec![0x80, if opcode == 0x804b { 0x4c } else { 0x2a }, 0];
+        data.extend_from_slice(&request[2..]);
+        if opcode == 0x804b {
+            data.extend([0, 0]);
+        } else {
+            let mut values: Vec<u16> = set.iter().copied().collect();
+            values.sort_unstable();
+            for value in values {
+                data.extend(value.to_le_bytes());
+            }
+        }
+        Ok(data)
+    }));
+    (link, state)
+}
+
+fn group_config() -> MeshConfig {
+    MeshConfig {
+        net_key: "0".repeat(32),
+        app_key: "1".repeat(32),
+        source: 32766,
+        lights: vec![
+            light("desk", "Desk", 6, LightModel::Amaran200xS),
+            light("back", "Back", 10, LightModel::Amaran150c),
+        ],
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_groups_add_synchronize_and_remove_only_their_owned_address() {
+    let config = group_config();
+    let (link, state) = native_link(&config);
+    let library = Arc::new(LocalLibrary::in_memory());
+    let group = library.create_group("Work").unwrap();
+    library.update_group(&group.id, "desk", false).unwrap();
+    let native = NativeGroups {
+        config: &config,
+        link: link.as_ref(),
+        library: &library,
+    };
+    let enabled = native.enable(&group.id, None).await.unwrap();
+    assert_eq!(enabled.native.as_ref().unwrap().status, NativeStatus::Ready);
+    assert!(state.groups.lock().unwrap()[&6].contains(&0xc100));
+    assert!(!state.groups.lock().unwrap()[&10].contains(&0xc100));
+    native.member(&group.id, "back", false).await.unwrap();
+    assert!(state.groups.lock().unwrap()[&10].contains(&0xc100));
+    native.disable(&group.id).await.unwrap();
+    assert_eq!(state.groups.lock().unwrap()[&6], HashSet::from([0xc000]));
+    assert_eq!(state.groups.lock().unwrap()[&10], HashSet::from([0xc000]));
+    assert!(library.group(&group.id).unwrap().native.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_groups_journal_partial_operations_and_resume() {
+    let config = group_config();
+    let (link, state) = native_link(&config);
+    let library = Arc::new(LocalLibrary::in_memory());
+    let group = library.create_group("Work").unwrap();
+    for key in ["desk", "back"] {
+        library.update_group(&group.id, key, false).unwrap();
+    }
+    let native = NativeGroups {
+        config: &config,
+        link: link.as_ref(),
+        library: &library,
+    };
+    state.fail.store(true, Ordering::SeqCst);
+    let error = native.enable(&group.id, None).await.unwrap_err();
+    assert!(error.to_string().contains("did not verify"), "{error}");
+    assert_eq!(
+        library.group(&group.id).unwrap().native.unwrap().status,
+        NativeStatus::Pending
+    );
+    let error = library.delete_group(&group.id).unwrap_err();
+    assert!(error.to_string().contains("Disable native"), "{error}");
+    state.fail.store(false, Ordering::SeqCst);
+    native.sync(&group.id, None).await.unwrap();
+    assert_eq!(
+        library.group(&group.id).unwrap().native.unwrap().status,
+        NativeStatus::Ready
+    );
+    native.disable(&group.id).await.unwrap();
+    assert_eq!(state.groups.lock().unwrap()[&6], HashSet::from([0xc000]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_groups_refuse_an_address_used_by_another_group() {
+    let config = group_config();
+    let (link, _) = native_link(&config);
+    let library = Arc::new(LocalLibrary::in_memory());
+    let group = library.create_group("Work").unwrap();
+    library.update_group(&group.id, "desk", false).unwrap();
+    let native = NativeGroups {
+        config: &config,
+        link: link.as_ref(),
+        library: &library,
+    };
+    let error = native.enable(&group.id, Some(0xc000)).await.unwrap_err();
+    assert!(error.to_string().contains("unused"), "{error}");
+    assert!(library.group(&group.id).unwrap().native.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_group_batches_send_once_to_the_group_address_through_the_controller() {
+    let config = group_config();
+    let (link, _) = native_link(&config);
+    let library = Arc::new(LocalLibrary::in_memory());
+    let group = library.create_group("Work").unwrap();
+    library.update_group(&group.id, "desk", false).unwrap();
+    let controller = amaran_ble::controller::VerifiedController::new(
+        amaran_ble::shared_config(config.clone()),
+        link.clone() as Arc<dyn amaran_ble::link::MeshLink>,
+        Some(library.clone()),
+    );
+    let result = controller
+        .native_group(
+            library.clone(),
+            Some(group.id.clone()),
+            amaran_ble::controller::NativeAction::Enable,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let value = serde_json::to_value(result).unwrap();
+    assert_eq!(value["native"]["status"], "ready");
+    assert_eq!(value["native"]["address"], 0xc100);
+    let inspected = controller
+        .native_group(
+            library.clone(),
+            None,
+            amaran_ble::controller::NativeAction::Inspect,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let inspected = serde_json::to_value(inspected).unwrap();
+    assert_eq!(inspected.as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn imports_an_exported_mesh_once_with_a_fresh_sequence() {
+    let dir = temp_dir();
+    let source = dir.path().join("export.json");
+    std::fs::write(
+        &source,
+        json!({"netKey": NET_KEY, "appKey": APP_KEY, "lights": [
+            {"key": "desk", "name": "Amaran 200x S", "mac": "", "address": 6},
+            {"key": "back", "name": "amaran 150c", "mac": "", "address": 10},
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let target = dir.path().join("ble");
+    let (output, count) = import_mesh(&source, 0x7ffe, &target).unwrap();
+    assert_eq!(count, 2);
+    let mesh = amaran_mesh::storage::load_mesh_config(&target).unwrap();
+    assert_eq!(output, target.join("mesh.json"));
+    assert_eq!(mesh.lights[0].model, LightModel::Amaran200xS);
+    assert_eq!(mesh.lights[1].model, LightModel::Amaran150c);
+    let sequence: Value =
+        serde_json::from_str(&std::fs::read_to_string(target.join("sequence.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        sequence,
+        json!({"networkId": NETWORK_ID, "source": 32766, "next": 0})
+    );
+    let error = import_mesh(&source, 0x7ffe, &target).unwrap_err();
+    assert!(error.to_string().contains("already exists"), "{error}");
+
+    let unknown = dir.path().join("unknown.json");
+    std::fs::write(
+        &unknown,
+        json!({"netKey": NET_KEY, "appKey": APP_KEY, "lights": [{"key": "x", "name": "Nova", "mac": "", "address": 6}]})
+            .to_string(),
+    )
+    .unwrap();
+    let error = import_mesh(&unknown, 0x7ffe, &dir.path().join("other")).unwrap_err();
+    assert!(
+        error.to_string().contains("Unrecognized fixture model"),
+        "{error}"
+    );
+}

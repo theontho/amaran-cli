@@ -1,0 +1,1284 @@
+//! Verified command execution (controller parts of `bleStack.test.ts`).
+
+mod common;
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use amaran_ble::availability::{ConnectionState, ConnectionStatus};
+use amaran_ble::clock::{Signal, now_ms};
+use amaran_ble::controller::{Args, Delivery, SkipReason, Strategy, VerifiedController};
+use amaran_ble::library::{Collection, LocalLibrary};
+use amaran_ble::link::MeshLink;
+use amaran_ble::{BleError, shared_config};
+use amaran_mesh::packets::packet_bits;
+use amaran_mesh::{FanMode, FixtureState, Mode};
+use common::*;
+use serde_json::{Value, json};
+
+fn args(value: Value) -> Args {
+    match value {
+        Value::Object(map) => map,
+        _ => panic!("arguments must be an object"),
+    }
+}
+
+fn controller(link: &Arc<FakeLink>, library: Option<Arc<LocalLibrary>>) -> VerifiedController {
+    VerifiedController::new(
+        shared_config(config()),
+        link.clone() as Arc<dyn MeshLink>,
+        library,
+    )
+}
+
+fn keys(list: &[&str]) -> Vec<String> {
+    list.iter().map(|key| (*key).to_owned()).collect()
+}
+
+fn awake(link: &FakeLink, address: u16) {
+    let mut state = link.fixtures.state(address);
+    state.sleep = false;
+    link.fixtures.set_state(address, &state);
+}
+
+fn intensity_of(payload: &[u8]) -> u128 {
+    (packet_bits(payload) >> 62) & 1023
+}
+
+#[track_caller]
+fn fails<T: std::fmt::Debug>(result: amaran_ble::Result<T>, text: &str) -> BleError {
+    let error = result.expect_err("expected an error");
+    assert!(
+        error.to_string().contains(text),
+        "{error:?} does not contain {text:?}"
+    );
+    error
+}
+
+#[tokio::test(start_paused = true)]
+async fn simulates_sub_minimum_cct_with_hsi_and_switches_off_white_only_fixtures() {
+    let dir = temp_dir();
+    let link = FakeLink::new(&config());
+    awake(&link, 6);
+    awake(&link, 10);
+    let library = || Some(Arc::new(LocalLibrary::open(dir.path()).unwrap()));
+    let control = controller(&link, library());
+    let result = control
+        .automatic_cct(
+            "desk",
+            args(json!({"kelvin": 9000, "brightness": 100})),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!result.skipped);
+    assert_eq!(result.strategy, Some(Strategy::Cct));
+    let state = result.state.unwrap();
+    assert_eq!(
+        (state.sleep, state.mode, state.cct, state.intensity),
+        (false, Mode::Cct, Some(6500), 1000)
+    );
+
+    let result = control
+        .automatic_cct("desk", args(json!({"kelvin": 2500, "brightness": 5})), None)
+        .await
+        .unwrap();
+    assert_eq!(result.strategy, Some(Strategy::Off));
+    assert!(result.state.unwrap().sleep);
+
+    let result = control
+        .automatic_cct("back", args(json!({"kelvin": 2000, "brightness": 5})), None)
+        .await
+        .unwrap();
+    assert_eq!(result.strategy, Some(Strategy::Hsi));
+    let state = result.state.unwrap();
+    assert_eq!(
+        (state.mode, state.hue, state.sat, state.intensity),
+        (Mode::Hsi, Some(31), Some(58), 50)
+    );
+    let result = control
+        .automatic_cct("back", args(json!({"kelvin": 9000, "brightness": 5})), None)
+        .await
+        .unwrap();
+    let state = result.state.unwrap();
+    assert_eq!((state.hue, state.sat), (Some(210), Some(20)));
+
+    // The automatic-off marker survives a restart, so the morning target wakes the light.
+    let restarted = controller(&link, library());
+    let result = restarted
+        .automatic_cct("desk", args(json!({"kelvin": 3000, "brightness": 5})), None)
+        .await
+        .unwrap();
+    assert_eq!(result.strategy, Some(Strategy::Cct));
+    let state = result.state.unwrap();
+    assert_eq!((state.sleep, state.cct), (false, Some(3000)));
+
+    let manual_link = FakeLink::new(&config());
+    awake(&manual_link, 10);
+    let manual = controller(&manual_link, None);
+    let state = manual
+        .execute(
+            "back",
+            "simulated-cct",
+            args(json!({"kelvin": 1500, "brightness": 4})),
+            None,
+        )
+        .await
+        .unwrap()
+        .state;
+    assert_eq!(
+        (state.mode, state.hue, state.sat, state.intensity),
+        (Mode::Hsi, Some(30), Some(72), 40)
+    );
+    let state = manual
+        .execute(
+            "back",
+            "simulated-cct",
+            args(json!({"kelvin": 20000, "brightness": 4})),
+            None,
+        )
+        .await
+        .unwrap()
+        .state;
+    assert_eq!((state.hue, state.sat), (Some(220), Some(24)));
+    assert!(manual.override_status(&keys(&["back"])).unwrap()["back"] > 0);
+    fails(
+        manual
+            .execute("desk", "simulated-cct", args(json!({"kelvin": 2000})), None)
+            .await,
+        "does not support simulated CCT",
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn persists_manual_overrides_and_checks_them_atomically_before_automatic_cct() {
+    let dir = temp_dir();
+    let link = FakeLink::new(&config());
+    let control = controller(
+        &link,
+        Some(Arc::new(LocalLibrary::open(dir.path()).unwrap())),
+    );
+    let (manual, automatic) = tokio::join!(
+        control.execute(
+            "back",
+            "hsi",
+            args(json!({"hue": 120, "saturation": 100, "brightness": 1})),
+            None
+        ),
+        control.automatic_cct("back", args(json!({"kelvin": 5600, "brightness": 5})), None),
+    );
+    manual.unwrap();
+    let automatic = automatic.unwrap();
+    assert!(automatic.skipped);
+    assert_eq!(automatic.reason, Some(SkipReason::ManualOverride));
+    assert_eq!(link.fixtures.state(10).mode, Mode::Hsi);
+
+    let restarted = controller(
+        &link,
+        Some(Arc::new(LocalLibrary::open(dir.path()).unwrap())),
+    );
+    assert!(
+        restarted
+            .automatic_cct("back", args(json!({"kelvin": 5600})), None)
+            .await
+            .unwrap()
+            .skipped
+    );
+    restarted
+        .override_hold(keys(&["back"]), 0.0, None)
+        .await
+        .unwrap();
+    awake(&link, 10);
+    let result = restarted
+        .automatic_cct("back", args(json!({"kelvin": 5600})), None)
+        .await
+        .unwrap();
+    assert!(!result.skipped);
+    assert_eq!(result.state.unwrap().cct, Some(5600));
+    assert_eq!(
+        restarted.override_status(&keys(&["back"])).unwrap()["back"],
+        0
+    );
+    restarted
+        .override_hold(keys(&["back"]), 1.0, None)
+        .await
+        .unwrap();
+    assert!(restarted.override_status(&keys(&["back"])).unwrap()["back"] > 0);
+    tokio::time::advance(Duration::from_secs(61)).await;
+    assert_eq!(
+        restarted.override_status(&keys(&["back"])).unwrap()["back"],
+        0
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn skips_automatic_changes_for_sleeping_stopped_cooling_and_thermally_protected_fixtures() {
+    let link = FakeLink::new(&config());
+    let control = controller(&link, None);
+    let skip = |result: amaran_ble::controller::AutomaticResult| result.reason;
+    let target = || args(json!({"kelvin": 3200}));
+    assert_eq!(
+        skip(control.automatic_cct("desk", target(), None).await.unwrap()),
+        Some(SkipReason::LightOff)
+    );
+    awake(&link, 6);
+    link.fixtures.update_fan(6, |fan| fan.mode = 3);
+    assert_eq!(
+        skip(control.automatic_cct("desk", target(), None).await.unwrap()),
+        Some(SkipReason::StoppedCooling)
+    );
+    link.fixtures
+        .update_fan(6, |fan| fan.high_temperature = true);
+    assert_eq!(
+        skip(control.automatic_cct("desk", target(), None).await.unwrap()),
+        Some(SkipReason::ThermalProtection)
+    );
+    assert!(link.sends.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn captures_fan_profiles_and_restores_sleeping_scenes_without_flashing() {
+    let link = FakeLink::new(&config());
+    let control = controller(&link, None);
+    let snapshot = control.snapshot(None, true, None).await.unwrap();
+    let fan = snapshot["back"].fan.clone().unwrap();
+    assert_eq!((fan.mode, fan.rpm), (FanMode::Smart, None));
+    assert_eq!(
+        serde_json::to_value(&fan).unwrap(),
+        json!({"mode": "smart"})
+    );
+    control
+        .fan("back", Some(json!("medium")), None, None)
+        .await
+        .unwrap();
+    link.clear_sends();
+    control.restore(snapshot, None).await.unwrap();
+    assert_eq!(link.fixtures.fan(10).mode, 1);
+    for (_, payload) in link
+        .sends
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, p)| p[9] == 0x82)
+    {
+        assert_eq!(
+            intensity_of(payload),
+            0,
+            "sleeping scenes never flash their brightness"
+        );
+    }
+    let desk = link.fixtures.state(6);
+    assert_eq!((desk.sleep, desk.intensity), (true, 10));
+}
+
+#[tokio::test(start_paused = true)]
+async fn stops_effects_for_a_group_preserving_each_previous_mode_and_power() {
+    let link = FakeLink::new(&config());
+    let control = controller(&link, None);
+    control
+        .execute(
+            "back",
+            "hsi",
+            args(json!({"hue": 120, "saturation": 100, "brightness": 1})),
+            None,
+        )
+        .await
+        .unwrap();
+    control
+        .execute(
+            "desk",
+            "effect",
+            args(json!({"name": "pulsing", "brightness": 0})),
+            None,
+        )
+        .await
+        .unwrap();
+    control
+        .execute(
+            "back",
+            "effect",
+            args(json!({"name": "pulsing", "brightness": 0})),
+            None,
+        )
+        .await
+        .unwrap();
+    let restored = control
+        .batch(
+            keys(&["desk", "back"]),
+            "effect-stop",
+            Args::new(),
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let desk = &restored.states["desk"];
+    assert_eq!(
+        (desk.mode, desk.sleep, desk.intensity),
+        (Mode::Cct, true, 10)
+    );
+    let back = &restored.states["back"];
+    assert_eq!(
+        (back.mode, back.sleep, back.hue),
+        (Mode::Hsi, false, Some(120))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn transitions_steady_settings_and_rejects_unsupported_targets_before_writes() {
+    let link = FakeLink::new(&config());
+    awake(&link, 6);
+    let control = controller(&link, None);
+    fails(
+        control
+            .transition(
+                keys(&["desk", "back"]),
+                "hsi",
+                args(json!({"hue": 120, "saturation": 100})),
+                1.0,
+                None,
+            )
+            .await,
+        "does not support",
+    );
+    assert!(link.sends.lock().unwrap().is_empty());
+    let result = control
+        .transition(
+            keys(&["desk"]),
+            "cct",
+            args(json!({"kelvin": 4500, "brightness": 2})),
+            1.0,
+            None,
+        )
+        .await
+        .unwrap();
+    let desk = &result.states["desk"];
+    assert_eq!(
+        (desk.cct, desk.intensity, desk.sleep),
+        (Some(4500), 20, false)
+    );
+    let result = control
+        .transition(
+            keys(&["back"]),
+            "hsi",
+            args(json!({"hue": 120, "saturation": 100})),
+            1.0,
+            None,
+        )
+        .await
+        .unwrap();
+    let back = &result.states["back"];
+    assert_eq!(
+        (back.mode, back.hue, back.sleep),
+        (Mode::Hsi, Some(120), true)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancels_a_transition_without_restoring_its_target_or_sending_later_frames() {
+    let link = FakeLink::new(&config());
+    let control = controller(&link, None);
+    let signal = Signal::new();
+    let cancel = signal.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        cancel.abort();
+    });
+    fails(
+        control
+            .transition(
+                keys(&["desk"]),
+                "cct",
+                args(json!({"kelvin": 5600})),
+                1.0,
+                Some(signal),
+            )
+            .await,
+        "intermediate settings",
+    );
+    assert!(link.sends.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn sends_trigger_requests_once_and_distinguishes_settings_verification_from_events() {
+    let link = FakeLink::new(&config());
+    let control = controller(&link, None);
+    control
+        .execute(
+            "desk",
+            "effect",
+            args(json!({"name": "lightning", "brightness": 0})),
+            None,
+        )
+        .await
+        .unwrap();
+    link.clear_sends();
+    let result = control
+        .execute("desk", "effect-trigger", Args::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(result.state.effect.map(|e| e.name()), Some("lightning"));
+    assert_eq!(result.state.intensity, 0);
+    let value = serde_json::to_value(&result).unwrap();
+    assert_eq!(
+        value["triggerRequest"],
+        json!({"sent": true, "eventConfirmed": false})
+    );
+    let sends = link.sends.lock().unwrap().clone();
+    assert_eq!(sends.len(), 1);
+    assert_eq!((packet_bits(&sends[0].1) >> 31) & 3, 1);
+    link.clear_sends();
+    link.fail_reads_after_send.store(true, Ordering::SeqCst);
+    fails(
+        control
+            .execute("desk", "effect-trigger", Args::new(), None)
+            .await,
+        "not retried",
+    );
+    assert_eq!(link.sends.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn preserves_150c_tint_across_cct_changes_and_rejects_tint_on_200x_before_traffic() {
+    let link = FakeLink::new(&config());
+    let control = controller(&link, None);
+    let state = control
+        .execute("back", "gm", args(json!({"value": 32})), None)
+        .await
+        .unwrap()
+        .state;
+    assert_eq!(
+        (state.gm, state.cct, state.intensity),
+        (Some(30), Some(3200), 10)
+    );
+    let state = control
+        .execute("back", "cct", args(json!({"kelvin": 5600})), None)
+        .await
+        .unwrap()
+        .state;
+    assert_eq!((state.gm, state.cct), (Some(30), Some(5600)));
+    let count = link.sends.lock().unwrap().len();
+    fails(
+        control
+            .execute("desk", "gm", args(json!({"value": 0})), None)
+            .await,
+        "does not support G/M",
+    );
+    assert_eq!(link.sends.lock().unwrap().len(), count);
+}
+
+#[tokio::test(start_paused = true)]
+async fn clamps_relative_controls_and_maps_named_colors_through_hsi() {
+    let link = FakeLink::new(&config());
+    let control = controller(&link, None);
+    let state = control
+        .execute(
+            "desk",
+            "increment-brightness",
+            args(json!({"delta": -10})),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(state.state.intensity, 0);
+    let state = control
+        .execute("desk", "increment-cct", args(json!({"delta": 5000})), None)
+        .await
+        .unwrap();
+    assert_eq!(state.state.cct, Some(6500));
+    let state = control
+        .execute(
+            "back",
+            "color",
+            args(json!({"color": "#0f0", "brightness": 1})),
+            None,
+        )
+        .await
+        .unwrap()
+        .state;
+    assert_eq!(
+        (state.mode, state.hue, state.sat),
+        (Mode::Hsi, Some(120), Some(100))
+    );
+    fails(
+        control
+            .execute("back", "gm", args(json!({"value": 0})), None)
+            .await,
+        "CCT mode",
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn prevalidates_the_whole_batch_broadcasts_once_and_reports_actual_states() {
+    let link = FakeLink::new(&config());
+    let control = controller(&link, None);
+    fails(
+        control
+            .batch(
+                keys(&["back", "desk"]),
+                "hsi",
+                args(json!({"hue": 120, "saturation": 100})),
+                false,
+                None,
+                None,
+            )
+            .await,
+        "does not support",
+    );
+    assert!(link.sends.lock().unwrap().is_empty());
+    fails(
+        control
+            .batch(
+                keys(&["back"]),
+                "brightness",
+                args(json!({"value": 2})),
+                true,
+                None,
+                None,
+            )
+            .await,
+        "whole mesh",
+    );
+    let result = control
+        .batch(
+            keys(&["desk", "back"]),
+            "brightness",
+            args(json!({"value": 2})),
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.delivery, Delivery::MeshBroadcast);
+    let sends = link.sends.lock().unwrap().clone();
+    assert_eq!(sends.len(), 1);
+    assert_eq!(sends[0].0, 0xffff);
+    assert_eq!(
+        result
+            .states
+            .values()
+            .map(|s| s.intensity)
+            .collect::<Vec<_>>(),
+        [20, 20]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejects_unequal_broadcast_settings_and_repairs_missing_batch_delivery() {
+    let link = FakeLink::new(&config());
+    let mut desk = link.fixtures.state(6);
+    desk.intensity = 30;
+    link.fixtures.set_state(6, &desk);
+    let control = controller(&link, None);
+    fails(
+        control
+            .batch(
+                keys(&["desk", "back"]),
+                "cct",
+                args(json!({"kelvin": 3200})),
+                true,
+                None,
+                None,
+            )
+            .await,
+        "identical",
+    );
+    assert!(link.sends.lock().unwrap().is_empty());
+    link.drop_sends.store(1, Ordering::SeqCst);
+    let result = control
+        .batch(
+            keys(&["desk", "back"]),
+            "brightness",
+            args(json!({"value": 2})),
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.states["desk"].intensity, 20);
+    assert_eq!(result.states["back"].intensity, 20);
+    let addresses: Vec<u16> = link.sends.lock().unwrap().iter().map(|(a, _)| *a).collect();
+    assert_eq!(addresses, [0xffff, 6, 10]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_group_batches_use_the_group_address_for_identical_payloads() {
+    let link = FakeLink::new(&config());
+    let control = controller(&link, None);
+    let result = control
+        .batch(
+            keys(&["desk", "back"]),
+            "on",
+            Args::new(),
+            false,
+            None,
+            Some(0xc100),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.delivery, Delivery::NativeGroup);
+    let addresses: Vec<u16> = link.sends.lock().unwrap().iter().map(|(a, _)| *a).collect();
+    // The fake fixtures ignore the group address, so each is repaired by unicast.
+    assert_eq!(addresses[0], 0xc100);
+}
+
+#[tokio::test(start_paused = true)]
+async fn enables_advertised_fan_profiles_and_refuses_unsupported_or_thermally_locked_changes() {
+    let link = FakeLink::new(&config());
+    let control = controller(&link, None);
+    fails(
+        control.fan("back", Some(json!("off")), None, None).await,
+        "does not advertise",
+    );
+    fails(
+        control.fan("desk", Some(json!("max")), None, None).await,
+        "does not advertise",
+    );
+    assert!(link.sends.lock().unwrap().is_empty());
+    let fan = control
+        .fan("back", Some(json!(" Medium ")), None, None)
+        .await
+        .unwrap();
+    let value = serde_json::to_value(&fan).unwrap();
+    assert_eq!(value["mode"], 5);
+    assert_eq!(value["modeName"], "medium");
+    assert_eq!(value["allowedModes"], json!(["smart", "medium"]));
+    let fan = control
+        .fan("desk", Some(json!("medium")), None, None)
+        .await
+        .unwrap();
+    assert_eq!((fan.mode, fan.speed), (5, 1500));
+    link.fixtures
+        .update_fan(6, |fan| fan.high_temperature = true);
+    fails(
+        control.fan("desk", Some(json!("medium")), None, None).await,
+        "Thermal protection",
+    );
+    fails(
+        control.fan("desk", Some(json!("smart")), None, None).await,
+        "Thermal protection",
+    );
+    let fan = serde_json::to_value(control.fan("desk", None, None, None).await.unwrap()).unwrap();
+    assert_eq!(fan["highTemperature"], true);
+    assert_eq!(fan["allowedModes"], json!([]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn preserves_native_effect_parameters_and_restores_saved_steady_state_after_restart() {
+    let dir = temp_dir();
+    let link = FakeLink::new(&config());
+    let open = || Some(Arc::new(LocalLibrary::open(dir.path()).unwrap()));
+    let control = controller(&link, open());
+    let state = control
+        .execute(
+            "back",
+            "effect",
+            args(json!({"name": "pulsing", "hue": 120, "saturation": 90, "frequency": 1, "speed": 4, "brightness": 2})),
+            None,
+        )
+        .await
+        .unwrap()
+        .state;
+    assert_eq!(
+        (state.mode, state.hue, state.sat, state.speed),
+        (Mode::Effect, Some(120), Some(90), Some(4))
+    );
+    let state = control
+        .execute("back", "effect-intensity", args(json!({"value": 3})), None)
+        .await
+        .unwrap()
+        .state;
+    assert_eq!(
+        (state.hue, state.sat, state.speed, state.intensity),
+        (Some(120), Some(90), Some(4), 30)
+    );
+    let state = control
+        .execute("back", "effect-speed", args(json!({"value": 7})), None)
+        .await
+        .unwrap()
+        .state;
+    assert_eq!((state.frequency, state.speed), (Some(7), Some(4)));
+    let state = control
+        .execute(
+            "back",
+            "effect-animation-speed",
+            args(json!({"value": 2})),
+            None,
+        )
+        .await
+        .unwrap()
+        .state;
+    assert_eq!((state.frequency, state.speed), (Some(7), Some(2)));
+    control
+        .execute(
+            "back",
+            "effect",
+            args(json!({"name": "fire", "brightness": 2, "frequency": 1})),
+            None,
+        )
+        .await
+        .unwrap();
+    let writes = link.sends.lock().unwrap().len();
+    fails(
+        control
+            .execute(
+                "back",
+                "effect-animation-speed",
+                args(json!({"value": 2})),
+                None,
+            )
+            .await,
+        "no animation speed",
+    );
+    assert_eq!(link.sends.lock().unwrap().len(), writes);
+    let restarted = controller(&link, open());
+    let state = restarted
+        .execute("back", "effect-stop", Args::new(), None)
+        .await
+        .unwrap()
+        .state;
+    assert_eq!(
+        (
+            state.mode,
+            state.cct,
+            state.gm,
+            state.intensity,
+            state.sleep
+        ),
+        (Mode::Cct, Some(3200), Some(0), 10, true)
+    );
+    let count = link.sends.lock().unwrap().len();
+    restarted
+        .execute("back", "effect-stop", Args::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(link.sends.lock().unwrap().len(), count);
+}
+
+#[tokio::test(start_paused = true)]
+async fn accepts_zero_rpm_as_telemetry() {
+    let link = FakeLink::new(&config());
+    *link.fixtures.fan_hook.lock().unwrap() = Some(Box::new(|_, fan| {
+        if fan.mode == 5 {
+            fan.speed = 0;
+        }
+    }));
+    let control = controller(&link, None);
+    for key in ["desk", "back"] {
+        let fan = serde_json::to_value(
+            control
+                .fan(key, Some(json!("medium")), None, None)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            (fan["mode"].clone(), fan["speed"].clone()),
+            (json!(5), json!(0))
+        );
+        assert_eq!(fan["rpmStatus"], "zero-reported");
+        let fan = control
+            .fan(key, Some(json!("5")), None, None)
+            .await
+            .unwrap();
+        assert_eq!((fan.mode, fan.speed), (5, 0));
+    }
+    let modes: Vec<u8> = link
+        .sends
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, p)| p[8])
+        .collect();
+    assert_eq!(modes, [5, 5]);
+    assert_eq!(link.state_reads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn supports_all_eight_native_fan_modes_when_advertised() {
+    let link = FakeLink::new(&config());
+    link.fixtures.update_fan(10, |fan| {
+        let s = &mut fan.supported;
+        (
+            s.manual, s.smart, s.max, s.off, s.high, s.medium, s.low, s.silent,
+        ) = (true, true, true, true, true, true, true, true);
+    });
+    let control = controller(&link, None);
+    let fan = serde_json::to_value(control.fan("back", None, None, None).await.unwrap()).unwrap();
+    assert_eq!(
+        fan["allowedModes"],
+        json!([
+            "manual", "smart", "max", "off", "high", "medium", "low", "silent"
+        ])
+    );
+    for mode in FanMode::ALL {
+        let rpm = (mode == FanMode::Manual).then_some(2200.0);
+        let fan = control
+            .fan("back", Some(json!(mode.code())), None, rpm)
+            .await
+            .unwrap();
+        assert_eq!(fan.mode, mode.code());
+        assert_eq!(fan.mode_name.as_deref(), Some(mode.name()));
+    }
+    assert!(link.sends.lock().unwrap().iter().all(|(_, p)| p[9] == 0x89));
+    let state = link.fixtures.state(10);
+    assert_eq!(
+        (state.sleep, state.intensity, state.cct),
+        (true, 10, Some(3200))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn requires_explicit_manual_rpm_and_refuses_stopped_cooling_while_emitting() {
+    let link = FakeLink::new(&config());
+    link.fixtures.update_fan(6, |fan| {
+        fan.supported.manual = true;
+        fan.supported.off = true;
+    });
+    awake(&link, 6);
+    let control = controller(&link, None);
+    fails(
+        control.fan("desk", Some(json!("manual")), None, None).await,
+        "explicit RPM",
+    );
+    fails(
+        control
+            .fan("desk", Some(json!("smart")), None, Some(2200.0))
+            .await,
+        "only valid",
+    );
+    fails(
+        control.fan("desk", None, None, Some(2200.0)).await,
+        "requires manual",
+    );
+    fails(
+        control.fan("desk", Some(json!("off")), None, None).await,
+        "stopped cooling",
+    );
+    fails(
+        control
+            .fan("desk", Some(json!("manual")), None, Some(0.0))
+            .await,
+        "stopped cooling",
+    );
+    assert!(link.sends.lock().unwrap().is_empty());
+    let mut state = link.fixtures.state(6);
+    state.intensity = 0;
+    link.fixtures.set_state(6, &state);
+    let fan = control
+        .fan("desk", Some(json!("manual")), None, Some(0.0))
+        .await
+        .unwrap();
+    assert_eq!((fan.mode, fan.speed), (0, 0));
+    let fan = control
+        .fan("desk", Some(json!("off")), None, None)
+        .await
+        .unwrap();
+    assert_eq!((fan.mode, fan.speed), (3, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn checks_manual_rpm_and_restores_smart_after_a_mismatched_speed() {
+    let link = FakeLink::new(&config());
+    link.fixtures
+        .update_fan(10, |fan| fan.supported.manual = true);
+    *link.fixtures.fan_hook.lock().unwrap() = Some(Box::new(|_, fan| {
+        if fan.mode == 0 {
+            fan.speed = 1200;
+        }
+    }));
+    let control = controller(&link, None);
+    fails(
+        control
+            .fan("back", Some(json!("manual")), None, Some(2200.0))
+            .await,
+        "mode/RPM did not verify",
+    );
+    assert_eq!(link.fixtures.fan(10).mode, 1);
+    let modes: Vec<u8> = link
+        .sends
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, p)| p[8])
+        .collect();
+    assert_eq!(modes, [0, 1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn prevalidates_every_fan_target_before_writes() {
+    let link = FakeLink::new(&config());
+    link.fixtures.update_fan(6, |fan| fan.supported.off = true);
+    link.fixtures.update_fan(10, |fan| fan.supported.off = true);
+    awake(&link, 10);
+    let control = controller(&link, None);
+    fails(
+        control
+            .fans(keys(&["desk", "back"]), Some(json!("off")), None, None)
+            .await,
+        "stopped cooling",
+    );
+    link.fixtures
+        .update_fan(10, |fan| fan.supported.medium = false);
+    fails(
+        control
+            .fans(keys(&["desk", "back"]), Some(json!("medium")), None, None)
+            .await,
+        "does not advertise",
+    );
+    link.fixtures.update_fan(10, |fan| {
+        fan.supported.medium = true;
+        fan.high_temperature = true;
+    });
+    fails(
+        control
+            .fans(keys(&["desk", "back"]), Some(json!("medium")), None, None)
+            .await,
+        "Thermal protection",
+    );
+    assert!(link.sends.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn stops_on_a_thermal_trip_without_restarting_the_fan_or_lamp() {
+    let link = FakeLink::new(&config());
+    *link.fixtures.fan_hook.lock().unwrap() = Some(Box::new(|_, fan| fan.high_temperature = true));
+    let control = controller(&link, None);
+    let error = fails(
+        control.fan("desk", Some(json!("medium")), None, None).await,
+        "Thermal protection",
+    );
+    assert!(matches!(error, BleError::Thermal(_)));
+    assert_eq!(link.sent_kinds(), [0x89]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reports_failed_cooling_recovery_without_touching_power() {
+    let link = FakeLink::new(&config());
+    *link.fixtures.fan_hook.lock().unwrap() = Some(Box::new(|_, fan| fan.mode = 6));
+    let control = controller(&link, None);
+    fails(
+        control.fan("desk", Some(json!("medium")), None, None).await,
+        "fan change and recovery could not be verified",
+    );
+    assert!(link.sent_kinds().iter().all(|kind| *kind == 0x89));
+}
+
+#[tokio::test(start_paused = true)]
+async fn validates_model_capabilities_before_sending_anything() {
+    let link = FakeLink::new(&config());
+    let control = controller(&link, None);
+    fails(
+        control
+            .execute(
+                "desk",
+                "hsi",
+                args(json!({"hue": 1, "saturation": 1})),
+                None,
+            )
+            .await,
+        "does not support",
+    );
+    fails(
+        control
+            .execute("desk", "cct", args(json!({"kelvin": 9000})), None)
+            .await,
+        "CCT",
+    );
+    fails(
+        control.execute("desk", "bogus", Args::new(), None).await,
+        "",
+    );
+    fails(
+        control.execute("nope", "on", Args::new(), None).await,
+        "Unknown fixture",
+    );
+    assert!(link.sends.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn preserves_actual_brightness_when_cct_omits_it_and_quantizes_fractions() {
+    let link = FakeLink::new(&config());
+    let mut desk = link.fixtures.state(6);
+    desk.intensity = 370;
+    link.fixtures.set_state(6, &desk);
+    let control = controller(&link, None);
+    let state = control
+        .execute("desk", "cct", args(json!({"kelvin": 4400})), None)
+        .await
+        .unwrap()
+        .state;
+    assert_eq!(
+        (state.intensity, state.cct, state.sleep),
+        (370, Some(4400), false)
+    );
+    let state = control
+        .execute("desk", "brightness", args(json!({"value": 42.6})), None)
+        .await
+        .unwrap()
+        .state;
+    assert_eq!(state.intensity, 430);
+    let state = control
+        .execute("desk", "cct", args(json!({"kelvin": 4449})), None)
+        .await
+        .unwrap()
+        .state;
+    assert_eq!(state.cct, Some(4400));
+}
+
+#[tokio::test(start_paused = true)]
+async fn serializes_concurrent_commands_and_toggles_against_fresh_state() {
+    let link = FakeLink::new(&config());
+    let control = controller(&link, None);
+    let (a, b, c) = tokio::join!(
+        control.execute("desk", "toggle", Args::new(), None),
+        control.execute("desk", "toggle", Args::new(), None),
+        control.execute("desk", "toggle", Args::new(), None),
+    );
+    assert_eq!(
+        [
+            a.unwrap().state.sleep,
+            b.unwrap().state.sleep,
+            c.unwrap().state.sleep
+        ],
+        [false, true, false]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn retries_the_current_proxy_before_reconnecting_after_failed_state_reads() {
+    let link = FakeLink::new(&config());
+    let control = controller(&link, None);
+    link.fail_state_reads.store(1, Ordering::SeqCst);
+    control
+        .execute("desk", "state", Args::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(link.disconnects.load(Ordering::SeqCst), 0);
+    assert_eq!(link.connects.load(Ordering::SeqCst), 0);
+    link.fail_state_reads.store(2, Ordering::SeqCst);
+    control
+        .execute("desk", "state", Args::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(link.disconnects.load(Ordering::SeqCst), 1);
+    assert_eq!(link.connects.load(Ordering::SeqCst), 1);
+    link.fail_state_reads.store(3, Ordering::SeqCst);
+    fails(
+        control.execute("desk", "state", Args::new(), None).await,
+        "timed out",
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn never_reports_success_when_writes_do_not_change_the_fixture() {
+    let link = FakeLink::new(&config());
+    link.fixtures.frozen.store(true, Ordering::SeqCst);
+    let control = controller(&link, None);
+    fails(
+        control.execute("desk", "on", Args::new(), None).await,
+        "Unable to verify 200x desk",
+    );
+    assert_eq!(link.sent_kinds(), [0x8c, 0x8c, 0x8c]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn does_not_apply_requests_cancelled_before_execution() {
+    let link = FakeLink::new(&config());
+    let control = controller(&link, None);
+    let signal = Signal::new();
+    signal.abort();
+    fails(
+        control
+            .execute("desk", "on", Args::new(), Some(signal))
+            .await,
+        "aborted",
+    );
+    assert!(link.sends.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn does_not_replay_queued_commands_after_a_failed_connection() {
+    let link = FakeLink::new(&config());
+    link.ready.store(false, Ordering::SeqCst);
+    link.connect_errors
+        .lock()
+        .unwrap()
+        .push_back(BleError::unavailable("No powered mesh proxy found", 5000));
+    let control = controller(&link, None);
+    let (first, queued) = tokio::join!(
+        control.execute("desk", "on", Args::new(), None),
+        control.execute("desk", "off", Args::new(), None),
+    );
+    fails(first, "No powered mesh proxy");
+    let queued = fails(queued, "BLE connection changed");
+    assert!(queued.is_unavailable());
+    assert!(link.sends.lock().unwrap().is_empty());
+    let state = control
+        .execute("desk", "on", Args::new(), None)
+        .await
+        .unwrap()
+        .state;
+    assert!(!state.sleep);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejects_requests_promptly_during_offline_backoff() {
+    let link = FakeLink::new(&config());
+    *link.status.lock().unwrap() = Some(ConnectionStatus {
+        state: ConnectionState::Offline,
+        next_retry_at: now_ms() + 20_000,
+        last_error: Some("No powered mesh proxy found".into()),
+        reset_required: false,
+    });
+    let control = controller(&link, None);
+    let error = fails(
+        control.execute("desk", "on", Args::new(), None).await,
+        "No powered mesh proxy",
+    );
+    assert_eq!(error.retry_after_seconds(), Some(20));
+    assert_eq!(link.state_reads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejects_a_full_queue_and_stops_accepting_work_while_stopping() {
+    let link = FakeLink::new(&config());
+    let (open, gate) = tokio::sync::watch::channel(false);
+    *link.read_gate.lock().unwrap() = Some(gate);
+    let control = controller(&link, None);
+    let mut pending = Vec::new();
+    for _ in 0..16 {
+        let control = control.clone();
+        pending.push(tokio::spawn(async move {
+            control.execute("desk", "state", Args::new(), None).await
+        }));
+    }
+    tokio::task::yield_now().await;
+    fails(
+        control.execute("desk", "state", Args::new(), None).await,
+        "queue is full",
+    );
+    open.send_replace(true);
+    for task in pending {
+        task.await.unwrap().unwrap();
+    }
+    control.stop().await;
+    fails(
+        control.execute("desk", "state", Args::new(), None).await,
+        "stopping",
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_commands_expire_after_45_seconds() {
+    let link = FakeLink::new(&config());
+    let (open, gate) = tokio::sync::watch::channel(false);
+    *link.read_gate.lock().unwrap() = Some(gate);
+    let control = controller(&link, None);
+    let blocked = {
+        let control = control.clone();
+        tokio::spawn(async move { control.execute("desk", "state", Args::new(), None).await })
+    };
+    tokio::task::yield_now().await;
+    let queued = {
+        let control = control.clone();
+        tokio::spawn(async move { control.execute("desk", "on", Args::new(), None).await })
+    };
+    tokio::time::sleep(Duration::from_secs(46)).await;
+    open.send_replace(true);
+    blocked.await.unwrap().unwrap();
+    fails(queued.await.unwrap(), "expired before execution");
+}
+
+#[tokio::test(start_paused = true)]
+async fn fades_at_bounded_cadence_preserving_power_and_cancels_before_more_writes() {
+    let link = FakeLink::new(&config());
+    awake(&link, 10);
+    let control = controller(&link, None);
+    let result = control
+        .fade(keys(&["desk", "back"]), 50.0, 2.0, None)
+        .await
+        .unwrap();
+    assert_eq!(result.states["desk"].intensity, 500);
+    assert!(result.states["desk"].sleep, "fades preserve power");
+    assert!(!result.states["back"].sleep);
+    let brightness = link
+        .sent_kinds()
+        .iter()
+        .filter(|kind| **kind == 0x8f)
+        .count();
+    assert_eq!(brightness, 8, "four 500 ms steps for two fixtures");
+    link.clear_sends();
+    let signal = Signal::new();
+    let cancel = signal.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        cancel.abort();
+    });
+    fails(
+        control.fade(keys(&["desk"]), 0.0, 4.0, Some(signal)).await,
+        "intermediate brightness",
+    );
+    assert_eq!(link.sends.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn persists_libraries_and_rejects_incompatible_preset_recalls_before_changes() {
+    let dir = temp_dir();
+    let library = Arc::new(LocalLibrary::open(dir.path()).unwrap());
+    let link = FakeLink::new(&config());
+    let control = controller(&link, Some(library.clone()));
+    control
+        .execute("back", "gm", args(json!({"value": 40})), None)
+        .await
+        .unwrap();
+    let states = control
+        .snapshot(Some(keys(&["back"])), true, None)
+        .await
+        .unwrap();
+    let saved = library
+        .save(Collection::Presets, Some("Tinted"), states, None)
+        .unwrap();
+    let reopened = LocalLibrary::open(dir.path()).unwrap();
+    let entry = reopened.find(Collection::Presets, &saved.id).unwrap();
+    assert_eq!(entry.states["back"].gm, Some(40));
+    let mut retargeted = indexmap::IndexMap::new();
+    retargeted.insert("desk".to_owned(), entry.states["back"].clone());
+    link.clear_sends();
+    fails(control.restore(retargeted, None).await, "non-neutral G/M");
+    assert!(link.sends.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn reads_product_information_with_retries() {
+    let link = FakeLink::new(&config());
+    let control = controller(&link, None);
+    let info = control.product_info("desk").await.unwrap();
+    assert_eq!(
+        (
+            info.driver_software,
+            info.controller_software,
+            info.protocol_version
+        ),
+        (3, 5, 4)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn snapshot_drops_gm_for_fixtures_without_tint_and_refuses_manual_fan_setpoints() {
+    let link = FakeLink::new(&config());
+    let control = controller(&link, None);
+    let snapshot: indexmap::IndexMap<String, FixtureState> =
+        control.snapshot(None, false, None).await.unwrap();
+    assert_eq!(snapshot["desk"].gm, None);
+    assert_eq!(snapshot["back"].gm, Some(0));
+    link.fixtures.update_fan(6, |fan| fan.mode = 0);
+    fails(
+        control.snapshot(None, true, None).await,
+        "cannot infer a manual fan setpoint",
+    );
+}

@@ -1,0 +1,422 @@
+//! Dashboard settings/status persistence, lux estimates and the static web
+//! client (port of `dashboard.ts`). The HTML, CSS, JavaScript and favicon are
+//! byte-identical copies of the TypeScript template strings.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize, Serializer};
+use serde_json::{Map, Value};
+
+use amaran_mesh::colors::infer_simulated_kelvin;
+use amaran_mesh::storage::atomic_json;
+use amaran_mesh::util::js_round;
+use amaran_mesh::{FanState, FixtureState, Mode};
+
+use crate::error::{BleError, Result};
+use crate::library::validate_saved_state;
+
+pub const DASHBOARD_HTML: &str = include_str!("../assets/dashboard.html");
+pub const DASHBOARD_CSS: &str = include_str!("../assets/dashboard.css");
+pub const DASHBOARD_JS: &str = include_str!("../assets/dashboard.js");
+pub const DASHBOARD_FAVICON: &str = include_str!("../assets/favicon.svg");
+
+pub const SETTINGS_FILE: &str = "dashboard-settings.json";
+pub const STATUS_FILE: &str = "dashboard-status.json";
+
+/// A number that serializes like JavaScript (`2`, not `2.0`, for integral values).
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Deserialize)]
+#[serde(transparent)]
+pub struct JsNumber(pub f64);
+
+impl Serialize for JsNumber {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        if self.0.fract() == 0.0 && self.0.abs() < 9.0e15 {
+            serializer.serialize_i64(self.0 as i64)
+        } else {
+            serializer.serialize_f64(self.0)
+        }
+    }
+}
+
+/// `MaxLuxCalibration`: a fixed lux value or a kelvin-keyed table.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum LuxCalibration {
+    Fixed(JsNumber),
+    ByKelvin(IndexMap<String, JsNumber>),
+}
+
+/// Lux calibration from the app config (`maxLux` and `maxLuxByModel`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LuxSettings {
+    #[serde(default, rename = "maxLux", skip_serializing_if = "Option::is_none")]
+    pub max_lux: Option<LuxCalibration>,
+    #[serde(default, rename = "maxLuxByModel")]
+    pub by_model: IndexMap<String, LuxCalibration>,
+}
+
+impl LuxSettings {
+    /// The calibration used for a fixture model (`luxByModel[model] ?? luxCalibration`).
+    pub fn for_model(&self, model: &str) -> Option<&LuxCalibration> {
+        self.by_model.get(model).or(self.max_lux.as_ref())
+    }
+}
+
+/// Linear interpolation over a kelvin → lux table, clamped at both ends.
+pub fn interpolate_max_lux(cct: f64, map: &IndexMap<String, JsNumber>) -> f64 {
+    let mut points: Vec<(f64, f64)> = map
+        .iter()
+        .filter_map(|(key, value)| key.trim().parse::<f64>().ok().map(|k| (k, value.0)))
+        .filter(|(k, v)| !k.is_nan() && !v.is_nan())
+        .collect();
+    points.sort_by(|a, b| a.0.total_cmp(&b.0));
+    match points.as_slice() {
+        [] => 0.0,
+        [only] => only.1,
+        [first, ..] if cct <= first.0 => first.1,
+        [.., last] if cct >= last.0 => last.1,
+        _ => points
+            .windows(2)
+            .find(|pair| cct >= pair[0].0 && cct <= pair[1].0)
+            .map_or(points[points.len() - 1].1, |pair| {
+                let t = (cct - pair[0].0) / (pair[1].0 - pair[0].0);
+                pair[0].1 + t * (pair[1].1 - pair[0].1)
+            }),
+    }
+}
+
+pub fn full_output_lux(calibration: Option<&LuxCalibration>, kelvin: f64) -> Option<f64> {
+    match calibration? {
+        LuxCalibration::Fixed(value) => Some(value.0),
+        LuxCalibration::ByKelvin(map) => Some(interpolate_max_lux(kelvin, map)),
+    }
+}
+
+pub fn brightness_for_lux(
+    calibration: Option<&LuxCalibration>,
+    kelvin: f64,
+    target_lux: f64,
+) -> Option<f64> {
+    let full = full_output_lux(calibration, kelvin)?;
+    if full <= 0.0 {
+        return None;
+    }
+    Some(js_round(target_lux / full * 100.0).clamp(0.0, 100.0))
+}
+
+pub fn estimate_lux(
+    calibration: Option<&LuxCalibration>,
+    state: &FixtureState,
+    simulated_cct: Option<u32>,
+) -> Option<f64> {
+    if state.sleep {
+        return Some(0.0);
+    }
+    let kelvin = match state.mode {
+        Mode::Cct => state.cct,
+        Mode::Hsi => simulated_cct,
+        Mode::Effect => None,
+    }?;
+    let full = full_output_lux(calibration, f64::from(kelvin))?;
+    Some(js_round(full * f64::from(state.intensity) / 1000.0))
+}
+
+pub fn simulated_cct_for_state(
+    state: &FixtureState,
+    native_min: u32,
+    native_max: u32,
+) -> Option<u32> {
+    if state.mode != Mode::Hsi {
+        return None;
+    }
+    infer_simulated_kelvin(
+        state.hue,
+        state.sat,
+        f64::from(native_min),
+        f64::from(native_max),
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardSettings {
+    pub version: u8,
+    pub title: String,
+    pub refresh_seconds: u32,
+    pub default_transition_seconds: JsNumber,
+    pub fixture_order: Vec<String>,
+    pub fixture_labels: IndexMap<String, String>,
+}
+
+impl DashboardSettings {
+    fn defaults(keys: &[String]) -> Self {
+        Self {
+            version: 1,
+            title: "Amaran Control".into(),
+            refresh_seconds: 10,
+            default_transition_seconds: JsNumber(2.0),
+            fixture_order: keys.to_vec(),
+            fixture_labels: IndexMap::new(),
+        }
+    }
+
+    /// `DashboardSettingsSchema.parse`: strict, trims labels/title, drops the legacy `maxBrightness`.
+    pub fn parse(value: &Value) -> Result<Self> {
+        let invalid = |message: &str| Err(BleError::msg(message.to_owned()));
+        let Some(object) = value.as_object() else {
+            return invalid("Expected a dashboard settings object");
+        };
+        for key in object.keys() {
+            if ![
+                "version",
+                "title",
+                "refreshSeconds",
+                "defaultTransitionSeconds",
+                "fixtureOrder",
+                "fixtureLabels",
+                "maxBrightness",
+            ]
+            .contains(&key.as_str())
+            {
+                return Err(BleError::msg(format!(
+                    "Unrecognized key(s) in object: '{key}'"
+                )));
+            }
+        }
+        if object.get("version").and_then(Value::as_f64) != Some(1.0) {
+            return invalid("version: Invalid literal value, expected 1");
+        }
+        let text = |key: &str| -> Result<String> {
+            let Some(Value::String(value)) = object.get(key) else {
+                return Err(BleError::msg(format!("{key}: Expected string")));
+            };
+            let trimmed = value.trim();
+            let length = trimmed.chars().count();
+            if !(1..=80).contains(&length) {
+                return Err(BleError::msg(format!(
+                    "{key}: String must contain between 1 and 80 character(s)"
+                )));
+            }
+            Ok(trimmed.to_owned())
+        };
+        let title = text("title")?;
+        let refresh = object.get("refreshSeconds").and_then(Value::as_f64);
+        let refresh_seconds = match refresh {
+            Some(value) if value.fract() == 0.0 && (5.0..=300.0).contains(&value) => value as u32,
+            _ => return invalid("refreshSeconds: Number must be an integer between 5 and 300"),
+        };
+        let transition = match object
+            .get("defaultTransitionSeconds")
+            .and_then(Value::as_f64)
+        {
+            Some(value) if (0.5..=20.0).contains(&value) => value,
+            _ => return invalid("defaultTransitionSeconds: Number must be between 0.5 and 20"),
+        };
+        let fixture_order = match object.get("fixtureOrder") {
+            Some(Value::Array(items)) if items.len() <= 128 => items
+                .iter()
+                .map(|item| item.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| BleError::msg("fixtureOrder: Expected string"))?,
+            _ => return invalid("fixtureOrder: Expected an array of at most 128 strings"),
+        };
+        let mut fixture_labels = IndexMap::new();
+        match object.get("fixtureLabels") {
+            Some(Value::Object(labels)) => {
+                for (key, label) in labels {
+                    let Some(label) = label.as_str() else {
+                        return invalid("fixtureLabels: Expected string");
+                    };
+                    let trimmed = label.trim();
+                    if !(1..=80).contains(&trimmed.chars().count()) {
+                        return invalid(
+                            "fixtureLabels: String must contain between 1 and 80 character(s)",
+                        );
+                    }
+                    fixture_labels.insert(key.clone(), trimmed.to_owned());
+                }
+            }
+            _ => return invalid("fixtureLabels: Expected object"),
+        }
+        if let Some(max) = object.get("maxBrightness") {
+            if !max
+                .as_f64()
+                .is_some_and(|value| (0.0..=100.0).contains(&value))
+            {
+                return invalid("maxBrightness: Number must be between 0 and 100");
+            }
+        }
+        Ok(Self {
+            version: 1,
+            title,
+            refresh_seconds,
+            default_transition_seconds: JsNumber(transition),
+            fixture_order,
+            fixture_labels,
+        })
+    }
+
+    fn normalize(mut self, keys: &[String]) -> Self {
+        let mut order: Vec<String> = self
+            .fixture_order
+            .iter()
+            .filter(|key| keys.contains(key))
+            .cloned()
+            .collect();
+        for key in keys {
+            if !self.fixture_order.contains(key) {
+                order.push(key.clone());
+            }
+        }
+        self.fixture_order = order;
+        self.fixture_labels.retain(|key, _| keys.contains(key));
+        self
+    }
+}
+
+/// Cached background readback shown before Bluetooth answers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DashboardStatus {
+    pub version: u8,
+    pub updated_at: String,
+    pub connected: bool,
+    pub lighting: IndexMap<String, FixtureState>,
+    pub fans: IndexMap<String, FanState>,
+    #[serde(default)]
+    pub simulated_cct: IndexMap<String, Option<u32>>,
+    #[serde(default)]
+    pub estimated_lux: IndexMap<String, Option<JsNumber>>,
+}
+
+impl DashboardStatus {
+    pub fn validate(&self) -> Result<()> {
+        if self.version != 1 {
+            return Err(BleError::msg("version: Invalid literal value, expected 1"));
+        }
+        for state in self.lighting.values() {
+            validate_saved_state(state)?;
+        }
+        if self
+            .simulated_cct
+            .values()
+            .flatten()
+            .any(|kelvin| !(1000..=20000).contains(kelvin))
+        {
+            return Err(BleError::msg(
+                "simulatedCct: Number must be between 1000 and 20000",
+            ));
+        }
+        if self.estimated_lux.values().flatten().any(|lux| lux.0 < 0.0) {
+            return Err(BleError::msg("estimatedLux: Number must be nonnegative"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct StoreState {
+    settings: DashboardSettings,
+    status: Option<DashboardStatus>,
+}
+
+/// Dashboard settings and last status, persisted beside the mesh state.
+#[derive(Debug)]
+pub struct DashboardStore {
+    state: Mutex<StoreState>,
+    settings_file: Option<PathBuf>,
+    status_file: Option<PathBuf>,
+}
+
+impl DashboardStore {
+    /// Loads (or creates) the dashboard files in `directory`; `None` keeps them in memory.
+    pub fn new(directory: Option<&Path>, keys: &[String]) -> Result<Self> {
+        let settings_file = directory.map(|dir| dir.join(SETTINGS_FILE));
+        let status_file = directory.map(|dir| dir.join(STATUS_FILE));
+        let persisted: Option<Value> = match &settings_file {
+            Some(file) if file.exists() => {
+                Some(serde_json::from_str(&std::fs::read_to_string(file)?)?)
+            }
+            _ => None,
+        };
+        let settings = match &persisted {
+            Some(value) => DashboardSettings::parse(value)?,
+            None => DashboardSettings::defaults(keys),
+        };
+        let status = match &status_file {
+            Some(file) if file.exists() => {
+                let status: DashboardStatus =
+                    serde_json::from_str(&std::fs::read_to_string(file)?)?;
+                status.validate()?;
+                Some(status)
+            }
+            _ => None,
+        };
+        let settings = settings.normalize(keys);
+        if let Some(file) = &settings_file {
+            if persisted.as_ref() != Some(&serde_json::to_value(&settings)?) {
+                atomic_json(file, &settings)?;
+            }
+        }
+        Ok(Self {
+            state: Mutex::new(StoreState { settings, status }),
+            settings_file,
+            status_file,
+        })
+    }
+
+    pub fn settings(&self) -> DashboardSettings {
+        self.state.lock().unwrap().settings.clone()
+    }
+
+    pub fn update_settings(
+        &self,
+        value: &Map<String, Value>,
+        keys: &[String],
+    ) -> Result<DashboardSettings> {
+        let mut state = self.state.lock().unwrap();
+        let mut merged = match serde_json::to_value(&state.settings)? {
+            Value::Object(map) => map,
+            _ => Map::new(),
+        };
+        for (key, value) in value {
+            merged.insert(key.clone(), value.clone());
+        }
+        merged.insert("version".into(), Value::from(1));
+        let next = DashboardSettings::parse(&Value::Object(merged))?;
+        if next.fixture_order.iter().any(|key| !keys.contains(key)) {
+            return Err(BleError::msg("Fixture order contains an unknown key"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        if !next.fixture_order.iter().all(|key| seen.insert(key)) {
+            return Err(BleError::msg("Fixture order contains duplicate keys"));
+        }
+        if let Some(key) = next.fixture_labels.keys().find(|key| !keys.contains(key)) {
+            return Err(BleError::msg(format!(
+                "Fixture label contains unknown key: {key}"
+            )));
+        }
+        let next = next.normalize(keys);
+        if let Some(file) = &self.settings_file {
+            atomic_json(file, &next)?;
+        }
+        state.settings = next.clone();
+        Ok(next)
+    }
+
+    pub fn status(&self) -> Option<DashboardStatus> {
+        self.state.lock().unwrap().status.clone()
+    }
+
+    pub fn save_status(&self, status: DashboardStatus) -> Result<DashboardStatus> {
+        status.validate()?;
+        if let Some(file) = &self.status_file {
+            atomic_json(file, &status)?;
+        }
+        self.state.lock().unwrap().status = Some(status.clone());
+        Ok(status)
+    }
+}

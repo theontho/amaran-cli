@@ -1,0 +1,928 @@
+//! HTTP API and dashboard routes (server parts of `bleStack.test.ts`,
+//! `dashboard.test.ts`, `programApi.test.ts`, `intensityApi.test.ts` and
+//! `meshConfiguration.test.ts`).
+
+mod common;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::Router;
+use axum::body::Body;
+use axum::http::{HeaderMap, Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use amaran_ble::availability::{ConnectionState, ConnectionStatus};
+use amaran_ble::circadian::CircadianService;
+use amaran_ble::clock::now_ms;
+use amaran_ble::controller::{Args, VerifiedController};
+use amaran_ble::dashboard::{DashboardStore, LuxCalibration, LuxSettings};
+use amaran_ble::library::LocalLibrary;
+use amaran_ble::link::MeshLink;
+use amaran_ble::server::{BleServer, ServerOptions};
+use amaran_ble::{BleError, shared_config};
+use amaran_mesh::MeshConfig;
+use common::*;
+
+struct Api {
+    router: Router,
+    server: BleServer,
+    link: Arc<FakeLink>,
+    controller: VerifiedController,
+}
+
+struct Reply {
+    status: StatusCode,
+    headers: HeaderMap,
+    text: String,
+}
+
+impl Reply {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.text).unwrap_or_else(|_| panic!("not JSON: {}", self.text))
+    }
+}
+
+fn api_with(config: MeshConfig, options: ServerOptions) -> Api {
+    let link = FakeLink::new(&config);
+    let controller = VerifiedController::new(
+        shared_config(config),
+        link.clone() as Arc<dyn MeshLink>,
+        None,
+    );
+    let server = BleServer::new(
+        controller.clone(),
+        Arc::new(LocalLibrary::in_memory()),
+        options,
+    )
+    .unwrap();
+    Api {
+        router: server.router(),
+        server,
+        link,
+        controller,
+    }
+}
+
+fn api() -> Api {
+    api_with(config(), ServerOptions::default())
+}
+
+impl Api {
+    async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        headers: &[(&str, &str)],
+    ) -> Reply {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "127.0.0.1:2708");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let body = body.map_or_else(Body::empty, |body| Body::from(body.to_string()));
+        let response = self
+            .router
+            .clone()
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        Reply {
+            status,
+            headers,
+            text: String::from_utf8(bytes.to_vec()).unwrap(),
+        }
+    }
+    async fn get(&self, path: &str) -> Reply {
+        self.call("GET", path, None, &[]).await
+    }
+    async fn post(&self, path: &str, body: Value) -> Reply {
+        self.call("POST", path, Some(body), &[]).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn health_reports_protocol_features_lights_and_capabilities_without_device_keys() {
+    let mut config = config();
+    config.lights[0].device_key = Some(DEVICE_KEY.into());
+    let api = api_with(config, ServerOptions::default());
+    let reply = api.get("/health").await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert!(!reply.text.contains(DEVICE_KEY));
+    assert!(!reply.text.contains("deviceKey"));
+    let health = reply.json();
+    assert_eq!(health["ok"], true);
+    assert_eq!(health["daemon"], true);
+    assert_eq!(health["protocolVersion"], 2);
+    assert_eq!(health["connected"], true);
+    assert_eq!(health["features"]["verifiedCommands"], true);
+    assert_eq!(health["features"]["circadianDashboard"], false);
+    assert_eq!(health["lights"][0]["key"], "desk");
+    assert_eq!(health["lights"][0]["model"], "200x-s");
+    assert_eq!(health["lights"][0]["capabilities"]["hsi_support"], false);
+    assert_eq!(health["lights"][1]["capabilities"]["hsi_support"], true);
+    assert_eq!(health["groups"], json!([]));
+    assert!(
+        health.get("connection").is_none(),
+        "links without backoff omit connection"
+    );
+    assert_eq!(api.get("/lights").await.json(), health);
+    assert_eq!(api.get("/").await.json(), health);
+}
+
+#[tokio::test(start_paused = true)]
+async fn health_exposes_transport_connection_state() {
+    let api = api();
+    *api.link.status.lock().unwrap() = Some(ConnectionStatus {
+        state: ConnectionState::Offline,
+        next_retry_at: 1234,
+        last_error: Some("No powered mesh proxy found".into()),
+        reset_required: false,
+    });
+    let health = api.get("/health").await.json();
+    assert_eq!(
+        health["connection"],
+        json!({"state": "offline", "nextRetryAt": 1234, "lastError": "No powered mesh proxy found", "resetRequired": false})
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn serves_the_dashboard_assets_with_security_headers() {
+    let api = api();
+    let page = api.get("/dashboard").await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(
+        page.headers["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
+    assert!(
+        page.headers["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("default-src 'self'")
+    );
+    assert_eq!(page.headers["x-frame-options"], "DENY");
+    assert_eq!(page.headers["cache-control"], "no-store");
+    let markup = page.text.to_lowercase();
+    assert!(markup.contains("direct bluetooth mesh"));
+    assert!(markup.contains("circadian service"));
+    assert!(markup.contains("href=\"/favicon.svg\""));
+    let browser = api
+        .call(
+            "GET",
+            "/",
+            None,
+            &[("accept", "text/html,application/xhtml+xml")],
+        )
+        .await;
+    assert_eq!(browser.text, page.text);
+    let favicon = api.get("/favicon.svg").await;
+    assert!(
+        favicon.headers["content-type"]
+            .to_str()
+            .unwrap()
+            .contains("image/svg+xml")
+    );
+    assert_eq!(favicon.headers["cache-control"], "public, max-age=86400");
+    assert!(favicon.text.contains("<svg"));
+    assert!(
+        api.get("/dashboard.js").await.headers["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/javascript")
+    );
+    assert!(
+        api.get("/dashboard.css").await.headers["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/css")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejects_cross_origin_browser_requests_and_unknown_routes() {
+    let api = api();
+    let foreign = api
+        .call("GET", "/", None, &[("origin", "https://example.com")])
+        .await;
+    assert_eq!(foreign.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        foreign.json(),
+        json!({"ok": false, "error": "Browser-origin requests are not permitted"})
+    );
+    let site = api
+        .call("GET", "/health", None, &[("sec-fetch-site", "cross-site")])
+        .await;
+    assert_eq!(site.status, StatusCode::FORBIDDEN);
+    let same = api
+        .call(
+            "POST",
+            "/dashboard/settings",
+            Some(json!({"title": "Studio lights"})),
+            &[
+                ("origin", "http://127.0.0.1:2708"),
+                ("sec-fetch-site", "same-origin"),
+            ],
+        )
+        .await;
+    assert_eq!(same.status, StatusCode::OK);
+    assert_eq!(same.json()["result"]["title"], "Studio lights");
+    let missing = api.get("/nope").await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        missing.json(),
+        json!({"ok": false, "error": "Unknown BLE API route"})
+    );
+    assert_eq!(
+        api.call("PUT", "/lights/desk/on", None, &[]).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        api.get("/lights/desk/on").await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn controls_fixtures_with_verified_readback_and_reports_errors_as_400() {
+    let api = api();
+    let state = api.get("/lights/desk/state").await.json();
+    assert_eq!(state["ok"], true);
+    assert_eq!(state["verified"], true);
+    assert_eq!(state["result"]["sleep"], true);
+    assert_eq!(state["result"]["intensity"], 10);
+    assert_eq!(state["result"]["cct"], 3200);
+    let applied = api
+        .post("/lights/desk/cct", json!({"kelvin": 5600}))
+        .await
+        .json();
+    assert_eq!(applied["result"]["cct"], 5600);
+    assert_eq!(applied["result"]["sleep"], false);
+    let fixture = api.link.fixtures.state(6);
+    assert_eq!(
+        (fixture.cct, fixture.intensity, fixture.sleep),
+        (Some(5600), 10, false)
+    );
+    let bad = api
+        .post(
+            "/lights/desk/hsi",
+            json!({"hue": 0, "saturation": 100, "brightness": 1}),
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad.json()["ok"], false);
+    let unknown = api.post("/lights/nobody/on", json!({})).await;
+    assert_eq!(unknown.status, StatusCode::BAD_REQUEST);
+    assert!(
+        unknown.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("Unknown fixture")
+    );
+    let invalid = api.call("POST", "/lights/desk/on", None, &[]).await;
+    assert_eq!(
+        invalid.status,
+        StatusCode::OK,
+        "empty bodies are empty objects"
+    );
+    let malformed = api.router.clone().oneshot(
+        Request::post("/lights/desk/on")
+            .body(Body::from("{nope"))
+            .unwrap(),
+    );
+    assert_eq!(malformed.await.unwrap().status(), StatusCode::BAD_REQUEST);
+    let large = api
+        .post("/lights/desk/on", json!({"pad": "x".repeat(5000)}))
+        .await;
+    assert_eq!(large.status, StatusCode::BAD_REQUEST);
+    assert!(large.json()["error"].as_str().unwrap().contains("4096"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn reports_503_with_retry_after_during_bluetooth_backoff() {
+    let api = api();
+    *api.link.status.lock().unwrap() = Some(ConnectionStatus {
+        state: ConnectionState::Offline,
+        next_retry_at: now_ms() + 9_500,
+        last_error: Some("No powered mesh proxy found".into()),
+        reset_required: false,
+    });
+    let reply = api.post("/lights/desk/on", json!({})).await;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply.headers["retry-after"], "10");
+    assert_eq!(
+        reply.json(),
+        json!({"ok": false, "error": "No powered mesh proxy found"})
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn manages_logical_groups_and_controls_them_as_batches() {
+    let api = api();
+    let group = api.post("/groups", json!({"name": "Work"})).await.json()["result"].clone();
+    let id = group["id"].as_str().unwrap().to_owned();
+    assert!(id.starts_with("group:"));
+    let encoded = id.replace(':', "%3A");
+    let added = api
+        .post(
+            &format!("/groups/{encoded}/members"),
+            json!({"member": "desk"}),
+        )
+        .await
+        .json();
+    assert_eq!(added["result"]["members"], json!(["desk"]));
+    let reserved = api.post("/groups", json!({"name": "200x desk"})).await;
+    assert_eq!(reserved.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        api.post("/groups", json!({"name": "ALL"})).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    let batch = api
+        .post(
+            &format!("/lights/{encoded}/brightness"),
+            json!({"value": 20}),
+        )
+        .await
+        .json();
+    assert_eq!(batch["result"]["delivery"], "batched-unicast");
+    assert_eq!(api.link.fixtures.state(6).intensity, 200);
+    assert_eq!(api.link.fixtures.state(10).intensity, 10);
+    let states = api.get(&format!("/lights/{encoded}/state")).await.json();
+    assert_eq!(states["result"]["desk"]["intensity"], 200);
+    assert!(states["result"].get("back").is_none());
+    let renamed = api
+        .post(
+            &format!("/groups/{encoded}/rename"),
+            json!({"name": "Studio"}),
+        )
+        .await
+        .json();
+    assert_eq!(renamed["result"]["name"], "Studio");
+    assert_eq!(
+        api.get("/health").await.json()["groups"][0]["name"],
+        "Studio"
+    );
+    let all = api
+        .post(
+            "/batch",
+            json!({"targets": "all", "action": "on", "args": {}}),
+        )
+        .await
+        .json();
+    assert_eq!(all["verified"], true);
+    assert_eq!(all["result"]["states"]["back"]["sleep"], false);
+    let deleted = api
+        .call("DELETE", &format!("/groups/{encoded}"), None, &[])
+        .await
+        .json();
+    assert_eq!(deleted["result"]["deleted"], id);
+    assert_eq!(api.get("/groups").await.json()["result"], json!([]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn saves_and_recalls_library_scenes() {
+    let api = api();
+    let saved = api
+        .post("/library/scenes", json!({"name": "Baseline"}))
+        .await
+        .json();
+    assert_eq!(saved["result"]["name"], "Baseline");
+    assert_eq!(saved["result"]["states"]["back"]["gm"], 0);
+    assert_eq!(
+        saved["result"]["states"]["back"]["fan"],
+        json!({"mode": "smart"})
+    );
+    let id = saved["result"]["id"].as_str().unwrap().to_owned();
+    api.post("/lights/desk/brightness", json!({"value": 20}))
+        .await;
+    assert_eq!(api.link.fixtures.state(6).intensity, 200);
+    let recalled = api
+        .post(&format!("/library/scenes/{id}/recall"), json!({}))
+        .await
+        .json();
+    assert_eq!(recalled["verified"], true);
+    assert_eq!(api.link.fixtures.state(6).intensity, 10);
+    let listed = api.get("/library/scenes").await.json();
+    assert_eq!(listed["result"].as_array().unwrap().len(), 1);
+    let retarget = api
+        .post(
+            &format!("/library/scenes/{id}/recall"),
+            json!({"target": "desk"}),
+        )
+        .await;
+    assert_eq!(retarget.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        api.get("/library/unknown").await.status,
+        StatusCode::NOT_FOUND
+    );
+    let deleted = api
+        .call("DELETE", &format!("/library/scenes/{id}"), None, &[])
+        .await
+        .json();
+    assert_eq!(deleted["result"]["deleted"], id);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reads_and_sets_fans_for_fixtures_groups_and_all() {
+    let api = api();
+    let all = api.get("/fans").await.json();
+    assert_eq!(all["verified"], true);
+    assert_eq!(
+        all["result"]["states"]["back"]["allowedModes"],
+        json!(["smart", "medium"])
+    );
+    let set = api
+        .post("/fans", json!({"targets": "all", "mode": "medium"}))
+        .await
+        .json();
+    assert_eq!(set["result"]["states"]["desk"]["mode"], 5);
+    assert_eq!(set["result"]["states"]["back"]["modeName"], "medium");
+    assert_eq!(
+        api.post("/fans", json!({"targets": []})).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        api.post("/fans", json!({"targets": "all", "extra": 1}))
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
+    let one = api.get("/lights/back/fan").await.json();
+    assert_eq!(one["result"]["mode"], 5);
+    assert_eq!(one["result"]["temperature"], 35);
+    let group = api.post("/groups", json!({"name": "Work"})).await.json()["result"]["id"].clone();
+    let encoded = group.as_str().unwrap().replace(':', "%3A");
+    api.post(
+        &format!("/groups/{encoded}/members"),
+        json!({"member": "desk"}),
+    )
+    .await;
+    let group_fans = api
+        .post(&format!("/lights/{encoded}/fan"), json!({"mode": 1}))
+        .await
+        .json();
+    assert_eq!(group_fans["result"]["states"]["desk"]["mode"], 1);
+    assert_eq!(group_fans["result"]["states"].as_object().unwrap().len(), 1);
+    assert_eq!(api.link.fixtures.fan(10).mode, 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn holds_overrides_and_reads_product_information() {
+    let api = api();
+    let held = api
+        .post("/overrides", json!({"targets": ["desk"], "minutes": 10}))
+        .await
+        .json();
+    assert_eq!(held["result"]["desk"], 600_000);
+    let status = api
+        .post("/overrides", json!({"targets": "all"}))
+        .await
+        .json();
+    assert_eq!(status["result"]["back"], 0);
+    let info = api.get("/lights/desk/info").await.json();
+    assert_eq!(info["verified"], true);
+    assert_eq!(info["result"]["cctMin"], 2500);
+    let effects = api.get("/effects").await.json();
+    assert!(
+        effects["result"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("pulsing"))
+    );
+    let auto = api
+        .post("/lights/desk/auto-cct", json!({"kelvin": 4000}))
+        .await
+        .json();
+    assert_eq!(auto["verified"], false);
+    assert_eq!(auto["result"]["reason"], "manual-override");
+}
+
+#[tokio::test(start_paused = true)]
+async fn transitions_and_fades_through_the_api() {
+    let api = api();
+    let fade = api
+        .post(
+            "/fade",
+            json!({"targets": ["desk"], "brightness": 50, "seconds": 1}),
+        )
+        .await
+        .json();
+    assert_eq!(fade["result"]["states"]["desk"]["intensity"], 500);
+    let transition = api
+        .post(
+            "/transition",
+            json!({"targets": ["back"], "action": "cct", "args": {"kelvin": 5000}, "seconds": 1}),
+        )
+        .await
+        .json();
+    assert_eq!(transition["result"]["states"]["back"]["cct"], 5000);
+    let invalid = api
+        .post(
+            "/transition",
+            json!({"targets": ["back"], "action": "effect", "args": {}, "seconds": 1}),
+        )
+        .await;
+    assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test(start_paused = true)]
+async fn persists_dashboard_settings_and_caches_live_status_with_lux_estimates() {
+    let dir = temp_dir();
+    let store =
+        Arc::new(DashboardStore::new(Some(dir.path()), &["desk".into(), "back".into()]).unwrap());
+    let mut lux = LuxSettings::default();
+    lux.by_model.insert(
+        "200x-s".into(),
+        LuxCalibration::Fixed(amaran_ble::dashboard::JsNumber(8000.0)),
+    );
+    let api = api_with(
+        config(),
+        ServerOptions {
+            dashboard: Some(store.clone()),
+            lux,
+            ..ServerOptions::default()
+        },
+    );
+    let missing = api.get("/dashboard/status-cache").await;
+    assert_eq!(missing.status, StatusCode::BAD_REQUEST);
+    let settings = api.get("/dashboard/settings").await.json();
+    assert_eq!(settings["result"]["fixtureOrder"], json!(["desk", "back"]));
+    let updated = api
+        .post(
+            "/dashboard/settings",
+            json!({"fixtureOrder": ["back"], "title": " Studio "}),
+        )
+        .await;
+    assert_eq!(
+        updated.json()["result"]["fixtureOrder"],
+        json!(["back", "desk"])
+    );
+    assert_eq!(updated.json()["result"]["title"], "Studio");
+    assert_eq!(
+        api.post(
+            "/dashboard/settings",
+            json!({"fixtureOrder": ["desk", "desk"]})
+        )
+        .await
+        .status,
+        StatusCode::BAD_REQUEST
+    );
+    api.post("/lights/desk/on", json!({})).await;
+    let status = api.get("/dashboard/status").await.json();
+    assert_eq!(status["verified"], true);
+    assert_eq!(status["result"]["connected"], true);
+    assert_eq!(status["result"]["lighting"]["desk"]["sleep"], false);
+    assert_eq!(status["result"]["fans"]["back"]["mode"], 1);
+    assert_eq!(status["result"]["estimatedLux"]["desk"], 80);
+    assert_eq!(
+        status["result"]["estimatedLux"]["back"], 0,
+        "sleeping fixtures emit nothing"
+    );
+    let cached = api.get("/dashboard/status-cache").await.json();
+    assert_eq!(cached["result"], status["result"]);
+    let health = api.get("/health").await.json();
+    assert_eq!(health["lights"][0]["luxCalibration"], 8000);
+    assert!(health["lights"][1].get("luxCalibration").is_none());
+    let reopened = DashboardStore::new(Some(dir.path()), &["desk".into(), "back".into()]).unwrap();
+    assert_eq!(reopened.settings().title, "Studio");
+    assert_eq!(
+        serde_json::to_value(reopened.status().unwrap()).unwrap(),
+        status["result"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn coalesces_blocked_dashboard_polls_while_serving_the_page_and_health() {
+    let api = api();
+    let (open, gate) = tokio::sync::watch::channel(false);
+    *api.link.read_gate.lock().unwrap() = Some(gate);
+    let mut polls = Vec::new();
+    for _ in 0..8 {
+        let router = api.router.clone();
+        polls.push(tokio::spawn(async move {
+            router
+                .oneshot(
+                    Request::get("/dashboard/status")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        }));
+    }
+    tokio::task::yield_now().await;
+    for route in [
+        "/dashboard",
+        "/dashboard.js",
+        "/dashboard.css",
+        "/health",
+        "/dashboard/settings",
+    ] {
+        assert_eq!(api.get(route).await.status, StatusCode::OK);
+    }
+    for poll in polls {
+        assert_eq!(poll.await.unwrap(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    assert_eq!(
+        api.link.state_reads.load(Ordering::SeqCst),
+        1,
+        "one readback serves every poll"
+    );
+    open.send_replace(true);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let live = api.get("/dashboard/status").await.json();
+    assert_eq!(live["verified"], true);
+    assert_eq!(live["result"]["connected"], true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn monitor_reconnects_and_refreshes_the_dashboard_without_control_commands() {
+    let config = config();
+    let link = FakeLink::new(&config);
+    link.ready.store(false, Ordering::SeqCst);
+    link.connect_errors
+        .lock()
+        .unwrap()
+        .push_back(BleError::unavailable("No powered proxy", 5000));
+    let controller = VerifiedController::new(
+        shared_config(config.clone()),
+        link.clone() as Arc<dyn MeshLink>,
+        None,
+    );
+    let dashboard = Arc::new(DashboardStore::new(None, &["desk".into(), "back".into()]).unwrap());
+    let server = BleServer::new(
+        controller.clone(),
+        Arc::new(LocalLibrary::in_memory()),
+        ServerOptions {
+            dashboard: Some(dashboard.clone()),
+            monitor: true,
+            ..ServerOptions::default()
+        },
+    )
+    .unwrap();
+    server.start_monitoring();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(dashboard.status().is_none());
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let status = dashboard.status().expect("refreshed after power returned");
+    assert!(status.connected);
+    assert_eq!(status.lighting.len(), 2);
+    assert_eq!(link.connects.load(Ordering::SeqCst), 2);
+    assert!(link.sends.lock().unwrap().is_empty());
+    server.stop_monitoring();
+    controller.stop().await;
+}
+
+struct FakeCircadian {
+    updates: Mutex<Vec<Args>>,
+    refreshes: AtomicUsize,
+}
+
+#[async_trait]
+impl CircadianService for FakeCircadian {
+    async fn status(&self) -> amaran_ble::Result<Value> {
+        Ok(json!({
+            "service": {"active": true, "lastTarget": {"cct": 6002, "intensity": 25}},
+            "settings": {"curve": "cie-daylight"},
+            "schedule": {"intervalMinutes": 15, "intensityLimit": 25},
+        }))
+    }
+    async fn update_settings(&self, body: Args) -> amaran_ble::Result<Value> {
+        self.updates.lock().unwrap().push(body);
+        self.status().await
+    }
+    fn refresh(&self) {
+        self.refreshes.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn circadian_routes_are_unavailable_without_a_scheduler_and_delegate_when_plugged_in() {
+    let api = api();
+    let status = api.get("/dashboard/circadian").await;
+    assert_eq!(status.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        status.json()["error"],
+        "Circadian dashboard status is unavailable"
+    );
+    let settings = api.post("/dashboard/circadian/settings", json!({})).await;
+    assert_eq!(
+        settings.json()["error"],
+        "Circadian settings are unavailable"
+    );
+
+    let fake = Arc::new(FakeCircadian {
+        updates: Mutex::new(Vec::new()),
+        refreshes: AtomicUsize::new(0),
+    });
+    let cached = Arc::new(amaran_ble::circadian::CachedCircadian::new(fake.clone()));
+    let api = api_with(
+        config(),
+        ServerOptions {
+            circadian: Some(cached),
+            ..ServerOptions::default()
+        },
+    );
+    let health = api.get("/health").await.json();
+    assert_eq!(health["features"]["circadianDashboard"], true);
+    assert_eq!(health["features"]["circadianSettings"], true);
+    let status = api.get("/dashboard/circadian").await.json();
+    assert_eq!(status["ok"], true);
+    assert_eq!(status["result"]["service"]["lastTarget"]["cct"], 6002);
+    let updated = api
+        .post(
+            "/dashboard/circadian/settings",
+            json!({"curve": "physics", "weather": true}),
+        )
+        .await
+        .json();
+    assert_eq!(updated["result"]["settings"]["curve"], "cie-daylight");
+    let updates = fake.updates.lock().unwrap().clone();
+    assert_eq!(
+        Value::Object(updates[0].clone()),
+        json!({"curve": "physics", "weather": true})
+    );
+    assert_eq!(fake.refreshes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn optional_api_key_protects_the_api_but_not_the_dashboard_page() {
+    let api = api_with(
+        config(),
+        ServerOptions {
+            api_key: Some("secret".into()),
+            ..ServerOptions::default()
+        },
+    );
+    assert_eq!(api.get("/health").await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        api.call("GET", "/health", None, &[("authorization", "Bearer wrong")])
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        api.call(
+            "GET",
+            "/health",
+            None,
+            &[("authorization", "Bearer secret")]
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    assert_eq!(api.get("/dashboard").await.status, StatusCode::OK);
+    assert_eq!(api.get("/favicon.svg").await.status, StatusCode::OK);
+}
+
+#[tokio::test(start_paused = true)]
+async fn routes_numeric_live_samples_independently_from_job_status() {
+    let api = api();
+    let job = api
+        .post(
+            "/programs",
+            json!({"kind": "picker", "targets": ["back"], "duration": 2, "restore": false,
+                   "source": {"kind": "samples", "media": "image"}}),
+        )
+        .await;
+    assert_eq!(job.status, StatusCode::ACCEPTED);
+    let id = job.json()["result"]["id"].as_str().unwrap().to_owned();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let status = api.get(&format!("/programs/{id}")).await.json();
+    assert_eq!(
+        status["result"]["state"], "failed",
+        "sleeping fixtures refuse media control"
+    );
+    // Picker programs need an awake steady fixture.
+    let mut back = api.link.fixtures.state(10);
+    back.sleep = false;
+    api.link.fixtures.set_state(10, &back);
+
+    let job = api
+        .post(
+            "/programs",
+            json!({"kind": "picker", "targets": ["back"], "duration": 2, "restore": false,
+                   "source": {"kind": "samples", "media": "image"}}),
+        )
+        .await
+        .json();
+    let id = job["result"]["id"].as_str().unwrap().to_owned();
+    let accepted = api
+        .post(&format!("/programs/{id}/sample"), json!({"rgb": [0, 0, 0]}))
+        .await;
+    assert_eq!(accepted.status, StatusCode::OK);
+    assert_eq!(
+        accepted.json(),
+        json!({"ok": true, "result": {"accepted": true}})
+    );
+    let invalid = api
+        .post(&format!("/programs/{id}/sample"), json!({"rms": 0.5}))
+        .await;
+    assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        api.get(&format!("/programs/{id}")).await.json()["result"]["frames"],
+        1
+    );
+    let stopped = api
+        .call("DELETE", &format!("/programs/{id}"), None, &[])
+        .await
+        .json();
+    assert_eq!(stopped["result"]["state"], "cancelled");
+    assert_eq!(
+        api.get("/programs").await.json()["result"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    api.server.stop_programs().await;
+    assert_eq!(
+        api.post(
+            "/programs",
+            json!({"kind": "timeline", "targets": "all", "duration": 1, "steps": []})
+        )
+        .await
+        .status,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeline_programs_restore_the_snapshot_and_manual_control_cancels_them() {
+    let api = api();
+    let job = api
+        .post(
+            "/programs",
+            json!({"kind": "timeline", "targets": ["desk"], "duration": 2,
+                   "steps": [{"at": 0, "action": "on", "args": {}}, {"at": 1, "action": "brightness", "args": {"value": 40}}]}),
+        )
+        .await
+        .json();
+    let id = job["result"]["id"].as_str().unwrap().to_owned();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let status = api.get(&format!("/programs/{id}")).await.json();
+    assert_eq!(status["result"]["state"], "completed", "{status}");
+    assert_eq!(status["result"]["frames"], 2);
+    let desk = api.link.fixtures.state(6);
+    assert_eq!(
+        (desk.sleep, desk.intensity),
+        (true, 10),
+        "the snapshot is restored"
+    );
+
+    let job = api
+        .post(
+            "/programs",
+            json!({"kind": "timeline", "targets": ["desk"], "duration": 20,
+                   "steps": [{"at": 0, "action": "on", "args": {}}]}),
+        )
+        .await
+        .json();
+    let id = job["result"]["id"].as_str().unwrap().to_owned();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    api.post("/lights/desk/brightness", json!({"value": 70}))
+        .await;
+    let status = api.get(&format!("/programs/{id}")).await.json();
+    assert_eq!(status["result"]["state"], "cancelled");
+    assert_eq!(
+        api.link.fixtures.state(6).intensity,
+        700,
+        "manual control is not undone"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn mesh_configuration_routes_require_configuration_support() {
+    let api = api();
+    let inspect = api.get("/mesh/inspect").await;
+    assert_eq!(inspect.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        inspect.json()["error"],
+        "Native configuration transport is unavailable"
+    );
+    let keys = api
+        .post("/mesh/keys", json!({"database": "/nonexistent"}))
+        .await;
+    assert_eq!(
+        keys.json()["error"],
+        "Private mesh persistence is unavailable"
+    );
+    let import = api.post("/desktop/import", json!({})).await;
+    assert_eq!(import.status, StatusCode::BAD_REQUEST);
+    let _ = &api.controller;
+}

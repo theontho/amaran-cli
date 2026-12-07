@@ -1,0 +1,331 @@
+//! Mesh transport outage recovery (port of `bleTransportRecovery.test.ts`)
+//! plus end-to-end mesh PDU exchanges through the fake Bluetooth adapter.
+
+mod common;
+
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use amaran_ble::availability::ConnectionState;
+use amaran_ble::link::MeshLink;
+use amaran_ble::native_groups::read_composition;
+use amaran_ble::transport::MeshTransport;
+use amaran_ble::{BleError, shared_config};
+use amaran_mesh::storage::{SequenceStore, atomic_json};
+use amaran_mesh::telink::{brightness_packet, power_packet};
+use amaran_mesh::{LightModel, MeshConfig};
+use common::*;
+use serde_json::json;
+
+fn transport_config() -> MeshConfig {
+    MeshConfig {
+        net_key: NET_KEY.into(),
+        app_key: APP_KEY.into(),
+        source: 32766,
+        lights: vec![light("desk", "desk", 6, LightModel::Amaran200xS)],
+    }
+}
+
+struct Rig {
+    _dir: tempfile::TempDir,
+    link: MeshTransport,
+    ble: Arc<FakeBle>,
+    fixtures: Arc<Fixtures>,
+    config: MeshConfig,
+}
+
+impl Rig {
+    fn new(config: MeshConfig) -> Self {
+        let dir = temp_dir();
+        atomic_json(
+            &dir.path().join("sequence.json"),
+            &json!({ "networkId": NETWORK_ID, "source": config.source, "next": 128 }),
+        )
+        .unwrap();
+        let sequences = SequenceStore::open(dir.path(), NETWORK_ID, config.source).unwrap();
+        let ble = FakeBle::new();
+        let link = MeshTransport::new(
+            shared_config(config.clone()),
+            Arc::new(Mutex::new(sequences)),
+            ble.clone(),
+            false,
+        )
+        .unwrap();
+        let fixtures = Fixtures::new(&config);
+        Self {
+            _dir: dir,
+            link,
+            ble,
+            fixtures,
+            config,
+        }
+    }
+
+    fn proxy(&self, id: &str) -> Arc<FakePeripheral> {
+        let proxy = FakePeripheral::new(id, &self.config, self.fixtures.clone());
+        self.ble.add(proxy.clone());
+        proxy
+    }
+}
+
+fn assert_err(result: amaran_ble::Result<()>, text: &str) -> BleError {
+    let error = result.expect_err("expected failure");
+    assert!(
+        error.to_string().contains(text),
+        "{error} does not contain {text}"
+    );
+    error
+}
+
+#[tokio::test(start_paused = true)]
+async fn coalesces_scans_and_stays_offline_without_restart_storms() {
+    let rig = Rig::new(transport_config());
+    for _cycle in 0..3 {
+        rig.ble.clear();
+        let scans = rig.ble.scans.load(Ordering::SeqCst);
+        let (first, second) = tokio::join!(rig.link.connect(), rig.link.connect());
+        let error = assert_err(first, "No powered mesh proxy");
+        assert!(error.is_unavailable());
+        assert_err(second, "No powered mesh proxy");
+        assert_eq!(
+            rig.ble.scans.load(Ordering::SeqCst),
+            scans + 1,
+            "attempts are coalesced"
+        );
+        let status = rig.link.status();
+        assert_eq!(status.state, ConnectionState::Offline);
+        assert!(!status.reset_required);
+        assert_err(rig.link.connect().await, "No powered mesh proxy");
+        assert_eq!(
+            rig.ble.scans.load(Ordering::SeqCst),
+            scans + 1,
+            "backoff blocks scans"
+        );
+        tokio::time::advance(Duration::from_secs(30 * 60)).await;
+        let proxy = rig.proxy("proxy");
+        rig.link.connect().await.unwrap();
+        assert!(rig.link.ready());
+        let status = rig.link.status();
+        assert_eq!(status.state, ConnectionState::Connected);
+        assert_eq!(status.next_retry_at, 0);
+        assert!(!status.reset_required);
+        rig.link.disconnect().await;
+        assert!(!proxy.subscribed());
+        assert!(!rig.link.ready());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn backoff_doubles_and_is_capped() {
+    let rig = Rig::new(transport_config());
+    let mut waits = Vec::new();
+    for _ in 0..5 {
+        let _ = rig.link.connect().await;
+        let status = rig.link.status();
+        waits.push((status.next_retry_at - amaran_ble::clock::now_ms() + 500) / 1000);
+        tokio::time::advance(Duration::from_millis(
+            (status.next_retry_at - amaran_ble::clock::now_ms()).max(0) as u64,
+        ))
+        .await;
+    }
+    assert_eq!(waits, [5, 10, 20, 30, 30]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancels_timed_out_connection_attempts_before_trying_another_proxy() {
+    let rig = Rig::new(transport_config());
+    let proxy = rig.proxy("proxy");
+    *proxy.connect_behavior.lock().unwrap() = Behavior::Hang;
+    assert_err(rig.link.connect().await, "BLE connect timed out");
+    assert_eq!(proxy.cancels.load(Ordering::SeqCst), 1);
+    assert_eq!(proxy.disconnects.load(Ordering::SeqCst), 0);
+    assert!(!rig.link.status().reset_required);
+}
+
+#[tokio::test(start_paused = true)]
+async fn requests_supervised_recovery_when_a_native_disconnect_never_completes() {
+    let rig = Rig::new(transport_config());
+    let proxy = rig.proxy("proxy");
+    rig.link.connect().await.unwrap();
+    *proxy.disconnect_behavior.lock().unwrap() = Behavior::Hang;
+    rig.link.disconnect().await;
+    let status = rig.link.status();
+    assert_eq!(status.state, ConnectionState::Recovering);
+    assert!(status.reset_required);
+    assert_err(rig.link.connect().await, "BLE disconnect timed out");
+}
+
+#[tokio::test(start_paused = true)]
+async fn escalates_repeated_advertised_proxy_native_timeouts_but_not_missing_advertisements() {
+    let rig = Rig::new(transport_config());
+    // Missing advertisements never escalate.
+    for _ in 0..4 {
+        let _ = rig.link.connect().await;
+        let wait = rig.link.status().next_retry_at - amaran_ble::clock::now_ms();
+        tokio::time::advance(Duration::from_millis(wait.max(0) as u64)).await;
+    }
+    assert!(!rig.link.status().reset_required);
+    let proxy = rig.proxy("proxy");
+    *proxy.connect_behavior.lock().unwrap() = Behavior::Hang;
+    for _ in 0..3 {
+        let wait = rig.link.status().next_retry_at - amaran_ble::clock::now_ms();
+        tokio::time::advance(Duration::from_millis(wait.max(0) as u64)).await;
+        assert_err(rig.link.connect().await, "BLE connect timed out");
+    }
+    let status = rig.link.status();
+    assert!(status.reset_required);
+    assert_eq!(status.state, ConnectionState::Recovering);
+    let scans = rig.ble.scans.load(Ordering::SeqCst);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert_err(rig.link.connect().await, "BLE connect timed out");
+    assert_eq!(rig.ble.scans.load(Ordering::SeqCst), scans);
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_callbacks_and_queued_fragments_from_an_old_proxy_do_not_affect_a_new_connection() {
+    let rig = Rig::new(transport_config());
+    let old = rig.proxy("old-proxy");
+    rig.link.connect().await.unwrap();
+    *old.disconnect_behavior.lock().unwrap() = Behavior::Silent;
+    let (open, gate) = tokio::sync::watch::channel(false);
+    *old.write_gate.lock().unwrap() = Some(gate);
+    let first = {
+        let link = rig.link.clone();
+        tokio::spawn(async move { link.send(6, &[0u8; 10]).await })
+    };
+    tokio::task::yield_now().await;
+    let queued = {
+        let link = rig.link.clone();
+        tokio::spawn(async move { link.send(6, &[0u8; 10]).await })
+    };
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    rig.link.disconnect().await;
+    rig.ble.clear();
+    let fresh = rig.proxy("new-proxy");
+    rig.link.connect().await.unwrap();
+    assert!(first.await.unwrap().is_err());
+    let queued = queued
+        .await
+        .unwrap()
+        .expect_err("queued fragments are dropped");
+    assert!(
+        queued.to_string().contains("BLE proxy is disconnected"),
+        "{queued}"
+    );
+    open.send_replace(true);
+    old.drop_link();
+    tokio::task::yield_now().await;
+    assert!(rig.link.ready());
+    // The new proxy only received proxy configuration PDUs.
+    assert!(
+        fresh
+            .writes
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|fragment| fragment[0] & 63 == 2)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn remote_disconnects_mark_the_link_not_ready() {
+    let rig = Rig::new(transport_config());
+    let proxy = rig.proxy("proxy");
+    rig.link.connect().await.unwrap();
+    proxy.drop_link();
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(!rig.link.ready());
+    rig.link.connect().await.unwrap();
+    assert!(rig.link.ready());
+}
+
+#[tokio::test(start_paused = true)]
+async fn exchanges_authenticated_telink_traffic_with_the_fixture() {
+    let rig = Rig::new(transport_config());
+    rig.proxy("proxy");
+    rig.link.connect().await.unwrap();
+    let state = rig.link.read_state(6).await.unwrap();
+    assert!(state.sleep);
+    rig.link.send(6, &power_packet(true)).await.unwrap();
+    rig.link
+        .send(6, &brightness_packet(420.0).unwrap())
+        .await
+        .unwrap();
+    let state = rig.link.read_state(6).await.unwrap();
+    assert!(!state.sleep);
+    assert_eq!(state.intensity, 420);
+    let fan = rig.link.read_fan(6).await.unwrap();
+    assert_eq!((fan.mode, fan.speed, fan.temperature), (1, 1000, 35));
+    let info = rig.link.read_product_info(6).await.unwrap();
+    assert_eq!((info.cct_min, info.cct_max), (2500, 7500));
+}
+
+#[tokio::test(start_paused = true)]
+async fn reads_time_out_when_the_fixture_does_not_answer() {
+    let rig = Rig::new(transport_config());
+    rig.proxy("proxy");
+    rig.link.connect().await.unwrap();
+    let error = rig.link.read_state(99).await.expect_err("no fixture at 99");
+    assert!(error.to_string().contains("response timed out"), "{error}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn device_key_configuration_reassembles_segmented_replies_and_acknowledges_them() {
+    let mut config = transport_config();
+    config.lights[0].device_key = Some(DEVICE_KEY.into());
+    let rig = Rig::new(config);
+    let proxy = rig.proxy("proxy");
+    let composition =
+        "020011020102333369000A0000000A01000002000300001002100410061007100013011311020000";
+    let bytes: Vec<u8> = (0..composition.len() / 2)
+        .map(|i| u8::from_str_radix(&composition[i * 2..i * 2 + 2], 16).unwrap())
+        .collect();
+    *proxy.configuration.lock().unwrap() = Some(Box::new(move |_address, request| {
+        assert_eq!(request, [0x80, 0x08, 0x00]);
+        Ok(bytes.clone())
+    }));
+    assert!(rig.link.supports_configuration());
+    let result = read_composition(&rig.link, 6).await.unwrap();
+    assert_eq!(result.company, 0x0211);
+    assert_eq!(result.models.len(), 11);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(proxy.acks.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn configuration_requires_a_device_key() {
+    let rig = Rig::new(transport_config());
+    rig.proxy("proxy");
+    let error = read_composition(&rig.link, 6)
+        .await
+        .expect_err("no device key");
+    assert!(
+        error.to_string().contains("Device Key is unavailable"),
+        "{error}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn discovers_unprovisioned_devices_without_connecting() {
+    let rig = Rig::new(transport_config());
+    let mut data = vec![0xabu8; 16];
+    data.extend([0x00, 0x20]);
+    rig.ble
+        .unprovisioned
+        .lock()
+        .unwrap()
+        .push(amaran_ble::backend::Advertisement {
+            id: "new-light".into(),
+            rssi: Some(127),
+            local_name: Some("Amaran".into()),
+            service_data: vec![(amaran_ble::backend::MESH_PROVISIONING_SERVICE, data)],
+        });
+    let devices = rig.link.discover_unprovisioned().await.unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].uuid, "ab".repeat(16));
+    assert_eq!(devices[0].oob_information, "0020");
+    assert_eq!(devices[0].rssi, None, "127 means unknown RSSI");
+    assert!(!rig.link.ready());
+}
