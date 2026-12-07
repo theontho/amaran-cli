@@ -369,10 +369,17 @@ impl FakeLink {
         self.sends.lock().unwrap().clear();
     }
 
+    /// Decrements `counter` unless it is zero. A compare-exchange loop works on
+    /// every supported toolchain (`fetch_update` is deprecated in newer Rust).
     fn take(counter: &AtomicUsize) -> bool {
-        counter
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
+        let mut current = counter.load(Ordering::SeqCst);
+        while let Some(next) = current.checked_sub(1) {
+            match counter.compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+        false
     }
 }
 
