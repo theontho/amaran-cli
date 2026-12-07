@@ -33,7 +33,9 @@ interface WttrResponse {
     weatherCode: string;
     temp_C: string;
     weatherDesc: Array<{ value: string }>;
-    localObsDateTime: string;
+    // wttr.in stopped sending localObsDateTime in late 2026; observation_time (UTC, e.g. "03:12 PM") remains.
+    localObsDateTime?: string;
+    observation_time?: string;
     [key: string]: unknown;
   }>;
   weather: Array<{
@@ -53,6 +55,11 @@ function hasWeatherDescription(value: unknown): value is Array<{ value: string }
   return Array.isArray(value) && value.length > 0 && typeof value[0]?.value === 'string';
 }
 
+function observationTime(current: WttrResponse['current_condition'][number]): string | undefined {
+  if (typeof current.localObsDateTime === 'string') return current.localObsDateTime;
+  return typeof current.observation_time === 'string' ? `${current.observation_time} UTC` : undefined;
+}
+
 function isWttrResponse(data: unknown): data is WttrResponse {
   if (!data || typeof data !== 'object') return false;
   const candidate = data as Partial<WttrResponse>;
@@ -61,7 +68,6 @@ function isWttrResponse(data: unknown): data is WttrResponse {
     Array.isArray(candidate.current_condition) &&
     typeof current?.weatherCode === 'string' &&
     typeof current.temp_C === 'string' &&
-    typeof current.localObsDateTime === 'string' &&
     hasWeatherDescription(current.weatherDesc) &&
     Array.isArray(candidate.weather) &&
     candidate.weather.every(
@@ -203,7 +209,7 @@ export async function getWeatherData(
           raw: cache.data,
           source: 'cache',
           description: cache.data.current_condition[0].weatherDesc[0].value,
-          effectiveTime: cache.data.current_condition[0].localObsDateTime,
+          effectiveTime: observationTime(cache.data.current_condition[0]),
           dataTimestamp: cache.timestamp,
         };
       }
@@ -249,7 +255,7 @@ export async function getWeatherData(
       raw: data,
       source: 'api',
       description: data.current_condition[0].weatherDesc[0].value,
-      effectiveTime: data.current_condition[0].localObsDateTime,
+      effectiveTime: observationTime(data.current_condition[0]),
       dataTimestamp: Date.now(),
     };
   } catch (err) {

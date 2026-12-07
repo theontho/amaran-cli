@@ -42,6 +42,19 @@ describe('weather cache', () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
+  it('accepts the current wttr.in format without localObsDateTime', async () => {
+    const [current] = cloudy.current_condition;
+    const { localObsDateTime: _dropped, ...rest } = current;
+    const response = { ...cloudy, current_condition: [{ ...rest, observation_time: '03:12 PM' }] };
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify(response)));
+
+    const weather = await getWeatherData(37.8, -122.4);
+
+    expect(weather.source).toBe('api');
+    expect(weather.description).toBe('Overcast');
+    expect(weather.effectiveTime).toBe('03:12 PM UTC');
+  });
+
   it('keeps fetched weather when the cache cannot be written', async () => {
     writeFileSync(path.join(root, 'config'), 'not a directory');
     vi.stubGlobal('fetch', async () => new Response(JSON.stringify(cloudy)));
