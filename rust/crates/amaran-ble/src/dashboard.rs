@@ -241,13 +241,12 @@ impl DashboardSettings {
             }
             _ => return invalid("fixtureLabels: Expected object"),
         }
-        if let Some(max) = object.get("maxBrightness") {
-            if !max
+        if let Some(max) = object.get("maxBrightness")
+            && !max
                 .as_f64()
                 .is_some_and(|value| (0.0..=100.0).contains(&value))
-            {
-                return invalid("maxBrightness: Number must be between 0 and 100");
-            }
+        {
+            return invalid("maxBrightness: Number must be between 0 and 100");
         }
         Ok(Self {
             version: 1,
@@ -356,10 +355,10 @@ impl DashboardStore {
             _ => None,
         };
         let settings = settings.normalize(keys);
-        if let Some(file) = &settings_file {
-            if persisted.as_ref() != Some(&serde_json::to_value(&settings)?) {
-                atomic_json(file, &settings)?;
-            }
+        if let Some(file) = &settings_file
+            && persisted.as_ref() != Some(&serde_json::to_value(&settings)?)
+        {
+            atomic_json(file, &settings)?;
         }
         Ok(Self {
             state: Mutex::new(StoreState { settings, status }),

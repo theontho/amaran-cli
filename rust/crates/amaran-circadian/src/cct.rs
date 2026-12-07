@@ -233,10 +233,10 @@ pub fn calculate_cct(
         )
     };
 
-    if let Some(weather) = &opts.weather {
-        if result.light_output.is_some_and(|l| l > 0.0) {
-            result = apply_weather_modifiers(result, weather);
-        }
+    if let Some(weather) = &opts.weather
+        && result.light_output.is_some_and(|l| l > 0.0)
+    {
+        result = apply_weather_modifiers(result, weather);
     }
 
     if let (Some(sim_max), Some(output)) = (opts.simulation_max_lux, result.light_output) {

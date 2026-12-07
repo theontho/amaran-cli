@@ -152,10 +152,10 @@ impl Programs {
                 .map_err(|_| BleError::msg(format!("Unknown fixture {key}")))?;
             program.validate_for_light(&light)?;
         }
-        if let Some(source) = &program.source {
-            if !matches!(source, MediaSource::Samples { .. }) {
-                MediaProcess::command(source)?;
-            }
+        if let Some(source) = &program.source
+            && !matches!(source, MediaSource::Samples { .. })
+        {
+            MediaProcess::command(source)?;
         }
         let generations: Vec<u64> = {
             let mut registry = self.registry.lock().unwrap();

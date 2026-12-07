@@ -539,10 +539,10 @@ impl VerifiedController {
             }
             check(signal.as_ref())?;
             let result = work(this.clone()).await;
-            if let Err(error) = &result {
-                if error.is_unavailable() || !this.inner.link.ready() {
-                    this.inner.epoch.fetch_add(1, Ordering::SeqCst);
-                }
+            if let Err(error) = &result
+                && (error.is_unavailable() || !this.inner.link.ready())
+            {
+                this.inner.epoch.fetch_add(1, Ordering::SeqCst);
             }
             result
         });
@@ -1144,11 +1144,10 @@ impl VerifiedController {
             check(signal)?;
             this.hold(&keys, 30.0, false, true)?;
             let native = group_address.is_some() && identical;
-            if let Some(address) = group_address {
-                if !(0xc000..=0xfeff).contains(&address) {
+            if let Some(address) = group_address
+                && !(0xc000..=0xfeff).contains(&address) {
                     return Err(BleError::msg("Invalid native group address"));
                 }
-            }
             let link = &this.inner.link;
             let delivered = async {
                 if broadcast {
@@ -1658,10 +1657,10 @@ impl VerifiedController {
         check(signal)?;
         self.hold(&keys, 30.0, false, true)?;
         for light in &lights {
-            if let Some(fan) = &targets[&light.key].fan {
-                if !stopped_fan(fan.mode, fan.rpm) {
-                    self.apply_fan(light, fan.mode, fan.rpm, signal).await?;
-                }
+            if let Some(fan) = &targets[&light.key].fan
+                && !stopped_fan(fan.mode, fan.rpm)
+            {
+                self.apply_fan(light, fan.mode, fan.rpm, signal).await?;
             }
         }
         let steps = (duration / 500.0).ceil() as u32;

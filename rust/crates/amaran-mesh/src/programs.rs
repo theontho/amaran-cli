@@ -120,10 +120,10 @@ impl Program {
     /// Applies the range rules and the timeline/media consistency rules.
     pub fn validate(&self) -> Result<()> {
         let mut issues = Vec::new();
-        if let Targets::Keys(keys) = &self.targets {
-            if keys.is_empty() {
-                issues.push("targets: Array must contain at least 1 element(s)".to_owned());
-            }
+        if let Targets::Keys(keys) = &self.targets
+            && keys.is_empty()
+        {
+            issues.push("targets: Array must contain at least 1 element(s)".to_owned());
         }
         if !(1.0..=1200.0).contains(&self.duration) {
             issues.push("duration: Number must be between 1 and 1200".to_owned());
@@ -134,10 +134,10 @@ impl Program {
         if !(self.gain > 0.0 && self.gain <= 100.0) {
             issues.push("gain: Number must be greater than 0 and at most 100".to_owned());
         }
-        if let Some(source) = &self.source {
-            if let Err(Error::Schema(source_issues)) = source.validate() {
-                issues.extend(source_issues);
-            }
+        if let Some(source) = &self.source
+            && let Err(Error::Schema(source_issues)) = source.validate()
+        {
+            issues.extend(source_issues);
         }
         if let Some(steps) = &self.steps {
             if steps.is_empty() || steps.len() > 512 {
@@ -168,10 +168,10 @@ impl Program {
             if self.steps.is_some() || self.source.is_none() {
                 issues.push("Media programs need a source and no timeline steps".to_owned());
             }
-            if let Some(source) = &self.source {
-                if (self.kind == ProgramKind::Audio) != source.is_audio() {
-                    issues.push("Media source does not match program kind".to_owned());
-                }
+            if let Some(source) = &self.source
+                && (self.kind == ProgramKind::Audio) != source.is_audio()
+            {
+                issues.push("Media source does not match program kind".to_owned());
             }
         }
         if issues.is_empty() {

@@ -304,12 +304,12 @@ impl Inner {
                 Ok(())
             }
             Err(error) => {
-                if let BleError::Deadline { label } = &error {
-                    if NATIVE_LABELS.contains(&label.as_str()) {
-                        st.native_failures += 1;
-                        if st.native_failures >= 3 {
-                            st.reset_required = true;
-                        }
+                if let BleError::Deadline { label } = &error
+                    && NATIVE_LABELS.contains(&label.as_str())
+                {
+                    st.native_failures += 1;
+                    if st.native_failures >= 3 {
+                        st.reset_required = true;
                     }
                 }
                 let message = error.to_string();
@@ -834,10 +834,10 @@ impl Inner {
     ) {
         {
             let mut st = self.state.lock().unwrap();
-            if let Some(&(iv, last)) = st.received.get(&message.source) {
-                if message.iv < iv || (message.iv == iv && sequence <= last) {
-                    return;
-                }
+            if let Some(&(iv, last)) = st.received.get(&message.source)
+                && (message.iv < iv || (message.iv == iv && sequence <= last))
+            {
+                return;
             }
             st.received.insert(message.source, (message.iv, sequence));
         }
@@ -874,38 +874,38 @@ impl Inner {
             abort.abort_with(BleError::unavailable("BLE connection cancelled", 0));
         }
         self.emit(Event::Lost);
-        if let Some(peripheral) = peripheral {
-            if peripheral.state() != PeripheralState::Disconnected {
-                let result = async {
-                    if peripheral.state() == PeripheralState::Connecting {
-                        peripheral.cancel_connect();
-                        if let Some(pending) = pending {
-                            deadline(
-                                async {
-                                    if let Err(error) = pending.await {
-                                        eprintln!("BLE connection cancelled: {error}");
-                                    }
-                                    Ok(())
-                                },
-                                3000,
-                                "BLE connect cancellation",
-                            )
-                            .await?;
-                        }
-                        sleep(200, None).await?;
+        if let Some(peripheral) = peripheral
+            && peripheral.state() != PeripheralState::Disconnected
+        {
+            let result = async {
+                if peripheral.state() == PeripheralState::Connecting {
+                    peripheral.cancel_connect();
+                    if let Some(pending) = pending {
+                        deadline(
+                            async {
+                                if let Err(error) = pending.await {
+                                    eprintln!("BLE connection cancelled: {error}");
+                                }
+                                Ok(())
+                            },
+                            3000,
+                            "BLE connect cancellation",
+                        )
+                        .await?;
                     }
-                    if peripheral.state() != PeripheralState::Disconnected {
-                        deadline(peripheral.disconnect(), 3000, "BLE disconnect").await?;
-                    }
-                    Ok::<(), BleError>(())
+                    sleep(200, None).await?;
                 }
-                .await;
-                if let Err(error) = result {
-                    eprintln!("{error}");
-                    let mut st = self.state.lock().unwrap();
-                    st.last_error = Some(error.to_string());
-                    st.reset_required = true;
+                if peripheral.state() != PeripheralState::Disconnected {
+                    deadline(peripheral.disconnect(), 3000, "BLE disconnect").await?;
                 }
+                Ok::<(), BleError>(())
+            }
+            .await;
+            if let Err(error) = result {
+                eprintln!("{error}");
+                let mut st = self.state.lock().unwrap();
+                st.last_error = Some(error.to_string());
+                st.reset_required = true;
             }
         }
         let mut st = self.state.lock().unwrap();

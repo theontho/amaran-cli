@@ -156,10 +156,10 @@ impl Data {
                     "Group members must contain at most 128 element(s)",
                 ));
             }
-            if let Some(native) = &group.native {
-                if !(0xc000..=0xfeff).contains(&native.address) || native.managed.is_empty() {
-                    return Err(BleError::msg("Invalid native group configuration"));
-                }
+            if let Some(native) = &group.native
+                && (!(0xc000..=0xfeff).contains(&native.address) || native.managed.is_empty())
+            {
+                return Err(BleError::msg("Invalid native group configuration"));
             }
         }
         for state in self.steady.values() {

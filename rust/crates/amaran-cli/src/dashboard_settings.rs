@@ -139,10 +139,10 @@ pub fn update_circadian_dashboard_settings(
     let mut config = current_json.as_object().cloned().unwrap_or_default();
 
     if let Some(caps) = &update.circadian_max_by_light {
-        if let Some(keys) = &deps.fixture_keys {
-            if let Some(unknown) = caps.keys().find(|k| !keys.contains(k)) {
-                return Err(format!("Unknown circadian fixture: {unknown}"));
-            }
+        if let Some(keys) = &deps.fixture_keys
+            && let Some(unknown) = caps.keys().find(|k| !keys.contains(k))
+        {
+            return Err(format!("Unknown circadian fixture: {unknown}"));
         }
         let mut merged = current.circadian_max_by_light.clone().unwrap_or_default();
         for (k, v) in caps {

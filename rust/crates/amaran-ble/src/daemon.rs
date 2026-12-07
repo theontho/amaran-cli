@@ -53,10 +53,11 @@ pub fn mesh_directory(config_dir: &Path) -> PathBuf {
 /// (the TypeScript CLI does so only without `AMARAN_CLI_CONFIG_DIR`).
 pub fn load_lux_settings(config_dir: &Path, allow_legacy: bool) -> Result<LuxSettings> {
     let mut path = config_dir.join("config.json");
-    if !path.exists() && allow_legacy {
-        if let Some(home) = std::env::var_os("HOME") {
-            path = PathBuf::from(home).join(".amaran-cli.json");
-        }
+    if !path.exists()
+        && allow_legacy
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        path = PathBuf::from(home).join(".amaran-cli.json");
     }
     if !path.exists() {
         return Ok(LuxSettings::default());

@@ -750,23 +750,23 @@ async fn dispatch(
         }
     }
     if let Some(parts) = captures(route, "/programs/") {
-        if let ([id, "sample"], true) = (parts.as_slice(), post) {
-            if !id.is_empty() {
-                let value = body.object(4096).await?;
-                state
-                    .programs
-                    .sample(&decode_component(id)?, &Value::Object(value))?;
-                return ok(json!({ "accepted": true }));
-            }
+        if let ([id, "sample"], true) = (parts.as_slice(), post)
+            && !id.is_empty()
+        {
+            let value = body.object(4096).await?;
+            state
+                .programs
+                .sample(&decode_component(id)?, &Value::Object(value))?;
+            return ok(json!({ "accepted": true }));
         }
-        if let [id] = parts.as_slice() {
-            if !id.is_empty() {
-                if get {
-                    return ok(state.programs.get(&decode_component(id)?)?);
-                }
-                if delete {
-                    return ok(state.programs.stop(&decode_component(id)?).await?);
-                }
+        if let [id] = parts.as_slice()
+            && !id.is_empty()
+        {
+            if get {
+                return ok(state.programs.get(&decode_component(id)?)?);
+            }
+            if delete {
+                return ok(state.programs.stop(&decode_component(id)?).await?);
             }
         }
     }
@@ -840,35 +840,37 @@ async fn dispatch(
         );
     }
     if let Some(parts) = captures(route, "/lights/") {
-        if let [key, "auto-cct"] = parts.as_slice() {
-            if post && !key.is_empty() {
-                let value = body.object(4096).await?;
-                let result = controller
-                    .automatic_cct(&decode_component(key)?, value, Some(signal.clone()))
-                    .await?;
-                return Ok(reply(
-                    StatusCode::OK,
-                    json!({ "ok": true, "verified": !result.skipped, "result": result }),
-                ));
-            }
+        if let [key, "auto-cct"] = parts.as_slice()
+            && post
+            && !key.is_empty()
+        {
+            let value = body.object(4096).await?;
+            let result = controller
+                .automatic_cct(&decode_component(key)?, value, Some(signal.clone()))
+                .await?;
+            return Ok(reply(
+                StatusCode::OK,
+                json!({ "ok": true, "verified": !result.skipped, "result": result }),
+            ));
         }
-        if let [key, "info"] = parts.as_slice() {
-            if get && !key.is_empty() {
-                let key = decode_component(key)?;
-                if key.starts_with("group:") {
-                    let keys = state.keys(&Targets::Keys(vec![key]))?;
-                    if keys.is_empty() {
-                        return Err(BleError::msg("Group has no fixtures"));
-                    }
-                    let mut result = Map::new();
-                    for member in keys {
-                        let info = controller.product_info(&member).await?;
-                        result.insert(member, serde_json::to_value(info)?);
-                    }
-                    return verified(result);
+        if let [key, "info"] = parts.as_slice()
+            && get
+            && !key.is_empty()
+        {
+            let key = decode_component(key)?;
+            if key.starts_with("group:") {
+                let keys = state.keys(&Targets::Keys(vec![key]))?;
+                if keys.is_empty() {
+                    return Err(BleError::msg("Group has no fixtures"));
                 }
-                return verified(controller.product_info(&key).await?);
+                let mut result = Map::new();
+                for member in keys {
+                    let info = controller.product_info(&member).await?;
+                    result.insert(member, serde_json::to_value(info)?);
+                }
+                return verified(result);
             }
+            return verified(controller.product_info(&key).await?);
         }
     }
     if route == "/fans" && (get || post) {

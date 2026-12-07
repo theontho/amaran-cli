@@ -71,10 +71,10 @@ impl CachedCircadian {
 #[async_trait]
 impl CircadianService for CachedCircadian {
     async fn status(&self) -> Result<Value> {
-        if let Some((expires, value)) = self.cache.lock().unwrap().clone() {
-            if expires > now_ms() {
-                return Ok(value);
-            }
+        if let Some((expires, value)) = self.cache.lock().unwrap().clone()
+            && expires > now_ms()
+        {
+            return Ok(value);
         }
         let value = self.inner.status().await?;
         *self.cache.lock().unwrap() = Some((now_ms() + 30_000, value.clone()));

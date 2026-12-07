@@ -226,10 +226,11 @@ pub fn parse_fan_mode(value: &str) -> Result<FanMode> {
 
 /// Parses a numeric fan mode code.
 pub fn parse_fan_code(value: f64) -> Result<FanMode> {
-    if value.fract() == 0.0 && (0.0..=7.0).contains(&value) {
-        if let Some(mode) = FanMode::from_code(value as u8) {
-            return Ok(mode);
-        }
+    if value.fract() == 0.0
+        && (0.0..=7.0).contains(&value)
+        && let Some(mode) = FanMode::from_code(value as u8)
+    {
+        return Ok(mode);
     }
     Err(Error::invalid(UNKNOWN_FAN_MODE))
 }
