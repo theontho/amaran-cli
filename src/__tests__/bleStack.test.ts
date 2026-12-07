@@ -228,7 +228,7 @@ describe('actual Amaran packet encoding', () => {
   it('rejects corrupt replies and nonfinite or out-of-range commands', () => {
     expect(() => decodeState(Buffer.alloc(10, 1))).toThrow('checksum');
     for (const value of [NaN, Infinity, -1, 1001]) expect(() => brightnessPacket(value)).toThrow();
-    expect(() => cctPacket(8000, 10)).toThrow();
+    expect(() => cctPacket(12000, 10)).toThrow();
     expect(() => hsiPacket(361, 100, 10)).toThrow();
   });
   it('encodes neutral G/M as index ten, not the old full-magenta index zero', () => {

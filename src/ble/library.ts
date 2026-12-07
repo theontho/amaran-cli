@@ -12,7 +12,7 @@ export const SavedStateSchema = z
     sleep: z.boolean(),
     intensity: z.number().int().min(0).max(1000),
     mode: z.enum(['cct', 'hsi', 'effect']),
-    cct: z.number().int().min(2500).max(7500).optional(),
+    cct: z.number().int().min(2300).max(10000).optional(),
     gm: z.number().min(-100).max(100).optional(),
     hue: z.number().min(0).max(360).optional(),
     sat: z.number().min(0).max(100).optional(),
