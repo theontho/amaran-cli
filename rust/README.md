@@ -92,6 +92,33 @@ user channel. The Rust drop-in does the following instead:
 A sandboxed unit must still allow `AF_UNIX`, so the daemon can reach
 `/run/dbus/system_bus_socket`.
 
+## Adding a new fixture
+
+The Rust CLI can add a new, factory-fresh light to the mesh without Amaran
+Desktop. It talks to the radio directly, so run it on a machine near the light,
+and never with the same `ble` directory as a running daemon:
+
+```sh
+amaran-cli ble mesh discover                       # via the daemon: lists unprovisioned UUIDs
+amaran-cli ble mesh template desk --dir DIR        # read-only: an existing light's bindings and groups
+amaran-cli ble mesh provision --uuid 3430313635 --key ray --name "Ray 120c" \
+  --model ray-120c --template desk --groups c000,cfff --dir DIR
+```
+
+`provision` uses No-OOB PB-GATT provisioning. It saves the new Device Key to
+`DIR/mesh.json` before doing anything else, then adds the AppKey, binds it to
+the light's models and copies the template's group subscriptions. Pass
+`--groups` to choose the groups instead. Afterwards, add the new light's entry
+to the daemon's `mesh.json` and restart the daemon.
+
+To provision from a second machine while the daemon keeps running, give that
+machine a copy of `mesh.json` with a different `source` address and its own
+`sequence.json`. Two senders must never share a source address and sequence
+counter.
+
+Supported models are `200x`, `200x-s`, `150c` and `ray-120c`. The Ray 120c is a
+colour fixture with a native range of 2300–10000K.
+
 ## What is ported
 
 Ported:
