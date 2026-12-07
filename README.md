@@ -466,7 +466,10 @@ amaran-cli circadian-service install
 - Global installations run the executable directly for better performance
 - Local development builds use Node.js to run the built JavaScript files
 
-The built-in installer uses macOS launchd and automatically starts on login. Logs are stored in `~/Library/Logs/amaran-circadian-service.log`. Linux deployments can run `auto-cct` from a user systemd timer using `OnActiveSec` plus `OnUnitActiveSec`; the dashboard recognizes and controls `~/.config/systemd/user/amaran-circadian.{service,timer}` and reads `~/.config/amaran-cli/circadian.log`.
+The built-in installer uses macOS launchd and automatically starts on login. Logs are stored in `~/Library/Logs/amaran-circadian-service.log`. Linux deployments can run `auto-cct` from a user systemd timer using `OnActiveSec` plus `OnUnitActiveSec`; the dashboard recognizes and controls `~/.config/systemd/user/amaran-circadian.{service,timer}` and reads `~/.config/amaran-cli/circadian.log`. In `--service-mode`, a service log over 5 MB is renamed to
+`<log>.1` before the run, so each log keeps at most one previous generation. A sandboxed systemd unit
+(`ProtectHome=read-only`) needs `ReadWritePaths=%h/.config/amaran-cli` so it can rotate those logs and keep the
+weather cache (`weather-cache.json` in the config directory).
 
 #### Alternative: Using Cron
 
