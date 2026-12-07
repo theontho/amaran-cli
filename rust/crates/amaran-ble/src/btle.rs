@@ -24,7 +24,8 @@ use futures::StreamExt;
 use tokio::sync::{OnceCell, mpsc, watch};
 
 use crate::backend::{
-    Advertisement, BleAdapter, BlePeripheral, MESH_PROXY_DATA_IN, MESH_PROXY_DATA_OUT,
+    Advertisement, BleAdapter, BlePeripheral, MESH_PROVISIONING_DATA_IN,
+    MESH_PROVISIONING_DATA_OUT, MESH_PROVISIONING_SERVICE, MESH_PROXY_DATA_IN, MESH_PROXY_DATA_OUT,
     MESH_PROXY_SERVICE, PeripheralState, ProxyCharacteristics,
 };
 use crate::error::{BleError, Result};
@@ -231,6 +232,36 @@ impl BtlePeripheral {
     fn set_state(&self, state: PeripheralState) {
         *self.state.lock().unwrap() = state;
     }
+
+    async fn discover(
+        &self,
+        service: u16,
+        input: u16,
+        output: u16,
+        label: &str,
+    ) -> Result<ProxyCharacteristics> {
+        self.peripheral.discover_services().await.map_err(ble)?;
+        let service = uuid_from_u16(service);
+        let find = |uuid: u16| {
+            self.peripheral
+                .characteristics()
+                .into_iter()
+                .find(|c| c.service_uuid == service && c.uuid == uuid_from_u16(uuid))
+        };
+        let (Some(data_in), Some(data_out)) = (find(input), find(output)) else {
+            return Err(BleError::msg(format!(
+                "{label} service or characteristics were not found"
+            )));
+        };
+        let result = ProxyCharacteristics {
+            supports_write_with_response: data_in.properties.contains(CharPropFlags::WRITE)
+                && !data_in
+                    .properties
+                    .contains(CharPropFlags::WRITE_WITHOUT_RESPONSE),
+        };
+        *self.characteristics.lock().unwrap() = Some(Characteristics { data_in, data_out });
+        Ok(result)
+    }
 }
 
 #[async_trait]
@@ -295,28 +326,23 @@ impl BlePeripheral for BtlePeripheral {
     }
 
     async fn discover_proxy(&self) -> Result<ProxyCharacteristics> {
-        self.peripheral.discover_services().await.map_err(ble)?;
-        let service = uuid_from_u16(MESH_PROXY_SERVICE);
-        let find = |uuid: u16| {
-            self.peripheral
-                .characteristics()
-                .into_iter()
-                .find(|c| c.service_uuid == service && c.uuid == uuid_from_u16(uuid))
-        };
-        let (Some(data_in), Some(data_out)) = (find(MESH_PROXY_DATA_IN), find(MESH_PROXY_DATA_OUT))
-        else {
-            return Err(BleError::msg(
-                "Mesh Proxy service or characteristics were not found",
-            ));
-        };
-        let result = ProxyCharacteristics {
-            supports_write_with_response: data_in.properties.contains(CharPropFlags::WRITE)
-                && !data_in
-                    .properties
-                    .contains(CharPropFlags::WRITE_WITHOUT_RESPONSE),
-        };
-        *self.characteristics.lock().unwrap() = Some(Characteristics { data_in, data_out });
-        Ok(result)
+        self.discover(
+            MESH_PROXY_SERVICE,
+            MESH_PROXY_DATA_IN,
+            MESH_PROXY_DATA_OUT,
+            "Mesh Proxy",
+        )
+        .await
+    }
+
+    async fn discover_provisioning(&self) -> Result<ProxyCharacteristics> {
+        self.discover(
+            MESH_PROVISIONING_SERVICE,
+            MESH_PROVISIONING_DATA_IN,
+            MESH_PROVISIONING_DATA_OUT,
+            "Mesh Provisioning",
+        )
+        .await
     }
 
     async fn subscribe(&self) -> Result<mpsc::UnboundedReceiver<Vec<u8>>> {

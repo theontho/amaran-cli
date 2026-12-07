@@ -52,13 +52,15 @@ pub fn import_mesh(
         .into_iter()
         .map(|light| {
             let name = light.name.to_lowercase();
-            let model = if name.contains("150c") {
+            let model = if name.contains("ray") && name.contains("120c") {
+                LightModel::AmaranRay120c
+            } else if name.contains("150c") {
                 LightModel::Amaran150c
             } else if name.contains("200x") {
                 LightModel::Amaran200xS
             } else {
                 return Err(BleError::msg(format!(
-                    "Unrecognized fixture model for \"{}\"; only 200x/200x S and 150c are supported",
+                    "Unrecognized fixture model for \"{}\"; only 200x/200x S, 150c and Ray 120c are supported",
                     light.name
                 )));
             };

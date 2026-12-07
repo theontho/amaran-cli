@@ -959,6 +959,48 @@ pub enum MeshCommand {
     },
     /// Read live composition, app bindings, subscriptions and key-refresh phase
     Inspect(StdOnly),
+    /// Provision a new fixture directly over Bluetooth (stop any daemon using this
+    /// adapter first) and copy a template fixture's AppKey bindings and groups
+    Provision {
+        /// Device UUID from `ble mesh discover` (hex, or a unique prefix)
+        #[arg(long)]
+        uuid: String,
+        /// Fixture key for mesh.json
+        #[arg(long)]
+        key: String,
+        /// Display name
+        #[arg(long)]
+        name: String,
+        /// Fixture model: 200x, 200x-s, 150c or ray-120c
+        #[arg(long)]
+        model: String,
+        /// Existing fixture whose bindings and subscriptions are copied
+        #[arg(long)]
+        template: String,
+        /// Primary unicast address (default: next free)
+        #[arg(long)]
+        address: Option<u16>,
+        /// Bluetooth address to record in mesh.json
+        #[arg(long, default_value = "")]
+        mac: String,
+        /// Comma-separated group addresses (hex) to subscribe instead of the template's
+        #[arg(long)]
+        groups: Option<String>,
+        /// BLE state directory holding mesh.json and sequence.json
+        #[arg(long)]
+        dir: Option<String>,
+        #[arg(long)]
+        debug: bool,
+    },
+    /// Read a fixture's AppKey bindings and subscriptions directly over Bluetooth
+    Template {
+        key: String,
+        /// BLE state directory holding mesh.json and sequence.json
+        #[arg(long)]
+        dir: Option<String>,
+        #[arg(long)]
+        debug: bool,
+    },
 }
 
 #[derive(Args, Debug, Clone)]

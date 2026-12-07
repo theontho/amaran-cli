@@ -180,6 +180,11 @@ impl MeshTransport {
         &self.inner.crypto
     }
 
+    /// The IV index from the last authenticated secure network beacon.
+    pub fn iv_index(&self) -> Option<u32> {
+        self.inner.state.lock().unwrap().iv
+    }
+
     /// The adapter this transport uses (for daemon-level recovery).
     pub fn adapter(&self) -> Arc<dyn BleAdapter> {
         self.inner.adapter.clone()
@@ -654,13 +659,42 @@ impl Inner {
             BleError::msg("Device Key is unavailable; import matching Desktop keys first")
         })?;
         let sequence = self.take_sequence()?;
-        let payload = self
-            .crypto
-            .device_access(&key, request, sequence, source, address, iv)?;
+        let pdus = if request.len() > 11 {
+            // Segmented device-key message (e.g. Config AppKey Add): every
+            // segment carries its own network sequence; the first is SeqAuth.
+            let device_key = amaran_mesh::util::decode_hex_key(&key)
+                .ok_or_else(|| BleError::msg("Invalid Device Key"))?;
+            let segments = amaran_mesh::provision::segment_device_access(
+                &device_key,
+                request,
+                sequence,
+                source,
+                address,
+                iv,
+            )?;
+            let mut pdus = Vec::with_capacity(segments.len());
+            for (index, segment) in segments.into_iter().enumerate() {
+                let sequence = if index == 0 {
+                    sequence
+                } else {
+                    self.take_sequence()?
+                };
+                pdus.push((sequence, segment));
+            }
+            pdus
+        } else {
+            vec![(
+                sequence,
+                self.crypto
+                    .device_access(&key, request, sequence, source, address, iv)?,
+            )]
+        };
         let events = self.events.subscribe();
         let until = tokio::time::Instant::now() + Duration::from_millis(5000);
-        self.send_network(address, &payload, false, false, Some(sequence))
-            .await?;
+        for (sequence, payload) in pdus {
+            self.send_network(address, &payload, false, false, Some(sequence))
+                .await?;
+        }
         let debug = self.debug;
         self.wait(events, until, "access", |event| {
             Ok(match event {

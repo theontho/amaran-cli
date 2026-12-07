@@ -24,6 +24,8 @@ pub enum LightModel {
     Amaran200xS,
     #[serde(rename = "150c")]
     Amaran150c,
+    #[serde(rename = "ray-120c")]
+    AmaranRay120c,
 }
 
 impl LightModel {
@@ -32,7 +34,13 @@ impl LightModel {
             LightModel::Amaran200x => "200x",
             LightModel::Amaran200xS => "200x-s",
             LightModel::Amaran150c => "150c",
+            LightModel::AmaranRay120c => "ray-120c",
         }
+    }
+
+    /// Full-colour fixtures (HSI, G/M and colour effects).
+    pub fn is_color(self) -> bool {
+        matches!(self, LightModel::Amaran150c | LightModel::AmaranRay120c)
     }
 }
 
