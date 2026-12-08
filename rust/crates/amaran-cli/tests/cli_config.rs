@@ -418,6 +418,8 @@ fn later_phase_commands_fail_clearly() {
 
 #[test]
 fn live_capture_stays_with_the_cli() {
+    // Never the default port, where a real daemon may be running.
+    const UNREACHABLE: &str = "http://127.0.0.1:1";
     let cli = Cli::new();
     for args in [
         vec!["ble", "microphone", "--background"],
@@ -431,6 +433,8 @@ fn live_capture_stays_with_the_cli() {
             "--background",
         ],
     ] {
+        let mut args = args;
+        args.extend(["--url", UNREACHABLE]);
         let run = cli.run(&args);
         assert_eq!(run.status, 1, "{args:?}");
         assert!(
@@ -442,7 +446,7 @@ fn live_capture_stays_with_the_cli() {
         );
     }
     // The device index is validated before anything is started.
-    let run = cli.run(&["ble", "microphone", "65"]);
+    let run = cli.run(&["ble", "microphone", "65", "--url", UNREACHABLE]);
     assert_eq!(run.status, 1);
     assert!(!run.stderr.is_empty());
     // So is the camera crop: starting a job would replace programs already
@@ -456,6 +460,8 @@ fn live_capture_stays_with_the_cli() {
         "0",
         "--region",
         "1270,0,20,20",
+        "--url",
+        UNREACHABLE,
     ]);
     assert_eq!(run.status, 1);
     assert!(
@@ -468,7 +474,13 @@ fn live_capture_stays_with_the_cli() {
     // A timeline with `"source": null` has no media source; it goes to the daemon.
     let timeline = cli.dir.path().join("timeline.json");
     std::fs::write(&timeline, r#"{"cues":[],"source":null}"#).unwrap();
-    let run = cli.run(&["ble", "program", timeline.to_str().unwrap()]);
+    let run = cli.run(&[
+        "ble",
+        "program",
+        timeline.to_str().unwrap(),
+        "--url",
+        UNREACHABLE,
+    ]);
     assert_eq!(run.status, 1);
     assert!(run.stderr.contains("Unable to reach"), "{}", run.stderr);
 }
