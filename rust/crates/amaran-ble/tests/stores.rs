@@ -230,6 +230,10 @@ fn lux_calibration_parses_from_app_config_shapes() {
         Some(6520.0)
     );
     assert_eq!(
+        full_output_lux(lux.for_model("ray-120c"), 6500.0),
+        Some(6370.0)
+    );
+    assert_eq!(
         lux.for_model("unknown"),
         Some(&LuxCalibration::Fixed(JsNumber(9000.0)))
     );

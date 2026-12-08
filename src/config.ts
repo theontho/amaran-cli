@@ -26,12 +26,12 @@ export type MaxLuxCalibration = z.infer<typeof MaxLuxCalibrationSchema>;
 
 /**
  * Built-in full-output lux at 1 m per fixture model, from the manufacturer's
- * bare-head ("no accessory") photometrics; the 150c curve also covers its
+ * bare-head ("no accessory") photometrics (see docs/PHOTOMETRICS.md); the 150c curve also covers its
  * calibrated simulated range. `maxLuxByModel` in config.json overrides these,
  * and they take precedence over the model-agnostic `maxLux`.
  */
 export const DEFAULT_MAX_LUX_BY_MODEL: Readonly<Record<'200x' | '200x-s' | '150c' | 'ray-120c', MaxLuxCalibration>> = {
-  '200x': { '2700': 4650, '5600': 6700, '6500': 5950 },
+  '200x': { '2700': 4650, '3200': 5650, '4300': 5670, '5600': 6700, '6500': 5950 },
   '200x-s': { '2700': 4930, '3200': 5630, '4300': 5980, '5600': 6400, '6500': 6060 },
   '150c': {
     '1000': 1730,
@@ -51,7 +51,7 @@ export const DEFAULT_MAX_LUX_BY_MODEL: Readonly<Record<'200x' | '200x-s' | '150c
     '16000': 4570,
     '20000': 4360,
   },
-  'ray-120c': { '2300': 4770, '3200': 6850, '5600': 6520, '10000': 5830 },
+  'ray-120c': { '2300': 4770, '3200': 6850, '4300': 6770, '5600': 6520, '6500': 6370, '10000': 5830 },
 };
 
 export const ConfigSchema = z

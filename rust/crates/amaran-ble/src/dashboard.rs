@@ -70,7 +70,8 @@ impl LuxSettings {
 }
 
 /// Built-in full-output lux at 1 m per fixture model, from the manufacturer's
-/// bare-head ("no accessory") photometrics; the 150c curve also covers its
+/// bare-head ("no accessory") photometrics (see `docs/PHOTOMETRICS.md`); the
+/// 150c curve also covers its
 /// calibrated simulated range. Keep in step with `DEFAULT_MAX_LUX_BY_MODEL`
 /// in `src/config.ts`.
 pub fn default_lux_by_model() -> &'static IndexMap<String, LuxCalibration> {
@@ -88,7 +89,13 @@ pub fn default_lux_by_model() -> &'static IndexMap<String, LuxCalibration> {
         IndexMap::from([
             (
                 "200x".to_owned(),
-                table(&[(2700, 4650.0), (5600, 6700.0), (6500, 5950.0)]),
+                table(&[
+                    (2700, 4650.0),
+                    (3200, 5650.0),
+                    (4300, 5670.0),
+                    (5600, 6700.0),
+                    (6500, 5950.0),
+                ]),
             ),
             (
                 "200x-s".to_owned(),
@@ -126,7 +133,9 @@ pub fn default_lux_by_model() -> &'static IndexMap<String, LuxCalibration> {
                 table(&[
                     (2300, 4770.0),
                     (3200, 6850.0),
+                    (4300, 6770.0),
                     (5600, 6520.0),
+                    (6500, 6370.0),
                     (10000, 5830.0),
                 ]),
             ),
