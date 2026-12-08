@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Rust port**: The Rust daemon now imports the Amaran Desktop library (`ble import-desktop`): quickshots, workspaces, groups and effect presets, with the same preview, `--apply`, `--replace`, `--allow-partial` and `--prefix` behaviour as the TypeScript daemon. Its `/health` now reports `desktopImport`. Golden vectors from the TypeScript importer check the output.
+
 - **Ray 120c night colours**: Simulated CCT below the Ray 120c's native 2300K now uses its own camera-matched HSI table, so night mode reaches the same deep orange as the 150c instead of a pale peach. Other fixtures keep the existing table.
 
 ## [1.13.0] - 2026-12-07
