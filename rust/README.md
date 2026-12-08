@@ -130,9 +130,12 @@ Ported:
 - the Amaran Desktop (WebSocket) backend (`--backend desktop`, `websocket` or
   `backend: "desktop"` in the config) for every command the Node.js CLI supports
   on it, including autostart and rediscovery after a failed connection, plus
-  `desktop discover` and `desktop firmware update`. Commands that need the
-  daemon fail with `This operation requires --backend ble`, as in the Node.js
-  CLI;
+  `desktop discover` and `desktop firmware update`. `wss:` and `https:` URLs
+  use TLS with the system's root certificates. Commands that need the daemon
+  fail with `This operation requires --backend ble`, as in the Node.js CLI.
+  Unlike the Node.js CLI, a command Amaran Desktop never acknowledges (within
+  5 s for all-light commands, or because the connection closed) fails with a
+  non-zero exit instead of being reported as done;
 - `config`;
 - the circadian commands (`auto-cct`, `schedule`, the service and weather commands);
 - the full BLE daemon (`ble serve`), including the in-daemon circadian

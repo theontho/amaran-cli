@@ -12,7 +12,7 @@ mod mock_light_server;
 use std::path::PathBuf;
 
 use common::{Cli, Run};
-use mock_light_server::{LIGHT_1, LIGHT_2, MockLightServer};
+use mock_light_server::{CLOSE, LIGHT_1, LIGHT_2, MockLightServer, NO_REPLY};
 use serde_json::{Value, json};
 
 struct Desktop {
@@ -539,6 +539,19 @@ fn reports_connection_failures_without_autostart() {
         refused.stderr,
         "WebSocket connection failed to 127.0.0.1:1\nWebSocket connection failed to 127.0.0.1:1\nError: WebSocket connection failed: connect ECONNREFUSED 127.0.0.1:1\n"
     );
+
+    // TLS URLs are accepted (`https:` as an alias of `wss:`), as in the Node.js backend.
+    for url in ["wss://127.0.0.1:1", "https://127.0.0.1:1"] {
+        let run = desktop.raw(&["list", "--backend", "desktop", "--url", url]);
+        assert_eq!(run.status, 1);
+        assert!(
+            run.stderr.ends_with(
+                "Error: WebSocket connection failed: connect ECONNREFUSED 127.0.0.1:1\n"
+            ),
+            "{url}: {}",
+            run.stderr
+        );
+    }
 }
 
 #[test]
@@ -596,4 +609,70 @@ fn discovers_when_no_url_is_known_and_after_a_failed_connection() {
     assert!(stale.stdout.starts_with(&saved), "{}", stale.stdout);
     assert!(stale.stdout.ends_with("2. Test Light 2 (400J5-F2C009)\n"));
     assert_eq!(desktop.cli.read_config()["wsUrl"], Value::String(url));
+}
+
+/// A server that answers `kind` for `node` with `reply` ([`NO_REPLY`] or [`CLOSE`]).
+fn withholding_server(
+    kind: &'static str,
+    node: &'static str,
+    reply: &'static str,
+) -> MockLightServer {
+    MockLightServer::with_override(move |command| {
+        (command["type"] == kind && command["node_id"] == node).then(|| json!(reply))
+    })
+}
+
+#[test]
+fn fails_all_light_commands_that_are_never_acknowledged() {
+    let desktop = Desktop::new();
+    let server = withholding_server("set_sleep", LIGHT_2, NO_REPLY);
+    let off = desktop.run(&server, &["off", "all"]);
+    assert_eq!(off.status, 1, "{}", off.output());
+    assert_eq!(
+        off.stdout,
+        "  Turning off Test Light 1 (400J5-F2C008)\n  Turning off Test Light 2 (400J5-F2C009)\n"
+    );
+    assert_eq!(
+        off.stderr,
+        "✗ Failed to turn off light: Timed out waiting for a reply from Amaran Desktop\n"
+    );
+    assert_eq!(server.state(LIGHT_1)["sleep"], true);
+
+    let server = withholding_server("set_system_effect", LIGHT_2, NO_REPLY);
+    let effect = desktop.run(&server, &["effect", "set", "all", "lightning"]);
+    assert_eq!(effect.status, 1, "{}", effect.output());
+    // `LightController` resolved on the first reply and printed success.
+    assert!(!effect.stdout.contains("set on all"), "{}", effect.stdout);
+    assert_eq!(
+        effect.stderr,
+        "✗ Failed to set lightning: Timed out waiting for a reply from Amaran Desktop\nError: Timed out waiting for a reply from Amaran Desktop\n"
+    );
+}
+
+#[test]
+fn fails_pending_and_later_commands_when_desktop_disconnects() {
+    let desktop = Desktop::new();
+    let server = withholding_server("set_sleep", LIGHT_2, CLOSE);
+    let off = desktop.run(&server, &["off", "all"]);
+    assert_eq!(off.status, 1, "{}", off.output());
+    assert_eq!(
+        off.stdout,
+        "  Turning off Test Light 1 (400J5-F2C008)\n  Turning off Test Light 2 (400J5-F2C009)\n"
+    );
+    assert_eq!(
+        off.stderr,
+        "✗ Failed to turn off light: Disconnected from WebSocket server\nWebSocket is not open or already closed\n"
+    );
+
+    // The connection closes on the first light, so the second light's command is sent after it.
+    let server = withholding_server("set_system_effect", LIGHT_1, CLOSE);
+    let effect = desktop.run(&server, &["effect", "set", "all", "lightning"]);
+    assert_eq!(effect.status, 1, "{}", effect.output());
+    assert!(!effect.stdout.contains("set on all"), "{}", effect.stdout);
+    assert_eq!(
+        effect.stderr,
+        "✗ Failed to set lightning: Disconnected from WebSocket server\nWebSocket is not open or already closed\nError: Disconnected from WebSocket server\n"
+    );
+    let sent: Vec<Value> = server.writes();
+    assert_eq!(sent.len(), 1, "{sent:?}");
 }

@@ -15,7 +15,13 @@ pub const LIGHT_1: &str = "400J5-F2C008";
 pub const LIGHT_2: &str = "400J5-F2C009";
 
 /// Replaces the reply to a command (for example with a `code: 1` error) when it returns `Some`.
+/// [`NO_REPLY`] and [`CLOSE`] make the server ignore the command or close the connection.
 type Override = dyn Fn(&Value) -> Option<Value> + Send + Sync;
+
+/// An override reply that leaves the command unanswered.
+pub const NO_REPLY: &str = "__no_reply__";
+/// An override reply that closes the connection instead of answering.
+pub const CLOSE: &str = "__close__";
 
 #[derive(Default)]
 struct Shared {
@@ -123,6 +129,15 @@ fn serve(stream: TcpStream, shared: &Mutex<Shared>, hook: &Override) {
         };
         let command: Value = serde_json::from_str(&text).expect("command is JSON");
         let response = hook(&command).unwrap_or_else(|| handle(shared, &command));
+        if response == NO_REPLY || response == CLOSE {
+            shared.lock().unwrap().commands.push(command);
+            if response == CLOSE {
+                let _ = socket.close(None);
+                while socket.read().is_ok() {}
+                break;
+            }
+            continue;
+        }
         if socket.send(Message::text(response.to_string())).is_err() {
             break;
         }

@@ -4,6 +4,10 @@
 //! Like the TypeScript `LightController`, a connection keeps a map of callbacks keyed by
 //! `<type>_<node_id>` (or `<type>`), answers them in FIFO order as responses arrive, and runs the
 //! same background initialisation chain (device list, scene list, node configs).
+//!
+//! Unlike `LightController`, a command is never left unanswered: callbacks still pending when
+//! the wait for replies times out, when the connection closes, or that are sent after it closed,
+//! fail with [`TIMED_OUT`] or [`DISCONNECTED`].
 
 pub mod autostart;
 pub mod discovery;
@@ -36,6 +40,10 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_WS_URL: &str = "ws://localhost:60124";
 /// `requireBleController`'s error.
 pub const REQUIRES_BLE: &str = "This operation requires --backend ble";
+/// The failure of a command whose reply never arrived before the connection closed.
+pub const DISCONNECTED: &str = "Disconnected from WebSocket server";
+/// The failure of a command still unanswered when the wait for outstanding replies ends.
+pub const TIMED_OUT: &str = "Timed out waiting for a reply from Amaran Desktop";
 
 /// A server reply as seen by a `CommandCallback`: `(success, message, data)`.
 #[derive(Debug, Clone)]
@@ -66,7 +74,9 @@ pub type AllCallback = Arc<dyn Fn(CmdResult) + Send + Sync>;
 #[derive(Default)]
 struct State {
     open: bool,
-    callbacks: HashMap<String, VecDeque<Callback>>,
+    /// Pending callbacks per key, each tagged with its send order.
+    callbacks: HashMap<String, VecDeque<(u64, Callback)>>,
+    sent: u64,
     device_list: Vec<Value>,
     node_configs: HashMap<String, Value>,
 }
@@ -145,6 +155,14 @@ fn href(url: &str) -> String {
     }
 }
 
+fn failure(message: &str) -> Reply {
+    Reply {
+        success: false,
+        message: Some(json!(message)),
+        data: None,
+    }
+}
+
 impl Inner {
     fn log(&self, message: &str) {
         if self.debug {
@@ -164,6 +182,10 @@ impl Inner {
         if !state.open {
             drop(state);
             self.log(&format!("Queued command (socket not open yet): {kind}"));
+            // `LightController` queues it for a reconnect that never comes; fail it instead.
+            if let Some(callback) = callback {
+                callback(failure(DISCONNECTED));
+            }
             return;
         }
         let mut command = Map::new();
@@ -178,25 +200,57 @@ impl Inner {
             command.insert("args".into(), args);
         }
         command.insert("request".into(), json!({ "type": kind }));
+        let key = node_id.map_or_else(|| kind.to_string(), |n| format!("{kind}_{n}"));
+        let seq = state.sent;
+        state.sent += 1;
         if let Some(callback) = callback {
-            let key = node_id.map_or_else(|| kind.to_string(), |n| format!("{kind}_{n}"));
-            state.callbacks.entry(key).or_default().push_back(callback);
+            state
+                .callbacks
+                .entry(key.clone())
+                .or_default()
+                .push_back((seq, callback));
         }
         drop(state);
-        let _ = self
-            .tx
-            .send(Message::Text(Value::Object(command).to_string().into()));
+        let text = Message::Text(Value::Object(command).to_string().into());
+        if self.tx.send(text).is_err() {
+            // The writer has stopped, so no reply can come.
+            if let Some(callback) = self.remove_callback(&key, seq) {
+                callback(failure(DISCONNECTED));
+            }
+            return;
+        }
         self.log(&format!("Sent command: {kind}"));
     }
 
     fn pop_callback(&self, key: &str) -> Option<Callback> {
         let mut state = self.state.lock().unwrap();
         let queue = state.callbacks.get_mut(key)?;
-        let callback = queue.pop_front();
+        let callback = queue.pop_front().map(|(_, callback)| callback);
         if queue.is_empty() {
             state.callbacks.remove(key);
         }
         callback
+    }
+
+    fn remove_callback(&self, key: &str, seq: u64) -> Option<Callback> {
+        let mut state = self.state.lock().unwrap();
+        let queue = state.callbacks.get_mut(key)?;
+        let index = queue.iter().position(|(s, _)| *s == seq)?;
+        let callback = queue.remove(index).map(|(_, callback)| callback);
+        if queue.is_empty() {
+            state.callbacks.remove(key);
+        }
+        callback
+    }
+
+    /// Fails every outstanding callback with `message`, in the order the commands were sent.
+    fn fail_pending(&self, message: &str) {
+        let callbacks = std::mem::take(&mut self.state.lock().unwrap().callbacks);
+        let mut callbacks: Vec<(u64, Callback)> = callbacks.into_values().flatten().collect();
+        callbacks.sort_by_key(|(seq, _)| *seq);
+        for (_, callback) in callbacks {
+            callback(failure(message));
+        }
     }
 
     fn has_callback(&self, key: &str) -> bool {
@@ -385,12 +439,14 @@ impl Inner {
         self.state.lock().unwrap().callbacks.len()
     }
 
-    /// `waitForPendingCommands`.
+    /// `waitForPendingCommands`, except that callbacks still pending at the timeout fail with
+    /// [`TIMED_OUT`] (`LightController` dropped them and reported success).
     async fn wait_for_pending(&self, timeout: Duration) {
         let start = Instant::now();
         while self.pending() != 0 && start.elapsed() < timeout {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        self.fail_pending(TIMED_OUT);
     }
 
     /// The `error` handlers of `LightController` and `connectWithUrl`, which both report.
@@ -453,23 +509,33 @@ fn websocket_url(url: &str) -> String {
     }
 }
 
-type Socket = tokio_tungstenite::WebSocketStream<TcpStream>;
+type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 
-/// Opens the WebSocket (TCP connect plus handshake), returning Node-style error messages.
+/// Opens the WebSocket (TCP connect, TLS for `wss:`, then the handshake), returning Node-style
+/// error messages. `wss:` verifies the server against the system's root certificates.
 pub async fn open_socket(url: &str) -> Result<Socket, String> {
     let request = websocket_url(url)
         .into_client_request()
         .map_err(|e| format!("Invalid URL: {url} ({e})"))?;
     let uri = request.uri().clone();
-    if uri.scheme_str() != Some("ws") {
-        return Err(format!(
-            "The URL's protocol must be one of \"ws:\", \"wss:\", \"http:\", or \"https:\" ({url})"
-        ));
-    }
+    let port = match uri.scheme_str() {
+        Some("ws") => 80,
+        Some("wss") => {
+            // The same ring provider as the HTTP clients (`ble_http.rs`).
+            #[allow(deprecated)]
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            443
+        }
+        _ => {
+            return Err(format!(
+                "The URL's protocol must be one of \"ws:\", \"wss:\", \"http:\", or \"https:\" ({url})"
+            ));
+        }
+    };
     let host = uri.host().unwrap_or("localhost").to_string();
-    let port = uri.port_u16().unwrap_or(80);
+    let port = uri.port_u16().unwrap_or(port);
     let stream = tcp_connect(&host, port).await?;
-    match tokio_tungstenite::client_async(request, stream).await {
+    match tokio_tungstenite::client_async_tls_with_config(request, stream, None, None).await {
         Ok((socket, _)) => Ok(socket),
         Err(tokio_tungstenite::tungstenite::Error::Http(response)) => Err(format!(
             "Unexpected server response: {}",
@@ -702,11 +768,8 @@ impl Desktop {
                     }
                 }
             }
-            {
-                let mut state = reader_inner.state.lock().unwrap();
-                state.open = false;
-                state.callbacks.clear();
-            }
+            reader_inner.state.lock().unwrap().open = false;
+            reader_inner.fail_pending(DISCONNECTED);
             reader_inner.log("Disconnected from WebSocket server");
         });
 
@@ -776,19 +839,17 @@ impl Desktop {
                 let _ = tx.send(reply);
             })),
         );
-        rx.await.unwrap_or(Reply {
-            success: false,
-            message: Some(json!("Disconnected from WebSocket server")),
-            data: None,
-        })
+        rx.await.unwrap_or_else(|_| failure(DISCONNECTED))
     }
 
     /// `applyToAllLights`, followed by the wait `disconnect()` does for outstanding callbacks.
-    pub async fn apply_to_all_lights(&self, op: &AllLights, callback: AllCallback) {
+    /// `callback` runs once per light, with a failure for a light that never answered. Returns
+    /// the number of lights the command went to.
+    pub async fn apply_to_all_lights(&self, op: &AllLights, callback: AllCallback) -> usize {
         let devices: Vec<Value> = self.inner.state.lock().unwrap().device_list.clone();
         if devices.is_empty() {
             self.inner.log("No devices found");
-            return;
+            return 0;
         }
         let lights: Vec<&Value> = devices
             .iter()
@@ -800,7 +861,7 @@ impl Desktop {
             .collect();
         if lights.is_empty() {
             self.inner.log("No light devices found");
-            return;
+            return 0;
         }
         let (name, suffix, kind, args) = op.describe();
         self.inner
@@ -826,6 +887,7 @@ impl Desktop {
             }
         }
         self.inner.wait_for_pending(PENDING_TIMEOUT).await;
+        lights.len()
     }
 
     /// `setSystemEffectForAllLights` awaited as one result: sends to every light, then reports
@@ -837,17 +899,21 @@ impl Desktop {
     ) -> CmdResult {
         let results: Arc<Mutex<Vec<CmdResult>>> = Arc::default();
         let sink = results.clone();
-        self.apply_to_all_lights(
-            &AllLights::SystemEffect {
-                name: name.to_string(),
-                intensity,
-            },
-            Arc::new(move |result| sink.lock().unwrap().push(result)),
-        )
-        .await;
+        let sent = self
+            .apply_to_all_lights(
+                &AllLights::SystemEffect {
+                    name: name.to_string(),
+                    intensity,
+                },
+                Arc::new(move |result| sink.lock().unwrap().push(result)),
+            )
+            .await;
         let results = std::mem::take(&mut *results.lock().unwrap());
         if let Some(error) = results.iter().find_map(|r| r.as_ref().err()) {
             return Err(error.clone());
+        }
+        if results.len() < sent {
+            return Err(TIMED_OUT.into());
         }
         results.into_iter().next().unwrap_or(Ok(None))
     }
