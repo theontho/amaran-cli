@@ -300,8 +300,12 @@ struct Inner {
     reach: Mutex<Reachability>,
 }
 
-/// How long a reply from any fixture proves that the current proxy relays.
-const PROXY_PROVEN_MS: i64 = 60_000;
+/// How long a reply from another fixture proves that the current proxy relays.
+/// Longer than the circadian cycle, since fixtures that are still powered may
+/// only be heard once a cycle while silent ones time out.
+const PROXY_PROVEN_MS: i64 = 300_000;
+/// Minimum gap between reconnects forced by a fixture's silence.
+const FORCED_GAP_MS: i64 = 60_000;
 /// Cooldown for a fixture that stopped answering: doubles per miss, capped.
 const SILENT_MIN_MS: i64 = 60_000;
 const SILENT_MAX_MS: i64 = 600_000;
@@ -352,7 +356,7 @@ impl Reachability {
     fn may_reconnect_for(&self, address: u16, now: i64) -> bool {
         if self
             .forced_at
-            .is_some_and(|forced| now - forced < PROXY_PROVEN_MS)
+            .is_some_and(|forced| now - forced < FORCED_GAP_MS)
         {
             return false;
         }

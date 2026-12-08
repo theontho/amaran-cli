@@ -33,8 +33,13 @@ import {
 } from './telink.js';
 import { interpolateState } from './transitions.js';
 
-/** How long a reply from any other fixture proves that the current proxy relays. */
-const PROXY_PROVEN_MS = 60_000;
+/**
+ * How long a reply from another fixture proves that the current proxy relays. Longer than the circadian cycle,
+ * since fixtures that are still powered may only be heard once a cycle while silent ones time out.
+ */
+const PROXY_PROVEN_MS = 300_000;
+/** Minimum gap between reconnects forced by a fixture's silence. */
+const FORCED_GAP_MS = 60_000;
 /** Cooldown for a fixture that stopped answering: doubles per miss after a cooldown ends, capped. */
 const SILENT_MIN_MS = 60_000;
 const SILENT_MAX_MS = 600_000;
@@ -1052,7 +1057,7 @@ export class VerifiedController {
   private mayReconnectFor(address: number): boolean {
     const now = performance.now();
     // At most once a minute, so the fixtures still powered get a chance to answer on the new connection.
-    if (this.forcedAt !== undefined && now - this.forcedAt < PROXY_PROVEN_MS) return false;
+    if (this.forcedAt !== undefined && now - this.forcedAt < FORCED_GAP_MS) return false;
     const proven = [...this.heardAt].some(([other, at]) => other !== address && now - at < PROXY_PROVEN_MS);
     const cooling = (this.silent.get(address)?.until ?? 0) > now;
     return !proven && !cooling;
