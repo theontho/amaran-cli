@@ -80,6 +80,8 @@ struct State {
     input: Option<u64>,
     without_response: bool,
     iv: Option<u32>,
+    /// The IV index from the most recent authenticated beacon on any connection.
+    last_iv: Option<u32>,
     assembler: ProxyAssembler,
     segments: HashMap<String, Segments>,
     received: HashMap<u16, (u32, u32)>,
@@ -154,6 +156,7 @@ impl MeshTransport {
                     input: None,
                     without_response: true,
                     iv: None,
+                    last_iv: None,
                     assembler: ProxyAssembler::new(),
                     segments: HashMap::new(),
                     received: HashMap::new(),
@@ -481,10 +484,30 @@ impl Inner {
                 old.abort();
             }
         }
-        self.wait(beacon_events, beacon_until, "beacon", |event| {
-            Ok(matches!(event, Event::Beacon).then_some(()))
-        })
-        .await?;
+        let beacon = self
+            .wait(beacon_events, beacon_until, "beacon", |event| {
+                Ok(matches!(event, Event::Beacon).then_some(()))
+            })
+            .await;
+        if let Err(error) = beacon {
+            // Some proxies (the Ray 120c) skip the beacon on a quick reconnect. An
+            // IV index authenticated earlier in this run is still valid unless the
+            // mesh has since updated it, which then shows up as access timeouts.
+            let mut st = self.state.lock().unwrap();
+            match (
+                error.to_string().ends_with("response timed out"),
+                st.last_iv,
+            ) {
+                (true, Some(iv)) => {
+                    st.iv = Some(iv);
+                    drop(st);
+                    eprintln!(
+                        "No beacon from proxy; continuing with IV {iv} from an earlier beacon"
+                    );
+                }
+                _ => return Err(error),
+            }
+        }
         sleep(500, None).await?;
         self.configure_filter(&[0, 0], 0).await?;
         let mut addresses = vec![1u8];
@@ -731,6 +754,7 @@ impl Inner {
         if pdu.kind == 1 {
             let iv = self.crypto.read_beacon(&pdu.data)?;
             st.iv = Some(iv);
+            st.last_iv = Some(iv);
             drop(st);
             self.emit(Event::Beacon);
             return Ok(());

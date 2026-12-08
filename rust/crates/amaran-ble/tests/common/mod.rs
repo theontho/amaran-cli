@@ -327,6 +327,10 @@ pub struct FakeLink {
     pub fail_reads_after_send: AtomicBool,
     /// Blocks state reads until notified (for coalescing tests).
     pub read_gate: Mutex<Option<watch::Receiver<bool>>>,
+    /// Fixtures that never answer (switched off at the wall).
+    pub silent: Mutex<std::collections::HashSet<u16>>,
+    /// Addresses of state reads, in order.
+    pub read_order: Mutex<Vec<u16>>,
 }
 
 pub type ConfigResponder = Box<dyn FnMut(u16, &[u8]) -> Result<Vec<u8>> + Send>;
@@ -353,6 +357,8 @@ impl FakeLink {
             drop_sends: AtomicUsize::new(0),
             fail_reads_after_send: AtomicBool::new(false),
             read_gate: Mutex::new(None),
+            silent: Mutex::new(std::collections::HashSet::new()),
+            read_order: Mutex::new(Vec::new()),
         })
     }
 
@@ -417,11 +423,12 @@ impl MeshLink for FakeLink {
     }
     async fn read_state(&self, address: u16) -> Result<FixtureState> {
         self.state_reads.fetch_add(1, Ordering::SeqCst);
+        self.read_order.lock().unwrap().push(address);
         let gate = self.read_gate.lock().unwrap().clone();
         if let Some(mut gate) = gate {
             let _ = gate.wait_for(|open| *open).await;
         }
-        if Self::take(&self.fail_state_reads) {
+        if Self::take(&self.fail_state_reads) || self.silent.lock().unwrap().contains(&address) {
             return Err(BleError::msg("BLE access response timed out"));
         }
         if !self.fixtures.states.lock().unwrap().contains_key(&address) {
@@ -515,6 +522,8 @@ pub struct FakePeripheral {
     pub writes: Mutex<Vec<Vec<u8>>>,
     /// The next write blocks until this receiver sees `true`.
     pub write_gate: Mutex<Option<watch::Receiver<bool>>>,
+    /// Skip the secure network beacon on connect (as the Ray 120c does on quick reconnects).
+    pub skip_beacon: AtomicBool,
     /// Device-key configuration responder (replies may need segmentation).
     pub configuration: Mutex<Option<ConfigResponder>>,
     /// Segment acknowledgements received.
@@ -542,6 +551,7 @@ impl FakePeripheral {
             disconnects: AtomicUsize::new(0),
             writes: Mutex::new(Vec::new()),
             write_gate: Mutex::new(None),
+            skip_beacon: AtomicBool::new(false),
             configuration: Mutex::new(None),
             acks: AtomicUsize::new(0),
         })
@@ -768,7 +778,9 @@ impl BlePeripheral for FakePeripheral {
     async fn subscribe(&self) -> Result<mpsc::UnboundedReceiver<Vec<u8>>> {
         let (tx, rx) = mpsc::unbounded_channel();
         *self.notify.lock().unwrap() = Some(tx);
-        self.emit(1, &beacon(&self.config.net_key, 0));
+        if !self.skip_beacon.load(Ordering::SeqCst) {
+            self.emit(1, &beacon(&self.config.net_key, 0));
+        }
         Ok(rx)
     }
     async fn write(&self, data: &[u8], _without_response: bool) -> Result<()> {

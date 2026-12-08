@@ -81,6 +81,8 @@ export class MeshTransport {
   private input?: Characteristic;
   private output?: Characteristic;
   private iv?: number;
+  /** The IV index from the most recent authenticated beacon on any connection. */
+  private lastIv?: number;
   private assembler = new ProxyAssembler();
   private readonly events = new EventEmitter();
   private readonly segments = new Map<string, Segments>();
@@ -271,7 +273,14 @@ export class MeshTransport {
       this.iv = undefined;
       this.assembler = new ProxyAssembler();
       this.output.on('data', this.notify);
-      const beacon = this.wait<number>('beacon', () => true, 8000);
+      const beacon = this.wait<number>('beacon', () => true, 8000).catch((error: Error) => {
+        // Some proxies (the Ray 120c) skip the beacon on a quick reconnect. An IV index authenticated earlier in
+        // this run is still valid unless the mesh has since updated it, which then shows up as access timeouts.
+        if (!error.message.endsWith('response timed out') || this.lastIv === undefined) throw error;
+        this.iv = this.lastIv;
+        console.error(`No beacon from proxy; continuing with IV ${this.lastIv} from an earlier beacon`);
+        return this.lastIv;
+      });
       await Promise.all([beacon, deadline(this.output.subscribeAsync(), 5000, 'BLE subscribe')]);
       await delay(500);
       await this.configureFilter(Buffer.from([0, 0]), 0);
@@ -406,6 +415,7 @@ export class MeshTransport {
       if (!pdu) return;
       if (pdu.type === 1) {
         this.iv = this.crypto.readBeacon(pdu.data);
+        this.lastIv = this.iv;
         this.events.emit('beacon', this.iv);
         return;
       }

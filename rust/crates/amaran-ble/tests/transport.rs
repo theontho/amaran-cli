@@ -242,6 +242,24 @@ async fn remote_disconnects_mark_the_link_not_ready() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn reconnects_without_a_beacon_using_the_iv_from_an_earlier_one() {
+    let rig = Rig::new(transport_config());
+    let proxy = rig.proxy("proxy");
+    // The first connection has no earlier beacon to fall back on.
+    proxy.skip_beacon.store(true, Ordering::SeqCst);
+    assert_err(rig.link.connect().await, "beacon response timed out");
+    proxy.skip_beacon.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(6)).await; // past the offline backoff
+    rig.link.connect().await.unwrap();
+    rig.link.disconnect().await;
+    // A quick reconnect without a beacon keeps the authenticated IV index.
+    proxy.skip_beacon.store(true, Ordering::SeqCst);
+    rig.link.connect().await.unwrap();
+    assert_eq!(rig.link.iv_index(), Some(0));
+    assert!(rig.link.read_state(6).await.unwrap().sleep);
+}
+
+#[tokio::test(start_paused = true)]
 async fn exchanges_authenticated_telink_traffic_with_the_fixture() {
     let rig = Rig::new(transport_config());
     rig.proxy("proxy");

@@ -1075,6 +1075,168 @@ async fn retries_the_current_proxy_before_reconnecting_after_failed_state_reads(
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_silent_fixture_does_not_tear_down_a_proxy_that_relays_for_others() {
+    let link = FakeLink::new(&config());
+    let control = controller(&link, None);
+    // The back light answers through the current proxy.
+    control
+        .execute("back", "state", Args::new(), None)
+        .await
+        .unwrap();
+    // A command whose readback stops answering after the send gives up after
+    // two attempts on the same proxy instead of reconnecting.
+    link.fail_reads_after_send.store(true, Ordering::SeqCst);
+    fails(
+        control.execute("desk", "on", Args::new(), None).await,
+        "Unable to verify 200x desk",
+    );
+    assert_eq!(link.sent_kinds().len(), 2);
+    assert_eq!(link.disconnects.load(Ordering::SeqCst), 0);
+    link.fail_reads_after_send.store(false, Ordering::SeqCst);
+    link.fail_state_reads.store(0, Ordering::SeqCst);
+    // The desk is switched off at the wall: reads fail without reconnecting.
+    link.silent.lock().unwrap().insert(6);
+    fails(
+        control.execute("desk", "state", Args::new(), None).await,
+        "timed out",
+    );
+    assert_eq!(link.disconnects.load(Ordering::SeqCst), 0);
+    assert_eq!(link.connects.load(Ordering::SeqCst), 0);
+    // The back light is still controllable through the same connection.
+    control
+        .execute("back", "on", Args::new(), None)
+        .await
+        .unwrap();
+    // Once the desk has power again it answers and is no longer treated as silent.
+    link.silent.lock().unwrap().clear();
+    control
+        .execute("desk", "state", Args::new(), None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn snapshots_read_fixtures_that_answered_first_and_keep_the_requested_order() {
+    let link = FakeLink::new(&config());
+    let control = controller(&link, None);
+    control
+        .execute("back", "state", Args::new(), None)
+        .await
+        .unwrap();
+    link.read_order.lock().unwrap().clear();
+    let keys = vec!["desk".to_string(), "back".to_string()];
+    let states = control
+        .snapshot(Some(keys.clone()), false, None)
+        .await
+        .unwrap();
+    assert_eq!(*link.read_order.lock().unwrap(), [10, 6]);
+    assert_eq!(states.keys().cloned().collect::<Vec<_>>(), keys);
+    // A silent desk is read last, after the back light proves the proxy, and
+    // its failure does not replace the connection.
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    control
+        .execute("back", "state", Args::new(), None)
+        .await
+        .unwrap();
+    link.silent.lock().unwrap().insert(6);
+    link.read_order.lock().unwrap().clear();
+    fails(control.snapshot(Some(keys), false, None).await, "timed out");
+    assert_eq!(link.read_order.lock().unwrap().first(), Some(&10));
+    assert_eq!(link.disconnects.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cooling_fixture_gets_a_single_read_attempt() {
+    let link = FakeLink::new(&config());
+    let control = controller(&link, None);
+    control
+        .execute("back", "state", Args::new(), None)
+        .await
+        .unwrap();
+    link.silent.lock().unwrap().insert(6);
+    fails(
+        control.execute("desk", "state", Args::new(), None).await,
+        "timed out",
+    );
+    let reads = link.state_reads.load(Ordering::SeqCst);
+    fails(
+        control.execute("desk", "state", Args::new(), None).await,
+        "timed out",
+    );
+    assert_eq!(link.state_reads.load(Ordering::SeqCst), reads + 1);
+    // Once it answers again it is read normally.
+    link.silent.lock().unwrap().clear();
+    control
+        .execute("desk", "state", Args::new(), None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn replies_through_an_earlier_connection_do_not_vouch_for_a_new_one() {
+    let link = FakeLink::new(&config());
+    let control = controller(&link, None);
+    control
+        .execute("back", "state", Args::new(), None)
+        .await
+        .unwrap();
+    // The proxy drops; the controller connects a new one, through which the desk is silent.
+    link.ready.store(false, Ordering::SeqCst);
+    link.silent.lock().unwrap().insert(6);
+    fails(
+        control.execute("desk", "state", Args::new(), None).await,
+        "timed out",
+    );
+    assert_eq!(link.connects.load(Ordering::SeqCst), 2);
+    assert_eq!(link.disconnects.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_fixture_forces_at_most_one_reconnect_per_cooldown() {
+    let link = FakeLink::new(&config());
+    let control = controller(&link, None);
+    // Nothing has answered yet, so the first failure may be the proxy: reconnect once.
+    link.silent.lock().unwrap().insert(6);
+    fails(
+        control.execute("desk", "state", Args::new(), None).await,
+        "timed out",
+    );
+    assert_eq!(link.disconnects.load(Ordering::SeqCst), 1);
+    // Within the cooldown the desk is read on the current proxy only.
+    for _ in 0..3 {
+        fails(
+            control.execute("desk", "state", Args::new(), None).await,
+            "timed out",
+        );
+    }
+    assert_eq!(link.disconnects.load(Ordering::SeqCst), 1);
+    // After the cooldown, with no other fixture heard, a reconnect is allowed again.
+    tokio::time::advance(std::time::Duration::from_secs(61)).await;
+    fails(
+        control.execute("desk", "state", Args::new(), None).await,
+        "timed out",
+    );
+    assert_eq!(link.disconnects.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn silent_fixtures_force_at_most_one_reconnect_a_minute_between_them() {
+    let link = FakeLink::new(&config());
+    let control = controller(&link, None);
+    // Both fixtures are silent and nothing has answered yet.
+    link.silent.lock().unwrap().extend([6, 10]);
+    fails(
+        control.execute("desk", "state", Args::new(), None).await,
+        "timed out",
+    );
+    fails(
+        control.execute("back", "state", Args::new(), None).await,
+        "timed out",
+    );
+    assert_eq!(link.disconnects.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn never_reports_success_when_writes_do_not_change_the_fixture() {
     let link = FakeLink::new(&config());
     link.fixtures.frozen.store(true, Ordering::SeqCst);

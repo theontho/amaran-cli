@@ -33,6 +33,23 @@ import {
 } from './telink.js';
 import { interpolateState } from './transitions.js';
 
+/**
+ * How long a reply from another fixture proves that the current proxy relays. Longer than the circadian cycle,
+ * since fixtures that are still powered may only be heard once a cycle while silent ones time out.
+ */
+const PROXY_PROVEN_MS = 300_000;
+/** Minimum gap between reconnects forced by a fixture's silence. */
+const FORCED_GAP_MS = 60_000;
+/** Cooldown for a fixture that stopped answering: doubles per miss after a cooldown ends, capped. */
+const SILENT_MIN_MS = 60_000;
+const SILENT_MAX_MS = 120_000;
+
+/** `states` in the order of `lights` (reads may happen in another order). */
+function inOrder<T>(lights: { key: string }[], states: Record<string, T>): Record<string, T> {
+  const ordered: Record<string, T> = {};
+  for (const light of lights) if (light.key in states) ordered[light.key] = states[light.key];
+  return { ...ordered, ...states };
+}
 export interface MeshLink {
   readonly ready: boolean;
   readonly connectionStatus?: ConnectionStatus;
@@ -329,7 +346,7 @@ export class VerifiedController {
     const light = this.light(key);
     if (!this.link.readProductInfo) throw new Error('Product information readback is unavailable');
     const read = this.link.readProductInfo.bind(this.link);
-    return this.serialize(() => this.telemetryWithReconnect(() => read(light.address)));
+    return this.serialize(() => this.telemetryWithReconnect(light.address, () => read(light.address)));
   }
 
   private serialize<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -489,7 +506,7 @@ export class VerifiedController {
     const lights = keys.map((key) => this.light(key));
     return this.serialize(async () => {
       const result: Record<string, FixtureState> = {};
-      for (const light of lights) {
+      for (const light of this.byReach(lights)) {
         const state = await this.readWithReconnect(light.address, signal);
         if (!capabilities(light).gm_support) state.gm = undefined;
         if (includeFans) {
@@ -500,7 +517,7 @@ export class VerifiedController {
         }
         result[light.key] = state;
       }
-      return result;
+      return inOrder(lights, result);
     }, signal);
   }
 
@@ -773,11 +790,11 @@ export class VerifiedController {
     const speed = desired === undefined ? undefined : validateFanRpm(desired, rpm);
     return this.serialize(async () => {
       const states: Record<string, FanState> = {};
-      for (const light of lights) {
+      for (const light of desired === undefined ? this.byReach(lights) : lights) {
         states[light.key] = await this.readFanWithReconnect(light.address, signal);
         if (desired !== undefined) await this.validateFan(light, desired, states[light.key], speed, signal);
       }
-      if (desired === undefined) return states;
+      if (desired === undefined) return inOrder(lights, states);
       const applied: string[] = [];
       for (const light of lights) {
         try {
@@ -1017,48 +1034,127 @@ export class VerifiedController {
     return Object.entries(expected).every(([field, value]) => state[field as keyof FixtureState] === value);
   }
 
+  /** When each fixture last answered (monotonic ms). */
+  private readonly heardAt = new Map<number, number>();
+  /** Fixtures that stopped answering: cooldown end and consecutive misses. */
+  private readonly silent = new Map<number, { until: number; misses: number }>();
+  /** When a fixture's silence last replaced the proxy connection. */
+  private forcedAt?: number;
+
+  /**
+   * `lights` in the order to read them: those that answered most recently first, those cooling down after a miss
+   * last. Reading a fixture that answers first proves the proxy before a silent one can time out.
+   */
+  private byReach<T extends { address: number }>(lights: T[]): T[] {
+    const now = performance.now();
+    const rank = (light: T) => ({
+      cooling: (this.silent.get(light.address)?.until ?? 0) > now ? 1 : 0,
+      heard: this.heardAt.get(light.address) ?? Number.NEGATIVE_INFINITY,
+    });
+    return [...lights].sort((a, b) => {
+      const x = rank(a);
+      const y = rank(b);
+      return x.cooling - y.cooling || (y.heard === x.heard ? 0 : y.heard > x.heard ? 1 : -1);
+    });
+  }
+
+  /** A new proxy connection: replies through the previous one prove nothing about it. Cooldowns stay. */
+  private connected() {
+    this.heardAt.clear();
+  }
+
+  private heard(address: number) {
+    this.heardAt.set(address, performance.now());
+    this.silent.delete(address);
+  }
+
+  /** Records a miss. Misses during a cooldown do not extend it; a miss after it ends doubles the next one. */
+  private missed(address: number) {
+    const now = performance.now();
+    const current = this.silent.get(address);
+    if (current && now < current.until) return;
+    const misses = (current?.misses ?? 0) + 1;
+    const cooldown = Math.min(SILENT_MIN_MS * 2 ** Math.min(misses - 1, 4), SILENT_MAX_MS);
+    this.silent.set(address, { until: now + cooldown, misses });
+  }
+
+  /**
+   * Whether a failure to reach `address` justifies replacing the proxy connection: not when another fixture
+   * answered recently (the proxy relays), and not while `address` is cooling down after earlier misses. A fixture
+   * switched off at the wall would otherwise make the daemon reconnect in a loop.
+   */
+  private mayReconnectFor(address: number): boolean {
+    const now = performance.now();
+    // At most once a minute, so the fixtures still powered get a chance to answer on the new connection.
+    if (this.forcedAt !== undefined && now - this.forcedAt < FORCED_GAP_MS) return false;
+    const proven = [...this.heardAt].some(([other, at]) => other !== address && now - at < PROXY_PROVEN_MS);
+    const cooling = (this.silent.get(address)?.until ?? 0) > now;
+    return !proven && !cooling;
+  }
+
   private async apply(item: Prepared, signal?: AbortSignal): Promise<FixtureState> {
     let lastError: unknown;
     for (let attempt = 0; attempt < 3; attempt++) {
       signal?.throwIfAborted();
       try {
-        if (!this.link.ready) await this.link.connect();
+        if (!this.link.ready) {
+          await this.link.connect();
+          this.connected();
+        }
         signal?.throwIfAborted();
         await this.link.send(item.light.address, item.payload);
         await delay(200);
         const state = await this.link.readState(item.light.address);
-        if (this.matches(state, item.expected)) return state;
+        if (this.matches(state, item.expected)) {
+          this.heard(item.light.address);
+          return state;
+        }
         throw new Error(
           `Fixture readback mismatch: wanted ${JSON.stringify(item.expected)}, observed ${JSON.stringify(state)}`
         );
       } catch (error) {
         lastError = error;
         console.error(`${item.light.name} attempt ${attempt + 1}/3 failed: ${(error as Error).message}`);
+        const mismatch = (error as Error).message.startsWith('Fixture readback mismatch');
         if (attempt < 2) {
-          if (attempt > 0 || !this.link.ready) await this.link.disconnect();
+          // The proxy relays for other fixtures; this one is silent.
+          if (attempt > 0 && this.link.ready && !mismatch && !this.mayReconnectFor(item.light.address)) break;
+          if (attempt > 0 || !this.link.ready) {
+            if (this.link.ready) this.forcedAt = performance.now();
+            await this.link.disconnect();
+          }
           await delay(300);
         }
       }
     }
+    if (!(lastError as Error).message.startsWith('Fixture readback mismatch')) this.missed(item.light.address);
     throw new Error(`Unable to verify ${item.light.name}: ${(lastError as Error).message}`);
   }
 
   private async readWithReconnect(address: number, signal?: AbortSignal): Promise<FixtureState> {
-    return this.telemetryWithReconnect(() => this.link.readState(address), signal);
+    return this.telemetryWithReconnect(address, () => this.link.readState(address), signal);
   }
 
   private async readFanWithReconnect(address: number, signal?: AbortSignal): Promise<FanState> {
     if (!this.link.readFan) throw new Error('Fan readback is unavailable');
     const readFan = this.link.readFan.bind(this.link);
-    return this.telemetryWithReconnect(async () => describeFan(FanStateSchema.parse(await readFan(address))), signal);
+    return this.telemetryWithReconnect(
+      address,
+      async () => describeFan(FanStateSchema.parse(await readFan(address))),
+      signal
+    );
   }
 
-  private async telemetryWithReconnect<T>(read: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-    for (let attempt = 0; attempt < 3; attempt++) {
+  private async telemetryWithReconnect<T>(address: number, read: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    // A fixture cooling down after a miss gets a single attempt, so a few fixtures without power don't hold up reads
+    // of the ones that answer.
+    const attempts = (this.silent.get(address)?.until ?? 0) > performance.now() ? 1 : 3;
+    for (let attempt = 0; attempt < attempts; attempt++) {
       signal?.throwIfAborted();
       if (!this.link.ready) {
         try {
           await this.link.connect();
+          this.connected();
         } catch (error) {
           throw error instanceof BleUnavailableError
             ? error
@@ -1067,14 +1163,25 @@ export class VerifiedController {
       }
       try {
         signal?.throwIfAborted();
-        return await read();
+        const value = await read();
+        this.heard(address);
+        return value;
       } catch (error) {
-        if (attempt === 2 || signal?.aborted) throw error;
+        if (signal?.aborted) throw error;
+        if (attempt === attempts - 1) {
+          this.missed(address);
+          throw error;
+        }
         if (attempt === 0 && this.link.ready) {
           console.error(`BLE telemetry read failed; retrying current proxy: ${(error as Error).message}`);
           await delay(200);
+        } else if (this.link.ready && !this.mayReconnectFor(address)) {
+          // The proxy relays for other fixtures; this one is silent.
+          this.missed(address);
+          throw error;
         } else {
           console.error(`BLE telemetry retry failed; reconnecting: ${(error as Error).message}`);
+          if (this.link.ready) this.forcedAt = performance.now();
           await this.link.disconnect();
         }
       }
