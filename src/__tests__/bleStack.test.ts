@@ -1062,6 +1062,14 @@ describe('verified command execution', () => {
     for (let i = 0; i < 3; i++) await expect(controller.execute('desk', 'state', {})).rejects.toThrow('timed out');
     expect(link.disconnect).toHaveBeenCalledOnce();
   });
+  it('lets silent fixtures force at most one reconnect a minute between them', async () => {
+    const link = fakeLink();
+    const controller = new VerifiedController(config, link);
+    vi.mocked(link.readState).mockRejectedValue(new Error('BLE access response timed out'));
+    await expect(controller.execute('desk', 'state', {})).rejects.toThrow('timed out');
+    await expect(controller.execute('back', 'state', {})).rejects.toThrow('timed out');
+    expect(link.disconnect).toHaveBeenCalledOnce();
+  });
   it('never reports success when writes do not change the actual fixture', async () => {
     const link = fakeLink();
     vi.mocked(link.send).mockResolvedValue(undefined);

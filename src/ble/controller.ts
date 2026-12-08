@@ -1026,6 +1026,8 @@ export class VerifiedController {
   private readonly heardAt = new Map<number, number>();
   /** Fixtures that stopped answering: cooldown end and consecutive misses. */
   private readonly silent = new Map<number, { until: number; misses: number }>();
+  /** When a fixture's silence last replaced the proxy connection. */
+  private forcedAt?: number;
 
   private heard(address: number) {
     this.heardAt.set(address, performance.now());
@@ -1049,6 +1051,8 @@ export class VerifiedController {
    */
   private mayReconnectFor(address: number): boolean {
     const now = performance.now();
+    // At most once a minute, so the fixtures still powered get a chance to answer on the new connection.
+    if (this.forcedAt !== undefined && now - this.forcedAt < PROXY_PROVEN_MS) return false;
     const proven = [...this.heardAt].some(([other, at]) => other !== address && now - at < PROXY_PROVEN_MS);
     const cooling = (this.silent.get(address)?.until ?? 0) > now;
     return !proven && !cooling;
@@ -1078,7 +1082,10 @@ export class VerifiedController {
         if (attempt < 2) {
           // The proxy relays for other fixtures; this one is silent.
           if (attempt > 0 && this.link.ready && !mismatch && !this.mayReconnectFor(item.light.address)) break;
-          if (attempt > 0 || !this.link.ready) await this.link.disconnect();
+          if (attempt > 0 || !this.link.ready) {
+            if (this.link.ready) this.forcedAt = performance.now();
+            await this.link.disconnect();
+          }
           await delay(300);
         }
       }
@@ -1133,6 +1140,7 @@ export class VerifiedController {
           throw error;
         } else {
           console.error(`BLE telemetry retry failed; reconnecting: ${(error as Error).message}`);
+          if (this.link.ready) this.forcedAt = performance.now();
           await this.link.disconnect();
         }
       }
