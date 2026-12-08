@@ -1,6 +1,6 @@
 {
   "name": "amaran-light-cli",
-  "version": "1.13.0",
+  "version": "1.14.0",
   "type": "module",
   "description": "CLI and local web dashboard for verified direct-Bluetooth or Desktop control of Aputure Amaran lights.",
   "main": "dist/index.js",
