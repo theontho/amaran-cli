@@ -59,10 +59,79 @@ pub struct LuxSettings {
 }
 
 impl LuxSettings {
-    /// The calibration used for a fixture model (`luxByModel[model] ?? luxCalibration`).
+    /// The calibration used for a fixture model: `maxLuxByModel[model]`, then
+    /// the built-in photometrics for the model, then the model-agnostic `maxLux`.
     pub fn for_model(&self, model: &str) -> Option<&LuxCalibration> {
-        self.by_model.get(model).or(self.max_lux.as_ref())
+        self.by_model
+            .get(model)
+            .or_else(|| default_lux_by_model().get(model))
+            .or(self.max_lux.as_ref())
     }
+}
+
+/// Built-in full-output lux at 1 m per fixture model, from the manufacturer's
+/// bare-head ("no accessory") photometrics; the 150c curve also covers its
+/// calibrated simulated range. Keep in step with `DEFAULT_MAX_LUX_BY_MODEL`
+/// in `src/config.ts`.
+pub fn default_lux_by_model() -> &'static IndexMap<String, LuxCalibration> {
+    static DEFAULTS: std::sync::OnceLock<IndexMap<String, LuxCalibration>> =
+        std::sync::OnceLock::new();
+    DEFAULTS.get_or_init(|| {
+        let table = |points: &[(u32, f64)]| {
+            LuxCalibration::ByKelvin(
+                points
+                    .iter()
+                    .map(|(kelvin, lux)| (kelvin.to_string(), JsNumber(*lux)))
+                    .collect(),
+            )
+        };
+        IndexMap::from([
+            (
+                "200x".to_owned(),
+                table(&[(2700, 4650.0), (5600, 6700.0), (6500, 5950.0)]),
+            ),
+            (
+                "200x-s".to_owned(),
+                table(&[
+                    (2700, 4930.0),
+                    (3200, 5630.0),
+                    (4300, 5980.0),
+                    (5600, 6400.0),
+                    (6500, 6060.0),
+                ]),
+            ),
+            (
+                "150c".to_owned(),
+                table(&[
+                    (1000, 1730.0),
+                    (1200, 1930.0),
+                    (1500, 2280.0),
+                    (2000, 3400.0),
+                    (2200, 4170.0),
+                    (2400, 4280.0),
+                    (2500, 4160.0),
+                    (3200, 4610.0),
+                    (4300, 5120.0),
+                    (5600, 5300.0),
+                    (7500, 5600.0),
+                    (7600, 5090.0),
+                    (9000, 4980.0),
+                    (12000, 4850.0),
+                    (16000, 4570.0),
+                    (20000, 4360.0),
+                ]),
+            ),
+            (
+                "ray-120c".to_owned(),
+                table(&[
+                    (2300, 4770.0),
+                    (3200, 6850.0),
+                    (5600, 6520.0),
+                    (10000, 5830.0),
+                ]),
+            ),
+        ])
+    })
 }
 
 /// Linear interpolation over a kelvin → lux table, clamped at both ends.

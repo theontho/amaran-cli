@@ -594,7 +594,8 @@ async fn persists_dashboard_settings_and_caches_live_status_with_lux_estimates()
     assert_eq!(cached["result"], status["result"]);
     let health = api.get("/health").await.json();
     assert_eq!(health["lights"][0]["luxCalibration"], 8000);
-    assert!(health["lights"][1].get("luxCalibration").is_none());
+    // A model without a configured curve gets its built-in photometrics.
+    assert_eq!(health["lights"][1]["luxCalibration"]["7500"], 5600);
     let reopened = DashboardStore::new(Some(dir.path()), &["desk".into(), "back".into()]).unwrap();
     assert_eq!(reopened.settings().title, "Studio");
     assert_eq!(
