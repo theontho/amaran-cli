@@ -23,6 +23,8 @@ jobs:
 
   publish-npm:
     needs: build-and-test
+    # A manual run publishes only main; releases publish their tag.
+    if: github.event_name == 'release' || github.ref == 'refs/heads/main'
     permissions:
       id-token: write
       contents: read
