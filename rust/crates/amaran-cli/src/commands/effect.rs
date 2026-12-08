@@ -17,11 +17,12 @@ pub async fn run(command: EffectCommand) -> Result<()> {
         EffectCommand::Trigger(args) => {
             let controller = create_controller(&args.std, None).await?;
             let result = async {
-                match select_target(&controller, Some(&args.device)) {
+                match select_target(controller.devices(), Some(&args.device)) {
                     Target::One(device) => {
-                        ok(controller.trigger_effect(&nid(&device)).await).map(drop)
+                        ok(controller.ble()?.trigger_effect(&nid(&device)).await).map(drop)
                     }
                     Target::All => ok(controller
+                        .ble()?
                         .batch(json!("all"), "effect-trigger", json!({}), false)
                         .await)
                     .map(drop),
@@ -56,7 +57,7 @@ pub async fn run(command: EffectCommand) -> Result<()> {
             };
             let controller = create_controller(&std, None).await?;
             let result = async {
-                match select_target(&controller, Some(&device)) {
+                match select_target(controller.devices(), Some(&device)) {
                     Target::One(d) => ok(controller
                         .set_system_effect(&nid(&d), &effect_type, intensity)
                         .await),
@@ -82,7 +83,7 @@ pub async fn run(command: EffectCommand) -> Result<()> {
             let args = parse_json_object(&params)?;
             let controller = create_controller(&std, None).await?;
             let result = async {
-                match select_target(&controller, Some(&device)) {
+                match select_target(controller.devices(), Some(&device)) {
                     Target::One(d) => {
                         ok(controller.set_effect(&nid(&d), &effect_name, &args).await)
                     }
@@ -90,6 +91,7 @@ pub async fn run(command: EffectCommand) -> Result<()> {
                         let mut body = args.clone();
                         body.insert("name".into(), json!(effect_name));
                         ok(controller
+                            .ble()?
                             .batch(json!("all"), "effect", Value::Object(body), false)
                             .await)
                     }
@@ -108,13 +110,16 @@ pub async fn run(command: EffectCommand) -> Result<()> {
                 .map_err(|e| anyhow!(e))?;
             let controller = create_controller(&args.std, None).await?;
             let result = async {
-                match select_target(&controller, Some(&args.device)) {
-                    Target::One(d) => {
-                        ok(controller.set_effect_animation_speed(&nid(&d), speed).await).map(drop)
-                    }
+                match select_target(controller.devices(), Some(&args.device)) {
+                    Target::One(d) => ok(controller
+                        .ble()?
+                        .set_effect_animation_speed(&nid(&d), speed)
+                        .await)
+                    .map(drop),
                     Target::All => {
                         for light in light_devices(controller.devices()) {
                             ok(controller
+                                .ble()?
                                 .set_effect_animation_speed(&nid(&light), speed)
                                 .await)?;
                         }
@@ -190,7 +195,7 @@ async fn run_control(kind: Control, number: f64, device: &str, std: &StdOpts) ->
         let controller = &controller;
         async move {
             ok(match kind {
-                Control::Stop => controller.stop_effect(&id).await,
+                Control::Stop => controller.ble()?.stop_effect(&id).await,
                 Control::Speed => controller.set_effect_speed(&id, number).await,
                 Control::Intensity => controller.set_effect_intensity(&id, number).await,
             })
@@ -198,11 +203,12 @@ async fn run_control(kind: Control, number: f64, device: &str, std: &StdOpts) ->
         }
     };
     let result = async {
-        match select_target(&controller, Some(device)) {
+        match select_target(controller.devices(), Some(device)) {
             Target::One(d) => apply(nid(&d)).await,
             Target::All => {
                 if matches!(kind, Control::Stop) {
                     return ok(controller
+                        .ble()?
                         .batch(json!("all"), "effect-stop", json!({}), false)
                         .await)
                     .map(drop);

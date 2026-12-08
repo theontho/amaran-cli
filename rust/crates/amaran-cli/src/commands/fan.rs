@@ -1,13 +1,16 @@
-//! `fan ...` (port of `src/commands/deviceControl/fan.ts`, BLE backend).
+//! `fan ...` (port of `src/commands/deviceControl/fan.ts`).
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
 
 use super::{Target, create_controller, nid, ok, print_json, report, select_target};
 use crate::ble_http::{
-    BleHttp, FAN_MODES, RpmInput, parse_fan_mode, parse_fan_states, validate_fan_rpm,
+    BleHttp, Device, FAN_MODES, RpmInput, parse_fan_mode, parse_fan_states, validate_fan_rpm,
 };
 use crate::cli::{FanCommand, StdOpts};
+use crate::controller::Controller;
+use crate::desktop::Desktop;
+use crate::devices::light_devices;
 use crate::js::{self, defined, to_js_string};
 use crate::style::{blue, green, red};
 
@@ -144,11 +147,71 @@ async fn fan_action(
 ) -> Result<()> {
     let controller = create_controller(std, None).await?;
     let result = async {
-        match select_target(&controller, device) {
-            Target::One(d) => work(&controller, json!([nid(&d)]), json_out, desired, rpm).await,
-            Target::All => work(&controller, json!("all"), json_out, desired, rpm).await,
+        let target = select_target(controller.devices(), device);
+        let ble = match &controller {
+            Controller::Ble(ble) => ble,
+            Controller::Desktop(desktop) => {
+                let lights = match target {
+                    Target::One(d) => vec![d],
+                    Target::All => light_devices(desktop.devices()),
+                };
+                return desktop_work(desktop, lights, json_out, desired).await;
+            }
+        };
+        match target {
+            Target::One(d) => work(ble, json!([nid(&d)]), json_out, desired, rpm).await,
+            Target::All => work(ble, json!("all"), json_out, desired, rpm).await,
         }
     }
     .await;
     report("access fan settings", result)
+}
+
+/// The non-BLE branch of `fanAction`: legacy Desktop fan mode and speed commands.
+async fn desktop_work(
+    controller: &Desktop,
+    lights: Vec<Device>,
+    json_out: bool,
+    desired: Option<&str>,
+) -> Result<()> {
+    if json_out {
+        bail!("Structured fan telemetry requires --backend ble");
+    }
+    if desired.is_some_and(|d| matches!(d, "manual" | "off" | "low" | "silent")) {
+        bail!("Extended fan modes require --backend ble for capability and safety checks");
+    }
+    if lights.is_empty() {
+        bail!("No lights available for fan control");
+    }
+    for light in lights {
+        let Some(key) = light
+            .get("node_id")
+            .filter(|v| js::truthy(Some(v)))
+            .map(|v| to_js_string(Some(v)))
+        else {
+            bail!("Fan target has no node ID");
+        };
+        let name = to_js_string(light.get("device_name"));
+        if let Some(desired) = desired {
+            let mode = FAN_MODES
+                .iter()
+                .find(|(n, _)| *n == desired)
+                .map_or(0, |(_, m)| *m);
+            ok(controller.set_fan_mode(&key, mode).await)?;
+            println!(
+                "{}",
+                green(&format!("Fan mode set to {mode} ({desired}) on {name}"))
+            );
+        } else {
+            let mode = ok(controller.get_fan_mode(&key).await)?;
+            let speed = ok(controller.get_fan_speed(&key).await)?;
+            println!("{}", blue(&format!("Fan Information for {name}:")));
+            println!(
+                "  Mode: {}\n  Reported RPM: {}",
+                to_js_string(mode.as_ref()),
+                to_js_string(speed.as_ref())
+            );
+        }
+    }
+    Ok(())
 }

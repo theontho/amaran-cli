@@ -1,0 +1,191 @@
+//! Port of `src/deviceControl/discovery.ts`: finds the local Amaran Desktop WebSocket with
+//! `lsof` and probes each candidate port.
+
+use std::time::Duration;
+
+use futures_util::SinkExt;
+use serde_json::{Value, json};
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::js;
+
+/// How long a candidate port gets to accept a WebSocket handshake.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    pub port: u16,
+    pub process: String,
+    /// `127.0.0.1` or `::1`.
+    pub iface: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveryResult {
+    pub url: String,
+    pub port: u16,
+    pub process: String,
+}
+
+/// The digits after the first `needle` in `line`, as `parseInt` would read them.
+fn port_after(line: &str, needle: &str) -> Option<u16> {
+    let mut rest = line;
+    while let Some(index) = rest.find(needle) {
+        let after = &rest[index + needle.len()..];
+        let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+        if !digits.is_empty() {
+            return digits.parse().ok();
+        }
+        rest = after;
+    }
+    None
+}
+
+/// `parseAmaranPorts`: localhost ports of processes whose name starts with `amaran`, with
+/// LISTEN sockets moved to the front.
+pub fn parse_amaran_ports(lsof_output: &str) -> Vec<Candidate> {
+    let mut results: Vec<Candidate> = Vec::new();
+    for line in lsof_output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || !trimmed
+                .get(..6)
+                .is_some_and(|p| p.eq_ignore_ascii_case("amaran"))
+        {
+            continue;
+        }
+        let (port, iface) = match port_after(trimmed, "127.0.0.1:") {
+            Some(port) => (port, "127.0.0.1"),
+            None => match port_after(trimmed, "[::1]:") {
+                Some(port) => (port, "::1"),
+                None => continue,
+            },
+        };
+        let is_listen = trimmed.contains("(LISTEN)");
+        if !results.iter().any(|r| r.port == port && r.iface == iface) {
+            results.push(Candidate {
+                port,
+                process: trimmed
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string(),
+                iface,
+            });
+        }
+        if is_listen
+            && let Some(index) = results
+                .iter()
+                .position(|r| r.port == port && r.iface == iface)
+            && index > 0
+        {
+            let item = results.remove(index);
+            results.insert(0, item);
+        }
+    }
+    results
+}
+
+/// `probeWebSocket`: whether a WebSocket handshake succeeds within the timeout.
+pub async fn probe_websocket(url: &str) -> bool {
+    match tokio::time::timeout(PROBE_TIMEOUT, super::open_socket(url)).await {
+        Ok(Ok(mut socket)) => {
+            let _ = socket.send(Message::Close(None)).await;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn candidates_value(candidates: &[Candidate]) -> Value {
+    Value::Array(
+        candidates
+            .iter()
+            .map(|c| json!({ "port": c.port, "process": c.process, "iface": c.iface }))
+            .collect(),
+    )
+}
+
+/// Runs `lsof -i -P -n`, failing (like `exec`) on a non-zero exit status.
+fn run_lsof() -> Result<String, String> {
+    let output = std::process::Command::new("lsof")
+        .args(["-i", "-P", "-n"])
+        .output()
+        .map_err(|e| format!("Error: /bin/sh: lsof: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Error: Command failed: lsof -i -P -n\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// `discoverLocalWebSocket('127.0.0.1', debug)`.
+pub async fn discover_local_websocket(debug: bool) -> Option<DiscoveryResult> {
+    match run_lsof() {
+        Ok(stdout) => {
+            let candidates = parse_amaran_ports(&stdout);
+            if debug {
+                println!(
+                    "[discovery] lsof candidates: {}",
+                    js::inspect(&candidates_value(&candidates))
+                );
+            }
+            for candidate in candidates {
+                let url = format!("ws://127.0.0.1:{}", candidate.port);
+                if probe_websocket(&url).await {
+                    return Some(DiscoveryResult {
+                        url,
+                        port: candidate.port,
+                        process: candidate.process,
+                    });
+                }
+            }
+        }
+        Err(error) => {
+            if debug {
+                println!("[discovery] lsof failed: {error}");
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidate(port: u16, process: &str, iface: &'static str) -> Candidate {
+        Candidate {
+            port,
+            process: process.into(),
+            iface,
+        }
+    }
+
+    #[test]
+    fn parses_localhost_ports_of_amaran_processes_listen_first() {
+        let output = "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n\
+            amaran   1234 mac  12u  IPv4 0x1 0t0 TCP 127.0.0.1:60124->127.0.0.1:65000 (ESTABLISHED)\n\
+            Google   99 mac  10u  IPv4 0x2 0t0 TCP 127.0.0.1:9222 (LISTEN)\n\
+            amaran\\x20 1234 mac  11u  IPv6 0x3 0t0 TCP [::1]:60125 (LISTEN)\n\
+            amaran   1234 mac  10u  IPv4 0x4 0t0 TCP 127.0.0.1:60126 (LISTEN)\n\
+            amaran   1234 mac  13u  IPv4 0x5 0t0 TCP 127.0.0.1:60124 (LISTEN)\n\
+            AMARAN   1 mac  1u  IPv4 0x6 0t0 TCP 192.168.1.2:5000 (LISTEN)\n";
+        assert_eq!(
+            parse_amaran_ports(output),
+            vec![
+                candidate(60124, "amaran", "127.0.0.1"),
+                candidate(60126, "amaran", "127.0.0.1"),
+                candidate(60125, "amaran\\x20", "::1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn ignores_empty_and_unrelated_output() {
+        assert!(parse_amaran_ports("").is_empty());
+        assert!(parse_amaran_ports("\n  \nnode 1 mac 1u IPv4 TCP 127.0.0.1:1 (LISTEN)").is_empty());
+    }
+}

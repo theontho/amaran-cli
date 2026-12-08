@@ -227,12 +227,39 @@ fn uses_the_configured_or_default_ble_backend() {
 }
 
 #[test]
-fn desktop_backend_is_accepted_but_not_yet_ported() {
+fn desktop_backend_is_selected_by_the_flag() {
     let cli = Cli::new();
-    cli.write_config(&json!({ "backend": "ble", "bleUrl": "http://127.0.0.1:2" }));
-    let run = cli.run(&["list", "--backend", "desktop"]);
+    cli.write_config(&json!({
+        "backend": "ble",
+        "bleUrl": "http://127.0.0.1:2",
+        "autoStartApp": false,
+    }));
+    // A fake `lsof` keeps discovery away from a real Amaran Desktop.
+    let bin = cli.dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("lsof"), "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join("lsof"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run = cli.run_env(
+        &["list", "--backend", "desktop", "--url", "ws://127.0.0.1:2"],
+        &[("PATH", &path)],
+        None,
+    );
     assert_eq!(run.status, 1);
-    assert!(run.stderr.contains("not yet implemented in the Rust port"));
+    assert!(
+        run.stderr
+            .ends_with("Error: WebSocket connection failed: connect ECONNREFUSED 127.0.0.1:2\n"),
+        "{}",
+        run.stderr
+    );
     assert!(!run.output().contains("Unable to reach BLE backend"));
     let run = cli.run(&["list", "--backend", "bogus"]);
     assert_eq!(
@@ -391,15 +418,13 @@ fn validates_config_option_values() {
 #[test]
 fn later_phase_commands_fail_clearly() {
     let cli = Cli::new();
-    for args in [vec!["desktop", "discover"], vec!["ble", "microphone"]] {
-        let run = cli.run(&args);
-        assert_eq!(run.status, 1, "{args:?}");
-        assert!(
-            run.stderr.contains("not yet implemented in the Rust port"),
-            "{args:?}: {}",
-            run.stderr
-        );
-    }
+    let run = cli.run(&["ble", "microphone"]);
+    assert_eq!(run.status, 1);
+    assert!(
+        run.stderr.contains("not yet implemented in the Rust port"),
+        "{}",
+        run.stderr
+    );
     // Service mode prefixes every console line with an ISO timestamp (enableGlobalTimestamps).
     let run = cli.run(&["--service-mode", "auto-cct", "--lat", "abc", "--lon", "1"]);
     assert_eq!(run.status, 1);

@@ -1,4 +1,4 @@
-//! `auto-cct` (port of `commands/daylightSimulation/autoCct.ts`) over the BLE HTTP backend.
+//! `auto-cct` (port of `commands/daylightSimulation/autoCct.ts`).
 
 use std::time::Duration;
 
@@ -20,6 +20,8 @@ use crate::style::{blue, gray, yellow};
 
 /// `DEVICE_DEFAULTS.statusCheckDelay`: pause between lights.
 const STATUS_CHECK_DELAY: Duration = Duration::from_millis(250);
+/// How long `getSleepStatus` waits for a reply before treating the light as off.
+const SLEEP_STATUS_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub async fn run(args: AutoCctArgs) -> Result<()> {
     let tz = local_tz();
@@ -195,8 +197,55 @@ pub async fn run(args: AutoCctArgs) -> Result<()> {
         return Ok(());
     }
 
-    // Every BLE fixture counts as active: the daemon itself skips lights that are off.
-    println!("{}", gray(&format!("  Updating {} light(s)", lights.len())));
+    // Every BLE fixture counts as active: the daemon itself skips lights that are off. Other
+    // backends are asked for each light's sleep state, and lights that are off are skipped.
+    let mut active: Vec<Device> = Vec::new();
+    let mut off = 0usize;
+    for device in lights {
+        if device.get("backend").and_then(Value::as_str) == Some("ble") {
+            active.push(device);
+            continue;
+        }
+        let node_id = crate::commands::nid(&device);
+        let sleep = tokio::time::timeout(
+            SLEEP_STATUS_TIMEOUT,
+            controller.get_light_sleep_status(&node_id),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|data| sleep_state(data.as_ref()));
+        if sleep == Some(false) {
+            active.push(device);
+        } else {
+            off += 1;
+        }
+    }
+    if active.is_empty() {
+        println!(
+            "{}",
+            yellow("All discovered lights are off; nothing to update.")
+        );
+        if off > 0 {
+            println!(
+                "{}",
+                gray(&format!(
+                    "  Skipped {off} light(s) to avoid turning them on."
+                ))
+            );
+        }
+        return Ok(());
+    }
+    let skipped = if off > 0 {
+        format!(", skipped {off} off light(s)")
+    } else {
+        String::new()
+    };
+    println!(
+        "{}",
+        gray(&format!("  Updating {} light(s){skipped}", active.len()))
+    );
+    let lights = active;
 
     for (index, device) in lights.iter().enumerate() {
         let node_id = crate::commands::nid(device);
@@ -242,6 +291,39 @@ pub async fn run(args: AutoCctArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `getSleepStatus`: the many shapes a sleep reply takes (`true`, `1`, `"on"`, `{ sleep }`,
+/// `{ data: ... }`), or `None` when it cannot be read.
+fn sleep_state(data: Option<&Value>) -> Option<bool> {
+    fn scalar(value: &Value) -> Option<bool> {
+        match value {
+            Value::Bool(b) => Some(*b),
+            Value::Number(n) => Some(n.as_f64().is_some_and(|f| f != 0.0)),
+            Value::String(s) => {
+                let s = s.trim().to_lowercase();
+                Some(matches!(s.as_str(), "true" | "1" | "on" | "sleep"))
+            }
+            _ => None,
+        }
+    }
+    fn sleep_field(value: Option<&Value>) -> Option<bool> {
+        value
+            .and_then(Value::as_object)
+            .and_then(|m| m.get("sleep"))
+            .and_then(scalar)
+    }
+    if !crate::js::truthy(data) {
+        return None;
+    }
+    if let Some(sleep) = sleep_field(data) {
+        return Some(sleep);
+    }
+    let inner = data.and_then(Value::as_object).and_then(|m| m.get("data"));
+    if let Some(sleep) = inner.and_then(scalar) {
+        return Some(sleep);
+    }
+    sleep_field(inner)
 }
 
 /// `device_name`, else `name`, else `id` (first that is a string), else `node_id`.

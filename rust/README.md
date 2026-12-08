@@ -9,7 +9,7 @@ commands, options, config files and output as the Node.js CLI.
 | `amaran-mesh` | Bluetooth Mesh crypto, fixture packets, state decoding, `mesh.json` and sequence-store compatibility |
 | `amaran-circadian` | Daylight curves, sun position, schedules, weather and per-light targets |
 | `amaran-ble` | btleplug transport, `VerifiedController`, the loopback HTTP API and dashboard, daemon startup and shutdown |
-| `amaran-cli` | The clap CLI, config handling, the HTTP client for the daemon, and `ble serve` with the in-daemon circadian scheduler |
+| `amaran-cli` | The clap CLI, config handling, the HTTP client for the daemon, the Amaran Desktop WebSocket client, and `ble serve` with the in-daemon circadian scheduler |
 
 Dependencies point one way only: `amaran-cli` → `amaran-ble` → `amaran-mesh`,
 and `amaran-cli` → `amaran-circadian`. The circadian scheduler lives in
@@ -127,6 +127,12 @@ colour fixture with a native range of 2300–10000K.
 Ported:
 
 - every command that talks to the daemon over HTTP;
+- the Amaran Desktop (WebSocket) backend (`--backend desktop`, `websocket` or
+  `backend: "desktop"` in the config) for every command the Node.js CLI supports
+  on it, including autostart and rediscovery after a failed connection, plus
+  `desktop discover` and `desktop firmware update`. Commands that need the
+  daemon fail with `This operation requires --backend ble`, as in the Node.js
+  CLI;
 - `config`;
 - the circadian commands (`auto-cct`, `schedule`, the service and weather commands);
 - the full BLE daemon (`ble serve`), including the in-daemon circadian
@@ -135,8 +141,6 @@ Ported:
 
 Not ported yet (the commands exist, but fail with a clear error):
 
-- the Amaran Desktop (WebSocket) backend, `desktop discover` and
-  `desktop firmware update`;
 - live capture in `ble microphone` and `ble picker --camera`. `ble audio` and
   `ble picker --image` work.
 - IP geolocation. Without a configured location, the circadian commands ask
@@ -159,6 +163,10 @@ re-specified:
 - **CLI output.** `amaran-cli/tests/*.rs` run the binary against a fake daemon
   and temp config directories (`AMARAN_CLI_CONFIG_DIR`). They compare stdout,
   stderr and exit codes with the Node.js CLI's output.
+- **Amaran Desktop.** `amaran-cli/tests/desktop.rs` runs the binary against
+  `tests/common/mock_light_server.rs`, a port of `src/test/MockLightServer.ts`.
+  Each run disables autostart and puts a fake `lsof` on `PATH`, so no test
+  starts or finds a real Amaran Desktop.
 - **Daemon end to end.** `amaran-ble/tests/daemon.rs` and
   `amaran-cli/tests/ble_daemon.rs` run the real daemon over a fake Bluetooth
   adapter. No test touches real Bluetooth, a running daemon or the user's

@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Rust port**: The Rust CLI now supports the Amaran Desktop (WebSocket) backend (`--backend desktop`, the `websocket` alias, or `backend: "desktop"` in the config) for every command the Node.js CLI supports on it, plus `desktop discover` and `desktop firmware update`. Connection failures start Amaran Desktop and rediscover its port as before, unless `autoStartApp` is `false`. `effect set all` now sends the effect to every light on this backend; the Node.js CLI closed the connection after the first light answered.
 - **Ray 120c night colours**: Simulated CCT below the Ray 120c's native 2300K now uses its own camera-matched HSI table, so night mode reaches the same deep orange as the 150c instead of a pale peach. Other fixtures keep the existing table.
 
 ## [1.13.0] - 2026-12-07

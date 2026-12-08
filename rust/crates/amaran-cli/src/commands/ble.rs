@@ -11,15 +11,13 @@ use serde_json::{Map, Value, json};
 
 use super::stubs::not_implemented;
 use super::{
-    Target, create_controller, nid, ok, parse_json_object, print_json, report, select_target,
+    Target, create_ble_controller, nid, ok, parse_json_object, print_json, report, select_target,
     set_exit_code,
 };
 use crate::ble_http::{BleHttp, CmdResult, DEFAULT_BLE_URL, trim_trailing_slashes};
 use crate::cli::{BleCommand, MeshCommand, ProgramOpts, StdOpts};
 use crate::config::load_config;
 use crate::js::{self, defined, to_js_string};
-
-const BLE: Option<&str> = Some("ble");
 
 /// The BLE state directory: `--dir`, else the default config's `ble/`.
 fn ble_directory(dir: Option<String>) -> std::path::PathBuf {
@@ -55,7 +53,7 @@ fn program_targets(value: Option<&str>) -> Value {
 }
 
 async fn print_result(std: &StdOpts, call: impl AsyncFnOnce(&BleHttp) -> CmdResult) -> Result<()> {
-    let controller = create_controller(std, BLE).await?;
+    let controller = create_ble_controller(std).await?;
     let data = ok(call(&controller).await)?;
     print_json(data.as_ref());
     Ok(())
@@ -65,7 +63,7 @@ pub async fn run(command: BleCommand) -> Result<()> {
     match command {
         BleCommand::Health(args) => print_result(&args.std, async |c| c.get_health().await).await,
         BleCommand::Dashboard { open, std } => {
-            let controller = create_controller(&std, BLE).await?;
+            let controller = create_ble_controller(&std).await?;
             ok(controller.get_health().await)?;
             let configured = load_config()?.and_then(|c| c.ble_url);
             let base = std
@@ -101,7 +99,7 @@ pub async fn run(command: BleCommand) -> Result<()> {
             prefix,
             std,
         } => {
-            let controller = create_controller(&std, BLE).await?;
+            let controller = create_ble_controller(&std).await?;
             let database = realpath(&database)?;
             let data = ok(controller
                 .import_desktop(&database, apply, replace, allow_partial, &prefix)
@@ -176,7 +174,7 @@ pub async fn run(command: BleCommand) -> Result<()> {
                 Ok(())
             }
             MeshCommand::ImportKeys { database, std } => {
-                let controller = create_controller(&std, BLE).await?;
+                let controller = create_ble_controller(&std).await?;
                 let database = realpath(&database)?;
                 print_json(ok(controller.import_device_keys(&database).await)?.as_ref());
                 Ok(())
@@ -189,7 +187,7 @@ pub async fn run(command: BleCommand) -> Result<()> {
             args,
             std,
         } => {
-            let controller = create_controller(&std, BLE).await?;
+            let controller = create_ble_controller(&std).await?;
             let args = parse_json_object(&args)?;
             let data = ok(controller
                 .transition(
@@ -211,7 +209,7 @@ pub async fn run(command: BleCommand) -> Result<()> {
             if !matches!(action.as_str(), "hold" | "resume" | "status") {
                 bail!("Override action must be hold, resume or status");
             }
-            let controller = create_controller(&std, BLE).await?;
+            let controller = create_ble_controller(&std).await?;
             let minutes = match action.as_str() {
                 "status" => None,
                 "resume" => Some(0.0),
@@ -226,9 +224,9 @@ pub async fn run(command: BleCommand) -> Result<()> {
             Ok(())
         }
         BleCommand::Info(args) => {
-            let controller = create_controller(&args.std, BLE).await?;
+            let controller = create_ble_controller(&args.std).await?;
             let result = async {
-                match select_target(&controller, args.device.as_deref()) {
+                match select_target(controller.devices(), args.device.as_deref()) {
                     Target::One(device) => {
                         print_json(ok(controller.get_product_info(&nid(&device)).await)?.as_ref());
                     }
@@ -258,9 +256,9 @@ pub async fn run(command: BleCommand) -> Result<()> {
             report("read product information", result)
         }
         BleCommand::Gm { device, value, std } => {
-            let controller = create_controller(&std, BLE).await?;
+            let controller = create_ble_controller(&std).await?;
             let result = async {
-                match select_target(&controller, Some(&device)) {
+                match select_target(controller.devices(), Some(&device)) {
                     Target::One(d) => {
                         print_json(
                             ok(controller.set_gm(&nid(&d), js::js_number(&value)).await)?.as_ref(),
@@ -280,7 +278,7 @@ pub async fn run(command: BleCommand) -> Result<()> {
             broadcast,
             std,
         } => {
-            let controller = create_controller(&std, BLE).await?;
+            let controller = create_ble_controller(&std).await?;
             let args = parse_json_object(&args)?;
             let data = ok(controller
                 .batch(
@@ -299,7 +297,7 @@ pub async fn run(command: BleCommand) -> Result<()> {
             targets,
             std,
         } => {
-            let controller = create_controller(&std, BLE).await?;
+            let controller = create_ble_controller(&std).await?;
             let data = ok(controller
                 .fade(
                     split_targets(&targets),
@@ -419,7 +417,7 @@ pub async fn run(command: BleCommand) -> Result<()> {
             {
                 bail!("Use jobs list, jobs status ID, or jobs stop ID");
             }
-            let controller = create_controller(&std, BLE).await?;
+            let controller = create_ble_controller(&std).await?;
             let data = ok(match action.as_str() {
                 "stop" => {
                     controller
@@ -544,7 +542,7 @@ fn watch_interrupts() -> Arc<AtomicBool> {
 
 /// `run()` from program.ts for daemon-owned sources (timelines and media files).
 async fn run_program(options: &ProgramOpts, body: Map<String, Value>) -> Result<()> {
-    let controller = create_controller(&options.std, BLE).await?;
+    let controller = create_ble_controller(&options.std).await?;
     let interrupted = watch_interrupts();
     let mut status =
         program_status(ok(controller.start_program(Value::Object(body)).await)?.as_ref())?;

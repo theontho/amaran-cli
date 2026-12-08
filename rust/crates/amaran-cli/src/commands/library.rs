@@ -94,17 +94,15 @@ pub async fn scene(command: SceneCommand) -> Result<()> {
         }
         SceneCommand::Show { id, std } => {
             let controller = create_controller(&std, None).await?;
-            print_json(ok(controller.get_saved(Collection::Scenes, &id).await)?.as_ref());
+            print_json(ok(controller.ble()?.get_saved(Collection::Scenes, &id).await)?.as_ref());
         }
         SceneCommand::Save { name, targets, std } => {
             let controller = create_controller(&std, None).await?;
             if let Some(targets) = targets {
+                let ble = controller.ble()?;
                 let keys = target_list(&targets, true)?;
                 print_json(
-                    ok(controller
-                        .save_saved(Collection::Scenes, &name, Some(keys))
-                        .await)?
-                    .as_ref(),
+                    ok(ble.save_saved(Collection::Scenes, &name, Some(keys)).await)?.as_ref(),
                 );
                 return Ok(());
             }
@@ -119,7 +117,7 @@ pub async fn scene(command: SceneCommand) -> Result<()> {
         SceneCommand::Recall { id, fade, std } => {
             let controller = create_controller(&std, None).await?;
             if let Some(seconds) = fade_seconds(&fade) {
-                ok(controller.transition_scene(&id, seconds).await)?;
+                ok(controller.ble()?.transition_scene(&id, seconds).await)?;
                 println!("{}", green(&format!("Scene {id} transition complete")));
                 return Ok(());
             }
@@ -143,8 +141,9 @@ pub async fn scene(command: SceneCommand) -> Result<()> {
         } => {
             let controller = create_controller(&std, None).await?;
             if let Some(targets) = targets {
+                let ble = controller.ble()?;
                 let keys = target_list(&targets, true)?;
-                let data = ok(controller
+                let data = ok(ble
                     .replace_saved(Collection::Scenes, &id, name.as_deref(), Some(keys))
                     .await)?;
                 print_json(data.as_ref());
@@ -165,6 +164,7 @@ pub async fn preset(command: PresetCommand) -> Result<()> {
             let controller = create_controller(&std, None).await?;
             print_json(
                 ok(controller
+                    .ble()?
                     .update_saved(Collection::Presets, &id, name.as_deref())
                     .await)?
                 .as_ref(),
@@ -182,7 +182,7 @@ pub async fn preset(command: PresetCommand) -> Result<()> {
         }
         PresetCommand::Show { id, std } => {
             let controller = create_controller(&std, None).await?;
-            print_json(ok(controller.get_saved(Collection::Presets, &id).await)?.as_ref());
+            print_json(ok(controller.ble()?.get_saved(Collection::Presets, &id).await)?.as_ref());
         }
         PresetCommand::Recall {
             device,
@@ -198,7 +198,7 @@ pub async fn preset(command: PresetCommand) -> Result<()> {
         } => {
             let controller = create_controller(&std, None).await?;
             let result = async {
-                match select_target(&controller, Some(&device)) {
+                match select_target(controller.devices(), Some(&device)) {
                     Target::One(d) => {
                         let id = nid(&d);
                         let seconds = fade_seconds(&fade.fade);
@@ -206,6 +206,7 @@ pub async fn preset(command: PresetCommand) -> Result<()> {
                             None => controller.recall_preset(&id, &preset_id).await,
                             Some(s) => {
                                 controller
+                                    .ble()?
                                     .recall_saved(
                                         Collection::Presets,
                                         &preset_id,
@@ -243,10 +244,11 @@ pub async fn preset(command: PresetCommand) -> Result<()> {
         } => {
             let controller = create_controller(&std, None).await?;
             let result = async {
-                match select_target(&controller, Some(&device)) {
+                match select_target(controller.devices(), Some(&device)) {
                     Target::One(d) => {
                         print_json(
-                            ok(controller.save_preset(&nid(&d), &preset_name).await)?.as_ref(),
+                            ok(controller.ble()?.save_preset(&nid(&d), &preset_name).await)?
+                                .as_ref(),
                         );
                         Ok(())
                     }
@@ -260,7 +262,10 @@ pub async fn preset(command: PresetCommand) -> Result<()> {
         }
         PresetCommand::Delete { id, std } => {
             let controller = create_controller(&std, None).await?;
-            ok(controller.delete_saved(Collection::Presets, &id).await)?;
+            ok(controller
+                .ble()?
+                .delete_saved(Collection::Presets, &id)
+                .await)?;
             println!("Preset {id} deleted");
         }
     }
@@ -280,7 +285,7 @@ pub async fn group(command: GroupCommand) -> Result<()> {
             }
             let controller = create_controller(&std, None).await?;
             let address = address.as_deref().map(js::js_number);
-            print_json(ok(controller.native_group(&id, &action, address).await)?.as_ref());
+            print_json(ok(controller.ble()?.native_group(&id, &action, address).await)?.as_ref());
         }
         GroupCommand::List(args) => {
             let controller = create_controller(&args.std, None).await?;
@@ -295,11 +300,11 @@ pub async fn group(command: GroupCommand) -> Result<()> {
         }
         GroupCommand::Show { id, std } => {
             let controller = create_controller(&std, None).await?;
-            print_json(ok(controller.get_group(&id).await)?.as_ref());
+            print_json(ok(controller.ble()?.get_group(&id).await)?.as_ref());
         }
         GroupCommand::Rename { id, name, std } => {
             let controller = create_controller(&std, None).await?;
-            print_json(ok(controller.rename_group(&id, &name).await)?.as_ref());
+            print_json(ok(controller.ble()?.rename_group(&id, &name).await)?.as_ref());
         }
         GroupCommand::Create { name, std } => {
             let controller = create_controller(&std, None).await?;
@@ -362,16 +367,15 @@ pub async fn quickshot(command: QuickshotCommand) -> Result<()> {
             std,
         } => {
             let controller = create_controller(&std, None).await?;
+            let ble = controller.ble()?;
             let data = match targets {
                 None => {
-                    controller
-                        .update_saved(Collection::Quickshots, &id, name.as_deref())
+                    ble.update_saved(Collection::Quickshots, &id, name.as_deref())
                         .await
                 }
                 Some(targets) => {
                     let keys = target_list(&targets, true)?;
-                    controller
-                        .replace_saved(Collection::Quickshots, &id, name.as_deref(), Some(keys))
+                    ble.replace_saved(Collection::Quickshots, &id, name.as_deref(), Some(keys))
                         .await
                 }
             };
@@ -390,7 +394,13 @@ pub async fn quickshot(command: QuickshotCommand) -> Result<()> {
         }
         QuickshotCommand::Show { id, std } => {
             let controller = create_controller(&std, None).await?;
-            print_json(ok(controller.get_saved(Collection::Quickshots, &id).await)?.as_ref());
+            print_json(
+                ok(controller
+                    .ble()?
+                    .get_saved(Collection::Quickshots, &id)
+                    .await)?
+                .as_ref(),
+            );
         }
         QuickshotCommand::Set { id, fade, std } => {
             let controller = create_controller(&std, None).await?;
@@ -399,6 +409,7 @@ pub async fn quickshot(command: QuickshotCommand) -> Result<()> {
                 None => controller.set_quickshot(&id).await,
                 Some(s) => {
                     controller
+                        .ble()?
                         .recall_saved(Collection::Quickshots, &id, None, Some(s))
                         .await
                 }
@@ -416,21 +427,18 @@ pub async fn quickshot(command: QuickshotCommand) -> Result<()> {
             std,
         } => {
             let controller = create_controller(&std, None).await?;
+            let ble = controller.ble()?;
             let keys = targets
                 .as_deref()
                 .map(|t| target_list(t, true))
                 .transpose()?;
-            print_json(
-                ok(controller
-                    .save_saved(Collection::Quickshots, &value, keys)
-                    .await)?
-                .as_ref(),
-            );
+            print_json(ok(ble.save_saved(Collection::Quickshots, &value, keys).await)?.as_ref());
         }
         QuickshotCommand::Delete { value, std } => {
             let controller = create_controller(&std, None).await?;
             print_json(
                 ok(controller
+                    .ble()?
                     .delete_saved(Collection::Quickshots, &value)
                     .await)?
                 .as_ref(),
