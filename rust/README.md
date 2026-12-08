@@ -139,6 +139,8 @@ Not ported yet (the commands exist, but fail with a clear error):
   `desktop firmware update`;
 - live capture in `ble microphone` and `ble picker --camera`. `ble audio` and
   `ble picker --image` work.
+- IP geolocation. Without a configured location, the circadian commands ask
+  for `--lat` and `--lon` (or `amaran-cli config --lat <lat> --lon <lon>`).
 
 ## Parity and tests
 
