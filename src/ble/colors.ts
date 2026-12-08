@@ -49,6 +49,23 @@ const LOW_CCT_ANCHORS = [
   { kelvin: 2500, hue: 33, saturation: 36 },
 ];
 
+// The Ray 120c renders the same HSI command much less saturated than the 150c
+// (hue 32 at 90% looks nearly white), so it has its own table, camera-matched
+// to the 150c's appearance at each simulated temperature with both lights in
+// one frame.
+const RAY_LOW_CCT_ANCHORS = [
+  { kelvin: 1000, hue: 16, saturation: 99 },
+  { kelvin: 1200, hue: 17, saturation: 98 },
+  { kelvin: 1500, hue: 20, saturation: 97 },
+  { kelvin: 2000, hue: 24, saturation: 93 },
+  { kelvin: 2200, hue: 28, saturation: 89 },
+  { kelvin: 2500, hue: 30, saturation: 86 },
+];
+
+function lowAnchors(model?: string) {
+  return model === 'ray-120c' ? RAY_LOW_CCT_ANCHORS : LOW_CCT_ANCHORS;
+}
+
 const HIGH_CCT_ANCHORS = [
   { kelvin: 7500, hue: 200, saturation: 20 },
   { kelvin: 9000, hue: 210, saturation: 20 },
@@ -72,12 +89,13 @@ function interpolateAnchors(
   };
 }
 
-export function kelvinToHSI(kelvin: number): { hue: number; saturation: number } {
+/** HSI approximating `kelvin`; `model` selects a fixture-specific calibration (default: the 150c's). */
+export function kelvinToHSI(kelvin: number, model?: string): { hue: number; saturation: number } {
   if (!Number.isFinite(kelvin) || kelvin < SIMULATED_CCT_MIN || kelvin > SIMULATED_CCT_MAX)
     throw new Error(`Simulated CCT must be a finite number between ${SIMULATED_CCT_MIN} and ${SIMULATED_CCT_MAX}`);
   if (kelvin <= 2500) {
     // Camera-matched to native 2500K, with an amber floor that avoids red-only output at the lowest settings.
-    return interpolateAnchors(kelvin, LOW_CCT_ANCHORS);
+    return interpolateAnchors(kelvin, lowAnchors(model));
   }
   if (kelvin >= 7500) return interpolateAnchors(kelvin, HIGH_CCT_ANCHORS);
   const temperature = kelvin / 100;
@@ -102,10 +120,11 @@ export function inferSimulatedKelvin(
   hue: number | undefined,
   saturation: number | undefined,
   nativeMin: number,
-  nativeMax: number
+  nativeMax: number,
+  model?: string
 ): number | undefined {
   if (hue === undefined || saturation === undefined) return undefined;
-  const anchor = [...LOW_CCT_ANCHORS, ...HIGH_CCT_ANCHORS].find(
+  const anchor = [...lowAnchors(model), ...HIGH_CCT_ANCHORS].find(
     (candidate) =>
       (candidate.kelvin < nativeMin || candidate.kelvin > nativeMax) &&
       candidate.hue === hue &&
@@ -115,9 +134,13 @@ export function inferSimulatedKelvin(
   let best: { kelvin: number; distance: number } | undefined;
   for (let kelvin = SIMULATED_CCT_MIN; kelvin <= SIMULATED_CCT_MAX; kelvin += 100) {
     if (kelvin >= nativeMin && kelvin <= nativeMax) continue;
-    const target = kelvinToHSI(kelvin);
+    const target = kelvinToHSI(kelvin, model);
     const distance = Math.abs(target.hue - hue) + Math.abs(target.saturation - saturation);
     if (!best || distance < best.distance) best = { kelvin, distance };
   }
-  return best?.distance === 0 ? best.kelvin : undefined;
+  if (best?.distance === 0) return best.kelvin;
+  // Scenes saved before a model got its own table hold the default table's HSI.
+  return model !== undefined && lowAnchors(model) !== LOW_CCT_ANCHORS
+    ? inferSimulatedKelvin(hue, saturation, nativeMin, nativeMax)
+    : undefined;
 }

@@ -17,7 +17,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use amaran_mesh::capabilities::{capabilities, validate_action};
-use amaran_mesh::colors::{SIMULATED_CCT_MAX, SIMULATED_CCT_MIN, color_to_hsi, kelvin_to_hsi};
+use amaran_mesh::colors::{SIMULATED_CCT_MAX, SIMULATED_CCT_MIN, color_to_hsi, kelvin_to_hsi_for};
 use amaran_mesh::effects::Effect;
 use amaran_mesh::effects::{EffectOptions, TRIGGER_EFFECTS, effect_name, effect_packet};
 use amaran_mesh::fan::describe_fan;
@@ -765,7 +765,7 @@ impl VerifiedController {
                 if kelvin >= cct_min && kelvin <= cct_max {
                     return self.prepare(light, "cct", body, previous);
                 }
-                let target = kelvin_to_hsi(kelvin)?;
+                let target = kelvin_to_hsi_for(kelvin, Some(light.model))?;
                 let mut next =
                     object(json!({ "hue": target.hue, "saturation": target.saturation }));
                 if let Some(brightness) = body.get("brightness") {
@@ -1953,7 +1953,7 @@ impl VerifiedController {
                 Strategy::Cct
             };
             let prepared = if strategy == Strategy::Hsi {
-                let target = kelvin_to_hsi(kelvin)?;
+                let target = kelvin_to_hsi_for(kelvin, Some(light.model))?;
                 let mut next =
                     object(json!({ "hue": target.hue, "saturation": target.saturation }));
                 if let Some(brightness) = body.get("brightness") {

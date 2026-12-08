@@ -9,7 +9,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use amaran_mesh::colors::infer_simulated_kelvin;
+use amaran_mesh::colors::infer_simulated_kelvin_for;
 use amaran_mesh::storage::atomic_json;
 use amaran_mesh::util::js_round;
 use amaran_mesh::{FanState, FixtureState, Mode};
@@ -206,15 +206,17 @@ pub fn simulated_cct_for_state(
     state: &FixtureState,
     native_min: u32,
     native_max: u32,
+    model: Option<amaran_mesh::LightModel>,
 ) -> Option<u32> {
     if state.mode != Mode::Hsi {
         return None;
     }
-    infer_simulated_kelvin(
+    infer_simulated_kelvin_for(
         state.hue,
         state.sat,
         f64::from(native_min),
         f64::from(native_max),
+        model,
     )
 }
 

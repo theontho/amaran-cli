@@ -384,6 +384,10 @@ describe('verified command execution', () => {
     expect(kelvinToHSI(1500)).toEqual({ hue: 30, saturation: 72 });
     expect(kelvinToHSI(1200)).toEqual({ hue: 31, saturation: 84 });
     expect(kelvinToHSI(1000)).toEqual({ hue: 32, saturation: 90 });
+    // The Ray 120c has its own camera-matched table.
+    expect(kelvinToHSI(1000, 'ray-120c')).toEqual({ hue: 16, saturation: 99 });
+    expect(kelvinToHSI(2200, 'ray-120c')).toEqual({ hue: 28, saturation: 89 });
+    expect(kelvinToHSI(1000, '150c')).toEqual({ hue: 32, saturation: 90 });
     expect(kelvinToHSI(7500)).toEqual({ hue: 200, saturation: 20 });
     expect(kelvinToHSI(9000)).toEqual({ hue: 210, saturation: 20 });
     expect(kelvinToHSI(12000)).toEqual({ hue: 220, saturation: 20 });

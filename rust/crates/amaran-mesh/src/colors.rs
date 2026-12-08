@@ -1,5 +1,6 @@
 //! Named/hex colors and simulated CCT (port of `src/ble/colors.ts`).
 
+use crate::storage::LightModel;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
@@ -102,6 +103,25 @@ const LOW_CCT_ANCHORS: [Anchor; 7] = [
     anchor(2500.0, 33.0, 36.0),
 ];
 
+/// The Ray 120c renders the same HSI command much less saturated than the
+/// 150c, so it has its own table, camera-matched to the 150c's appearance at
+/// each simulated temperature with both lights in one frame.
+const RAY_LOW_CCT_ANCHORS: [Anchor; 6] = [
+    anchor(1000.0, 16.0, 99.0),
+    anchor(1200.0, 17.0, 98.0),
+    anchor(1500.0, 20.0, 97.0),
+    anchor(2000.0, 24.0, 93.0),
+    anchor(2200.0, 28.0, 89.0),
+    anchor(2500.0, 30.0, 86.0),
+];
+
+fn low_anchors(model: Option<LightModel>) -> &'static [Anchor] {
+    match model {
+        Some(LightModel::AmaranRay120c) => &RAY_LOW_CCT_ANCHORS,
+        _ => &LOW_CCT_ANCHORS,
+    }
+}
+
 const HIGH_CCT_ANCHORS: [Anchor; 5] = [
     anchor(7500.0, 200.0, 20.0),
     anchor(9000.0, 210.0, 20.0),
@@ -131,6 +151,11 @@ fn interpolate_anchors(kelvin: f64, anchors: &[Anchor]) -> Hsi {
 /// Approximates a color temperature outside the native CCT range with HSI,
 /// for kelvin in [`SIMULATED_CCT_MIN`]..=[`SIMULATED_CCT_MAX`].
 pub fn kelvin_to_hsi(kelvin: f64) -> Result<Hsi> {
+    kelvin_to_hsi_for(kelvin, None)
+}
+
+/// [`kelvin_to_hsi`] with a fixture-specific calibration (`None` is the 150c's).
+pub fn kelvin_to_hsi_for(kelvin: f64, model: Option<LightModel>) -> Result<Hsi> {
     if !kelvin.is_finite() || !(SIMULATED_CCT_MIN..=SIMULATED_CCT_MAX).contains(&kelvin) {
         return Err(Error::invalid(
             "Simulated CCT must be a finite number between 1000 and 20000",
@@ -138,7 +163,7 @@ pub fn kelvin_to_hsi(kelvin: f64) -> Result<Hsi> {
     }
     if kelvin <= 2500.0 {
         // Camera-matched to native 2500K, with an amber floor that avoids red-only output.
-        return Ok(interpolate_anchors(kelvin, &LOW_CCT_ANCHORS));
+        return Ok(interpolate_anchors(kelvin, low_anchors(model)));
     }
     if kelvin >= 7500.0 {
         return Ok(interpolate_anchors(kelvin, &HIGH_CCT_ANCHORS));
@@ -176,9 +201,20 @@ pub fn infer_simulated_kelvin(
     native_min: f64,
     native_max: f64,
 ) -> Option<u32> {
+    infer_simulated_kelvin_for(hue, saturation, native_min, native_max, None)
+}
+
+/// [`infer_simulated_kelvin`] with a fixture-specific calibration.
+pub fn infer_simulated_kelvin_for(
+    hue: Option<u32>,
+    saturation: Option<u32>,
+    native_min: f64,
+    native_max: f64,
+    model: Option<LightModel>,
+) -> Option<u32> {
     let (hue, saturation) = (hue?, saturation?);
     let outside = |kelvin: f64| kelvin < native_min || kelvin > native_max;
-    if let Some(anchor) = LOW_CCT_ANCHORS
+    if let Some(anchor) = low_anchors(model)
         .iter()
         .chain(HIGH_CCT_ANCHORS.iter())
         .find(|candidate| {
@@ -194,12 +230,25 @@ pub fn infer_simulated_kelvin(
         if !outside(f64::from(kelvin)) {
             continue;
         }
-        let target = kelvin_to_hsi(f64::from(kelvin)).expect("kelvin within simulated range");
+        let target =
+            kelvin_to_hsi_for(f64::from(kelvin), model).expect("kelvin within simulated range");
         let distance = target.hue.abs_diff(hue) + target.saturation.abs_diff(saturation);
         if best.is_none_or(|(_, best)| distance < best) {
             best = Some((kelvin, distance));
         }
     }
-    best.filter(|(_, distance)| *distance == 0)
-        .map(|(kelvin, _)| kelvin)
+    if let Some((kelvin, 0)) = best {
+        return Some(kelvin);
+    }
+    // Scenes saved before a model got its own table hold the default table's HSI.
+    if model.is_some() && !std::ptr::eq(low_anchors(model), low_anchors(None)) {
+        return infer_simulated_kelvin_for(
+            Some(hue),
+            Some(saturation),
+            native_min,
+            native_max,
+            None,
+        );
+    }
+    None
 }

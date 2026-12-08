@@ -81,6 +81,46 @@ fn simulated_cct_anchors() {
 }
 
 #[test]
+fn ray_simulated_cct_has_its_own_table() {
+    use amaran_mesh::LightModel;
+    use amaran_mesh::colors::{infer_simulated_kelvin_for, kelvin_to_hsi_for};
+    let ray = Some(LightModel::AmaranRay120c);
+    for (kelvin, hue, saturation) in [
+        (1000.0, 16, 99),
+        (1500.0, 20, 97),
+        (2200.0, 28, 89),
+        (2500.0, 30, 86),
+    ] {
+        let hsi = kelvin_to_hsi_for(kelvin, ray).unwrap();
+        assert_eq!((hsi.hue, hsi.saturation), (hue, saturation), "{kelvin}");
+    }
+    // Other models keep the 150c table.
+    let hsi = kelvin_to_hsi_for(1000.0, Some(LightModel::Amaran150c)).unwrap();
+    assert_eq!((hsi.hue, hsi.saturation), (32, 90));
+    // The 120c's native range is 2300-10000K, so 1500K is simulated.
+    assert_eq!(
+        infer_simulated_kelvin_for(Some(20), Some(97), 2300.0, 10000.0, ray),
+        Some(1500)
+    );
+    assert_eq!(
+        infer_simulated_kelvin_for(Some(16), Some(99), 2300.0, 10000.0, ray),
+        Some(1000)
+    );
+}
+
+#[test]
+fn ray_inference_falls_back_to_the_default_table() {
+    use amaran_mesh::LightModel;
+    use amaran_mesh::colors::infer_simulated_kelvin_for;
+    // Ray scenes saved with the default table's 1000K colour still infer.
+    let ray = Some(LightModel::AmaranRay120c);
+    assert_eq!(
+        infer_simulated_kelvin_for(Some(32), Some(90), 2300.0, 10000.0, ray),
+        Some(1000)
+    );
+}
+
+#[test]
 fn transitions_match_typescript() {
     for v in fixture("transitions.json").as_array().unwrap() {
         let from: FixtureState = serde_json::from_value(v["from"].clone()).unwrap();

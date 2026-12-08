@@ -80,6 +80,9 @@ describe('DashboardStore', () => {
     expect(brightnessForLux({ 2500: 4160 }, 2500, 9000)).toBe(100);
     expect(simulatedCctForState({ ...state, mode: 'hsi', hue: 210, sat: 20 }, 2500, 7500)).toBe(9000);
     expect(simulatedCctForState({ ...state, mode: 'hsi', hue: 120, sat: 50 }, 2500, 7500)).toBeUndefined();
+    expect(simulatedCctForState({ ...state, mode: 'hsi', hue: 20, sat: 97 }, 2300, 10000, 'ray-120c')).toBe(1500);
+    // A Ray scene saved with the default table's 1000K colour still reads as 1000K.
+    expect(simulatedCctForState({ ...state, mode: 'hsi', hue: 32, sat: 90 }, 2300, 10000, 'ray-120c')).toBe(1000);
   });
 
   it('reports the loaded circadian service, latest target, weather state, and capped daily schedule', async () => {
