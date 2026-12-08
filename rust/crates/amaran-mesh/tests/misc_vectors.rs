@@ -109,6 +109,18 @@ fn ray_simulated_cct_has_its_own_table() {
 }
 
 #[test]
+fn ray_inference_falls_back_to_the_default_table() {
+    use amaran_mesh::LightModel;
+    use amaran_mesh::colors::infer_simulated_kelvin_for;
+    // Ray scenes saved with the default table's 1000K colour still infer.
+    let ray = Some(LightModel::AmaranRay120c);
+    assert_eq!(
+        infer_simulated_kelvin_for(Some(32), Some(90), 2300.0, 10000.0, ray),
+        Some(1000)
+    );
+}
+
+#[test]
 fn transitions_match_typescript() {
     for v in fixture("transitions.json").as_array().unwrap() {
         let from: FixtureState = serde_json::from_value(v["from"].clone()).unwrap();

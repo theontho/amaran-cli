@@ -138,5 +138,9 @@ export function inferSimulatedKelvin(
     const distance = Math.abs(target.hue - hue) + Math.abs(target.saturation - saturation);
     if (!best || distance < best.distance) best = { kelvin, distance };
   }
-  return best?.distance === 0 ? best.kelvin : undefined;
+  if (best?.distance === 0) return best.kelvin;
+  // Scenes saved before a model got its own table hold the default table's HSI.
+  return model !== undefined && lowAnchors(model) !== LOW_CCT_ANCHORS
+    ? inferSimulatedKelvin(hue, saturation, nativeMin, nativeMax)
+    : undefined;
 }

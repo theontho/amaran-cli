@@ -237,6 +237,18 @@ pub fn infer_simulated_kelvin_for(
             best = Some((kelvin, distance));
         }
     }
-    best.filter(|(_, distance)| *distance == 0)
-        .map(|(kelvin, _)| kelvin)
+    if let Some((kelvin, 0)) = best {
+        return Some(kelvin);
+    }
+    // Scenes saved before a model got its own table hold the default table's HSI.
+    if model.is_some() && !std::ptr::eq(low_anchors(model), low_anchors(None)) {
+        return infer_simulated_kelvin_for(
+            Some(hue),
+            Some(saturation),
+            native_min,
+            native_max,
+            None,
+        );
+    }
+    None
 }
