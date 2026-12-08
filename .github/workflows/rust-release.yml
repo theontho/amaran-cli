@@ -26,8 +26,10 @@ jobs:
         include:
           - { target: aarch64-apple-darwin, os: macos-latest }
           - { target: x86_64-apple-darwin, os: macos-latest }
-          - { target: x86_64-unknown-linux-gnu, os: ubuntu-24.04 }
-          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
+          # Ubuntu 22.04 (glibc 2.35), so the binaries also run on Debian 12
+          # and Raspberry Pi OS Bookworm (glibc 2.36).
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
     runs-on: ${{ matrix.os }}
     permissions:
       contents: write
@@ -61,6 +63,12 @@ jobs:
           cp LICENSE rust/README.md "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+      - name: Check the glibc baseline
+        if: runner.os == 'Linux'
+        run: |
+          newest=$(objdump -T rust/target/${{ matrix.target }}/release/amaran-cli | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+          echo "Newest glibc symbol: $newest"
+          test "$(printf '%s\nGLIBC_2.36\n' "$newest" | sort -V | tail -1)" = GLIBC_2.36
       - name: Smoke test
         if: matrix.target != 'x86_64-apple-darwin'
         run: rust/target/${{ matrix.target }}/release/amaran-cli --version
