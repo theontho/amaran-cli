@@ -182,9 +182,12 @@ the fixtures' full 0-100% brightness range without an artificial output cap. Fix
 brightness, takes effect on the next service run, and never limits manual brightness or lux controls.
 The lower of the schedule target (including its global intensity bounds) and
 the per-light cap is applied; a cap of 0 sends 0% brightness, and 100 restores the global schedule behavior.
-Fixture cards estimate lux from the configured Kelvin-dependent `maxLux` calibration, scaled by verified brightness,
-and provide a linked lux-target slider that converts the requested output back to the nearest supported brightness. Optional
-`maxLuxByModel` entries for `200x`, `200x-s`, and `150c` override the shared curve per fixture model. Dashboard
+Fixture cards estimate lux from a Kelvin-dependent full-output curve for the fixture's model, scaled by verified brightness,
+and provide a linked lux-target slider that converts the requested output back to the nearest supported brightness. Each
+model has a built-in curve from the manufacturer's bare-head figures at 1 m (the 150c's also has calibrated points for its
+simulated range, which are not manufacturer figures); `maxLuxByModel` entries for `200x`, `200x-s`,
+`150c`, and `ray-120c` override it, and `maxLux` covers only models without either. Published figures for other amaran
+fixtures and accessories are collected in [docs/PHOTOMETRICS.md](docs/PHOTOMETRICS.md). Dashboard
 fixture sliders keep native CCT limits for bi-color lights, while the 150c spans 1000-20000K and labels values
 outside its native 2500-7500K range as simulated before applying the corresponding camera-calibrated HSI color.
 Simulated-CCT lux estimates require calibration points for those Kelvin values in the 150c model curve. Dashboard
