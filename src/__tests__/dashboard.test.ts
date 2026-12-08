@@ -11,8 +11,10 @@ import {
   dashboardHtml,
   dashboardJs,
   estimateLux,
+  fullOutputLux,
   simulatedCctForState,
 } from '../ble/dashboard.js';
+import { DEFAULT_MAX_LUX_BY_MODEL } from '../config.js';
 import { getCircadianDashboardStatus } from '../daylightSimulation/dashboardStatus.js';
 
 describe('DashboardStore', () => {
@@ -324,5 +326,16 @@ describe('DashboardStore', () => {
     await vi.waitFor(() => expect(new Script('statusRefreshing').runInContext(context)).toBe(false));
     expect(element('connection').textContent).not.toBe('Connected');
     expect(element('updated').textContent).toContain('Last known');
+  });
+});
+
+describe('built-in lux photometrics', () => {
+  it('covers every fixture model with its own curve', () => {
+    expect(Object.keys(DEFAULT_MAX_LUX_BY_MODEL).sort()).toEqual(['150c', '200x', '200x-s', 'ray-120c']);
+    expect(fullOutputLux(DEFAULT_MAX_LUX_BY_MODEL['ray-120c'], 5600)).toBe(6520);
+    expect(fullOutputLux(DEFAULT_MAX_LUX_BY_MODEL['ray-120c'], 2300)).toBe(4770);
+    expect(fullOutputLux(DEFAULT_MAX_LUX_BY_MODEL['200x-s'], 5600)).toBe(6400);
+    expect(fullOutputLux(DEFAULT_MAX_LUX_BY_MODEL['150c'], 7500)).toBe(5600);
+    expect(fullOutputLux(DEFAULT_MAX_LUX_BY_MODEL['200x'], 2700)).toBe(4650);
   });
 });

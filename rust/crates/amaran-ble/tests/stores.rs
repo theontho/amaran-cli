@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use amaran_ble::dashboard::{
     DashboardStatus, DashboardStore, JsNumber, LuxCalibration, brightness_for_lux, estimate_lux,
-    simulated_cct_for_state,
+    full_output_lux, simulated_cct_for_state,
 };
 use amaran_ble::library::{LocalLibrary, NativeStatus};
 use amaran_ble::native_groups::NativeGroups;
@@ -218,14 +218,21 @@ fn lux_calibration_parses_from_app_config_shapes() {
     let lux: amaran_ble::dashboard::LuxSettings =
         serde_json::from_value(json!({"maxLux": 9000, "maxLuxByModel": {"150c": {"2500": 4160, "7500": 5600}}, "other": 1}))
             .unwrap();
+    // The model's own entry wins, then the built-in photometrics; the
+    // model-agnostic maxLux only covers models without either.
+    assert_eq!(full_output_lux(lux.for_model("150c"), 7500.0), Some(5600.0));
     assert_eq!(
-        lux.for_model("200x-s"),
+        full_output_lux(lux.for_model("200x-s"), 5600.0),
+        Some(6400.0)
+    );
+    assert_eq!(
+        full_output_lux(lux.for_model("ray-120c"), 5600.0),
+        Some(6520.0)
+    );
+    assert_eq!(
+        lux.for_model("unknown"),
         Some(&LuxCalibration::Fixed(JsNumber(9000.0)))
     );
-    assert!(matches!(
-        lux.for_model("150c"),
-        Some(LuxCalibration::ByKelvin(_))
-    ));
 }
 
 #[test]

@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage } from 'node:http';
 import { z } from 'zod';
-import type { MaxLuxCalibration } from '../config.js';
+import { DEFAULT_MAX_LUX_BY_MODEL, type MaxLuxCalibration } from '../config.js';
 import type { CircadianDashboardStatus } from '../daylightSimulation/dashboardStatus.js';
 import { DeadlineError, deadline } from './async.js';
 import { BleUnavailableError } from './availability.js';
@@ -59,7 +59,7 @@ export function createBleServer(
   };
   const programs = new Programs(controller, fanTargets);
   const calibrationFor = (model: MeshConfig['lights'][number]['model']) =>
-    options.luxByModel?.[model] ?? options.luxCalibration;
+    options.luxByModel?.[model] ?? DEFAULT_MAX_LUX_BY_MODEL[model] ?? options.luxCalibration;
   let statusRefresh: Promise<ReturnType<DashboardStore['saveStatus']>> | undefined;
   const refreshStatus = () => {
     if (statusRefresh) return statusRefresh;
