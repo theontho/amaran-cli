@@ -172,6 +172,86 @@ impl Data {
     }
 }
 
+/// A group in a [`LibraryImport`] plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportGroup {
+    pub id: String,
+    pub name: String,
+    pub members: Vec<String>,
+}
+
+/// A scene, preset or quickshot in a [`LibraryImport`] plan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImportEntry {
+    pub collection: Collection,
+    pub entry: LibraryEntry,
+}
+
+/// Records to merge into the library (`LibraryImport`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LibraryImport {
+    pub groups: Vec<ImportGroup>,
+    pub entries: Vec<ImportEntry>,
+}
+
+/// What [`LocalLibrary::import_library`] changed (or would change).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportChanges {
+    pub applied: bool,
+    pub created: u32,
+    pub updated: u32,
+    pub unchanged: u32,
+}
+
+#[derive(Default)]
+struct ImportCounts {
+    created: u32,
+    updated: u32,
+    unchanged: u32,
+}
+
+impl ImportCounts {
+    /// `importLibrary`'s `merge`: rejects name conflicts with other records
+    /// and updates only with `replace`; a changed record moves to the end.
+    fn merge<T: Clone + PartialEq>(
+        &mut self,
+        items: &mut Vec<T>,
+        incoming: T,
+        key: impl Fn(&T) -> (&str, &str),
+        replace: bool,
+    ) -> Result<()> {
+        let (id, name) = key(&incoming);
+        let (id, name) = (id.to_owned(), name.to_owned());
+        let lower = name.to_lowercase();
+        if items.iter().any(|item| {
+            let (item_id, item_name) = key(item);
+            item_id != id && item_name.to_lowercase() == lower
+        }) {
+            return Err(BleError::msg(format!(
+                "Import name conflicts with a local item: {name}"
+            )));
+        }
+        let existing = items.iter().find(|item| key(item).0 == id);
+        if existing == Some(&incoming) {
+            self.unchanged += 1;
+            return Ok(());
+        }
+        if existing.is_some() {
+            if !replace {
+                return Err(BleError::msg(format!(
+                    "Import would update {name}; explicitly enable replacement"
+                )));
+            }
+            self.updated += 1;
+        } else {
+            self.created += 1;
+        }
+        items.retain(|item| key(item).0 != id);
+        items.push(incoming);
+        Ok(())
+    }
+}
+
 /// Trims and checks a display name (1..=80 characters).
 pub fn normalize_name(value: &str) -> Result<String> {
     let trimmed = value.trim();
@@ -514,6 +594,75 @@ impl LocalLibrary {
             group.native = native;
             Self::replace_group(data, &group);
             Ok(group)
+        })
+    }
+
+    /// Merges an import plan (`importLibrary`). Without `apply` nothing is
+    /// written; the counts say what would change. Existing records are only
+    /// updated with `replace`, and groups with native subscriptions never are.
+    pub fn import_library(
+        &self,
+        plan: &LibraryImport,
+        apply: bool,
+        replace: bool,
+    ) -> Result<ImportChanges> {
+        let mut data = self.data.lock().unwrap();
+        let mut next = data.clone();
+        let mut counts = ImportCounts::default();
+        for incoming in &plan.groups {
+            if next
+                .groups
+                .iter()
+                .any(|item| item.id == incoming.id && item.native.is_some())
+            {
+                return Err(BleError::msg(format!(
+                    "Disable native subscriptions before replacing imported group {}",
+                    incoming.name
+                )));
+            }
+            if incoming.members.len() > 128 {
+                return Err(BleError::msg(
+                    "Group members must contain at most 128 element(s)",
+                ));
+            }
+            let group = LightingGroup {
+                id: incoming.id.clone(),
+                name: normalize_name(&incoming.name)?,
+                members: incoming.members.clone(),
+                native: None,
+            };
+            counts.merge(
+                &mut next.groups,
+                group,
+                |item| (item.id.as_str(), item.name.as_str()),
+                replace,
+            )?;
+        }
+        for ImportEntry { collection, entry } in &plan.entries {
+            for state in entry.states.values() {
+                validate_saved_state(state)?;
+            }
+            let entry = LibraryEntry {
+                id: entry.id.clone(),
+                name: normalize_name(&entry.name)?,
+                states: entry.states.clone(),
+            };
+            counts.merge(
+                next.collection_mut(*collection),
+                entry,
+                |item| (item.id.as_str(), item.name.as_str()),
+                replace,
+            )?;
+        }
+        next.validate()?;
+        if apply {
+            self.commit(&mut data, next)?;
+        }
+        Ok(ImportChanges {
+            applied: apply,
+            created: counts.created,
+            updated: counts.updated,
+            unchanged: counts.unchanged,
         })
     }
 
