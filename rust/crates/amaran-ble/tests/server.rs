@@ -127,6 +127,7 @@ async fn health_reports_protocol_features_lights_and_capabilities_without_device
     assert_eq!(health["connected"], true);
     assert_eq!(health["features"]["verifiedCommands"], true);
     assert_eq!(health["features"]["circadianDashboard"], false);
+    assert_eq!(health["features"]["desktopImport"], true);
     assert_eq!(health["lights"][0]["key"], "desk");
     assert_eq!(health["lights"][0]["model"], "200x-s");
     assert_eq!(health["lights"][0]["capabilities"]["hsi_support"], false);
@@ -925,5 +926,145 @@ async fn mesh_configuration_routes_require_configuration_support() {
     );
     let import = api.post("/desktop/import", json!({})).await;
     assert_eq!(import.status, StatusCode::BAD_REQUEST);
+    assert_eq!(import.json()["error"], "database: Required");
     let _ = &api.controller;
+}
+
+/// Builds a Desktop database with the `sqlite3` tool (`None` without it).
+fn desktop_database(dir: &tempfile::TempDir) -> Option<std::path::PathBuf> {
+    let database = dir.path().join("amaran.db");
+    let sql = r#"
+CREATE TABLE fixtures (uuid TEXT, mac_address TEXT, code TEXT, device_key TEXT);
+CREATE TABLE scenes (uuid TEXT, name TEXT, update_time INTEGER);
+CREATE TABLE scene_detail (scene_uuid TEXT, node_name TEXT);
+CREATE TABLE groups (uuid TEXT, name TEXT, scene_uuid TEXT, update_time INTEGER);
+CREATE TABLE group_detail (group_uuid TEXT, node_name TEXT);
+CREATE TABLE quick_shots (uuid TEXT, name TEXT, update_time INTEGER);
+CREATE TABLE quickshot_detail (quick_shot_id TEXT, node_name TEXT, light_mode INTEGER, parameters TEXT, update_time INTEGER);
+CREATE TABLE presets (id TEXT, category INTEGER, type INTEGER, name TEXT, data TEXT, update_time INTEGER);
+INSERT INTO fixtures VALUES ('aa', 'A4:C1:38:00:00:06', '400Q5', '00'), ('ab', 'A4:C1:38:00:00:0A', '400J5', '00');
+INSERT INTO scenes VALUES ('bb', 'Studio', 1);
+INSERT INTO scene_detail VALUES ('bb', '400Q5-000006'), ('bb', '400J5-00000A');
+INSERT INTO groups VALUES ('cc', 'Implicit', 'bb', 1);
+INSERT INTO quick_shots VALUES ('dd', 'Night', 1745945502000), ('de', 'Odd', 1);
+INSERT INTO quickshot_detail VALUES
+  ('dd', '400J5-00000A', 0, '{"gm": 100, "cct": 2700, "intensity": 100, "sleep": false}', 0),
+  ('de', '400J5-00000A', 2, '{"gm": 100, "cct": 2700, "intensity": 100, "sleep": false}', 0);
+INSERT INTO presets VALUES ('ee', 2, 4, 'Flash', '{"sleep": false, "intensity": 50, "frequency": 5, "cct": 3200, "gm": 100}', NULL);
+"#;
+    let status = std::process::Command::new("sqlite3")
+        .arg(&database)
+        .arg(sql)
+        .status()
+        .ok()?;
+    assert!(status.success());
+    Some(database)
+}
+
+#[tokio::test]
+async fn desktop_import_plans_then_applies_only_when_asked() {
+    let dir = temp_dir();
+    let Some(database) = desktop_database(&dir) else {
+        eprintln!("sqlite3 is unavailable; skipping");
+        return;
+    };
+    let mut config = config();
+    config.lights[0].mac = "A4:C1:38:00:00:06".into();
+    config.lights[1].mac = "A4:C1:38:00:00:0A".into();
+    let api = api_with(config, ServerOptions::default());
+    let database = database.to_string_lossy().into_owned();
+
+    let preview = api
+        .post("/desktop/import", json!({ "database": database }))
+        .await;
+    assert_eq!(preview.status, StatusCode::OK, "{}", preview.text);
+    let result = &preview.json()["result"];
+    assert_eq!(
+        result["plan"]["groups"],
+        json!([{ "id": "group:desktop:scene:bb", "name": "Desktop: workspace Studio", "members": ["desk", "back"] }])
+    );
+    assert_eq!(
+        result["plan"]["entries"][0]["entry"]["states"]["back"],
+        json!({ "sleep": false, "intensity": 100, "mode": "cct", "cct": 2700, "gm": 0, "observedAt": "2025-04-29T16:51:42.000Z" })
+    );
+    assert_eq!(
+        result["plan"]["entries"][1]["entry"]["name"],
+        "Desktop: Flash"
+    );
+    assert_eq!(
+        result["errors"],
+        json!(["Quickshot Odd: Unsupported Desktop light mode 2; no settings guessed"])
+    );
+    assert_eq!(result["warnings"].as_array().unwrap().len(), 2);
+    assert_eq!(result["valid"], false);
+    assert_eq!(
+        result["changes"],
+        json!({ "applied": false, "created": 3, "updated": 0, "unchanged": 0 })
+    );
+    let keys: Vec<&str> = result
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(keys, ["plan", "errors", "warnings", "valid", "changes"]);
+    assert_eq!(api.get("/groups").await.json()["result"], json!([]));
+
+    let refused = api
+        .post(
+            "/desktop/import",
+            json!({ "database": database, "apply": true }),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        refused.json()["error"],
+        "Import has unresolved entries: Quickshot Odd: Unsupported Desktop light mode 2; no settings guessed"
+    );
+
+    let applied = api
+        .post(
+            "/desktop/import",
+            json!({ "database": database, "apply": true, "allowPartial": true, "prefix": "Old" }),
+        )
+        .await;
+    assert_eq!(applied.status, StatusCode::OK, "{}", applied.text);
+    assert_eq!(
+        applied.json()["result"]["changes"],
+        json!({ "applied": true, "created": 3, "updated": 0, "unchanged": 0 })
+    );
+    assert_eq!(
+        api.get("/groups").await.json()["result"][0]["name"],
+        "Old: workspace Studio"
+    );
+
+    // A dry run that would replace records reports it instead of failing.
+    let conflict = api
+        .post("/desktop/import", json!({ "database": database }))
+        .await;
+    let result = &conflict.json()["result"];
+    assert_eq!(result["valid"], false);
+    assert!(result.get("changes").is_none());
+    assert_eq!(
+        result["errors"][1],
+        "Import would update Desktop: workspace Studio; explicitly enable replacement"
+    );
+    let failed = api
+        .post(
+            "/desktop/import",
+            json!({ "database": database, "apply": true, "allowPartial": true }),
+        )
+        .await;
+    assert_eq!(failed.status, StatusCode::BAD_REQUEST);
+
+    let invalid = api
+        .post(
+            "/desktop/import",
+            json!({ "database": database, "dry": true }),
+        )
+        .await;
+    assert_eq!(
+        invalid.json()["error"],
+        "Unrecognized key(s) in object: 'dry'"
+    );
 }

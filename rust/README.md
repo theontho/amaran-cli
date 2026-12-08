@@ -9,7 +9,7 @@ commands, options, config files and output as the Node.js CLI.
 | `amaran-mesh` | Bluetooth Mesh crypto, fixture packets, state decoding, `mesh.json` and sequence-store compatibility |
 | `amaran-circadian` | Daylight curves, sun position, schedules, weather and per-light targets |
 | `amaran-ble` | btleplug transport, `VerifiedController`, the loopback HTTP API and dashboard, daemon startup and shutdown |
-| `amaran-cli` | The clap CLI, config handling, the HTTP client for the daemon, and `ble serve` with the in-daemon circadian scheduler |
+| `amaran-cli` | The clap CLI, config handling, the HTTP client for the daemon, the Amaran Desktop WebSocket client, and `ble serve` with the in-daemon circadian scheduler |
 
 Dependencies point one way only: `amaran-cli` → `amaran-ble` → `amaran-mesh`,
 and `amaran-cli` → `amaran-circadian`. The circadian scheduler lives in
@@ -127,20 +127,38 @@ colour fixture with a native range of 2300–10000K.
 Ported:
 
 - every command that talks to the daemon over HTTP;
+- the Amaran Desktop (WebSocket) backend (`--backend desktop`, `websocket` or
+  `backend: "desktop"` in the config) for every command the Node.js CLI supports
+  on it, including autostart and rediscovery after a failed connection, plus
+  `desktop discover` and `desktop firmware update`. `wss:` and `https:` URLs
+  use TLS with the system's root certificates. Commands that need the daemon
+  fail with `This operation requires --backend ble`, as in the Node.js CLI.
+  Unlike the Node.js CLI, a command Amaran Desktop never acknowledges (within
+  5 s for all-light commands, or because the connection closed) fails with a
+  non-zero exit instead of being reported as done;
 - `config`;
 - the circadian commands (`auto-cct`, `schedule`, the service and weather commands);
 - the full BLE daemon (`ble serve`), including the in-daemon circadian
   scheduler and the dashboard's circadian status and settings routes;
-- `ble service` and `ble import`.
+- `ble service` and `ble import`;
+- the Amaran Desktop library import (`ble import-desktop`, `POST /desktop/import`).
+  Like the TypeScript daemon, it reads the Desktop database through the
+  `sqlite3` command-line tool in read-only mode.
 
-Not ported yet (the commands exist, but fail with a clear error):
+Not ported yet:
 
-- the Amaran Desktop (WebSocket) backend, `desktop discover` and
-  `desktop firmware update`;
-- live capture in `ble microphone` and `ble picker --camera`. `ble audio` and
-  `ble picker --image` work.
 - IP geolocation. Without a configured location, the circadian commands ask
   for `--lat` and `--lon` (or `amaran-cli config --lat <lat> --lon <lon>`).
+
+## Known differences
+
+The Desktop library import reports the same records, names, states, errors and
+warnings as TypeScript, with two exceptions:
+
+- Schema and JSON errors in a Desktop record are short messages such as
+  `intensity: Required`, rather than zod's JSON dump of the issues.
+- A fractional Desktop HSI hue or saturation is stored rounded to a whole
+  number. The fixtures only take whole values, so the light output is the same.
 
 ## Parity and tests
 
@@ -149,8 +167,9 @@ re-specified:
 
 - **Golden vectors.** Scripts under `crates/*/tests/fixtures/` (run with `tsx`)
   generate the vectors from the TypeScript code. They cover the mesh crypto and
-  packets (`amaran-mesh/tests/*_vectors.rs`) and the circadian math
-  (`amaran-circadian/tests/golden.rs`). Integers must match exactly. Floats are
+  packets (`amaran-mesh/tests/*_vectors.rs`), the circadian math
+  (`amaran-circadian/tests/golden.rs`) and the Desktop library import
+  (`amaran-ble/tests/desktop_import.rs`). Integers must match exactly. Floats are
   compared to within 1e-12 relative.
 - **Ported test suites.** The Vitest suites are translated test by test. For
   example, `amaran-cli/tests/circadian_scheduler.rs` is
@@ -159,6 +178,10 @@ re-specified:
 - **CLI output.** `amaran-cli/tests/*.rs` run the binary against a fake daemon
   and temp config directories (`AMARAN_CLI_CONFIG_DIR`). They compare stdout,
   stderr and exit codes with the Node.js CLI's output.
+- **Amaran Desktop.** `amaran-cli/tests/desktop.rs` runs the binary against
+  `tests/common/mock_light_server.rs`, a port of `src/test/MockLightServer.ts`.
+  Each run disables autostart and puts a fake `lsof` on `PATH`, so no test
+  starts or finds a real Amaran Desktop.
 - **Daemon end to end.** `amaran-ble/tests/daemon.rs` and
   `amaran-cli/tests/ble_daemon.rs` run the real daemon over a fake Bluetooth
   adapter. No test touches real Bluetooth, a running daemon or the user's

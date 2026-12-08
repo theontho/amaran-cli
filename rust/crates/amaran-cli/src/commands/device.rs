@@ -7,8 +7,10 @@ use serde_json::{Map, Value, json};
 use super::{
     Target, create_controller, exit_with, name, nid, ok, report, select_target, set_exit_code,
 };
-use crate::ble_http::{BleHttp, CmdResult, Device};
+use crate::ble_http::{CmdResult, Device};
 use crate::cli::{CctArgs, ColorArgs, DeviceArgs, HsiArgs, IntensityArgs, PowerArgs, StdOnly};
+use crate::controller::Controller;
+use crate::desktop::AllLights;
 use crate::devices::{applied_number, light_devices};
 use crate::js::{self, defined, fmt_num, to_js_string, truthy};
 use crate::style::{blue, bold, cyan, gray, green, red, yellow};
@@ -21,7 +23,7 @@ fn get(value: &Value, key: &str) -> Option<Value> {
 }
 
 /// Lights for the "all" branch of a getter, printing the empty-list messages.
-fn lights_or_report(controller: &BleHttp, suffix: &str) -> Option<Vec<Device>> {
+fn lights_or_report(controller: &Controller, suffix: &str) -> Option<Vec<Device>> {
     if controller.devices().is_empty() {
         println!("{}", yellow(&format!("No devices found{suffix}")));
         return None;
@@ -82,9 +84,9 @@ fn power_status(data: Option<&Value>) -> &'static str {
     }
 }
 
-async fn print_power(controller: &BleHttp, device: &Device) {
+async fn print_power(controller: &Controller, device: &Device) {
     let display = name(device);
-    match controller.get_state(&nid(device)).await {
+    match controller.get_light_sleep_status(&nid(device)).await {
         Ok(data) => println!(
             "{}",
             green(&format!("✓ {display}: {}", power_status(data.as_ref())))
@@ -99,7 +101,7 @@ async fn print_power(controller: &BleHttp, device: &Device) {
 async fn get_power_status(args: &PowerArgs) -> Result<()> {
     let controller = create_controller(&args.std, None).await?;
     let result = async {
-        match select_target(&controller, args.device.as_deref()) {
+        match select_target(controller.devices(), args.device.as_deref()) {
             Target::One(device) => print_power(&controller, &device).await,
             Target::All => {
                 if let Some(lights) = lights_or_report(&controller, "") {
@@ -126,7 +128,7 @@ pub async fn power(args: PowerArgs, on: bool) -> Result<()> {
     };
     let controller = create_controller(&args.std, None).await?;
     let result = async {
-        match select_target(&controller, args.device.as_deref()) {
+        match select_target(controller.devices(), args.device.as_deref()) {
             Target::One(device) => {
                 let id = nid(&device);
                 ok(if on {
@@ -137,12 +139,10 @@ pub async fn power(args: PowerArgs, on: bool) -> Result<()> {
                 println!("{}", green(&format!("✓ {} {verb}", name(&device))));
             }
             Target::All => {
-                let result = if on {
-                    controller.turn_on_all_lights().await
-                } else {
-                    controller.turn_off_all_lights().await
-                };
-                all_failure(result, action);
+                let op = if on { AllLights::On } else { AllLights::Off };
+                controller
+                    .for_all_lights(op, move |result| all_failure(result, action))
+                    .await;
             }
         }
         Ok(())
@@ -162,12 +162,18 @@ fn all_failure(result: CmdResult, action: &str) {
 pub async fn toggle(args: DeviceArgs) -> Result<()> {
     let controller = create_controller(&args.std, None).await?;
     let result = async {
-        match select_target(&controller, args.device.as_deref()) {
+        match select_target(controller.devices(), args.device.as_deref()) {
             Target::One(device) => {
                 ok(controller.toggle_light(&nid(&device)).await)?;
                 println!("{}", green(&format!("✓ {} toggled", name(&device))));
             }
-            Target::All => all_failure(controller.toggle_all_lights().await, "toggle light"),
+            Target::All => {
+                controller
+                    .for_all_lights(AllLights::Toggle, |result| {
+                        all_failure(result, "toggle light");
+                    })
+                    .await;
+            }
         }
         Ok(())
     }
@@ -192,9 +198,9 @@ fn intensity_display(data: Option<&Value>) -> String {
     value.map_or_else(|| "unknown".to_string(), |v| fmt_num(v / 10.0))
 }
 
-async fn print_intensity(controller: &BleHttp, device: &Device) {
+async fn print_intensity(controller: &Controller, device: &Device) {
     let display = name(device);
-    match controller.get_state(&nid(device)).await {
+    match controller.get_intensity(&nid(device)).await {
         Ok(data) => println!(
             "{}",
             green(&format!(
@@ -214,7 +220,7 @@ pub async fn intensity(args: IntensityArgs) -> Result<()> {
         let target = args.device.as_deref().or(args.value.as_deref());
         let controller = create_controller(&args.std, None).await?;
         let result = async {
-            match select_target(&controller, target) {
+            match select_target(controller.devices(), target) {
                 Target::One(device) => print_intensity(&controller, &device).await,
                 Target::All => {
                     if let Some(lights) = lights_or_report(&controller, "") {
@@ -245,7 +251,7 @@ pub async fn intensity(args: IntensityArgs) -> Result<()> {
     let api_intensity = intensity * 10.0;
     let controller = create_controller(&args.std, None).await?;
     let result = async {
-        match select_target(&controller, args.device.as_deref()) {
+        match select_target(controller.devices(), args.device.as_deref()) {
             Target::One(device) => {
                 let id = nid(&device);
                 let data = ok(if args.relative {
@@ -270,14 +276,14 @@ pub async fn intensity(args: IntensityArgs) -> Result<()> {
                 println!("{}", green(&message));
             }
             Target::All => {
-                let result = if args.relative {
-                    controller
-                        .increment_intensity_for_all_lights(api_intensity)
-                        .await
+                let op = if args.relative {
+                    AllLights::IncrementIntensity(api_intensity)
                 } else {
-                    controller.set_intensity_for_all_lights(api_intensity).await
+                    AllLights::Intensity(api_intensity)
                 };
-                all_failure(result, "set intensity");
+                controller
+                    .for_all_lights(op, |result| all_failure(result, "set intensity"))
+                    .await;
             }
         }
         Ok(())
@@ -319,9 +325,9 @@ fn cct_display(data: Option<&Value>) -> String {
     output
 }
 
-async fn print_cct(controller: &BleHttp, device: &Device) {
+async fn print_cct(controller: &Controller, device: &Device) {
     let display = name(device);
-    match controller.get_state(&nid(device)).await {
+    match controller.get_cct(&nid(device)).await {
         Ok(data) => println!(
             "{}",
             green(&format!("✓ {display}: {}", cct_display(data.as_ref())))
@@ -348,7 +354,7 @@ pub async fn cct(args: CctArgs) -> Result<()> {
         let target = args.device.as_deref().or(args.temperature.as_deref());
         let controller = create_controller(&args.std, None).await?;
         let result = async {
-            match select_target(&controller, target) {
+            match select_target(controller.devices(), target) {
                 Target::One(device) => print_cct(&controller, &device).await,
                 Target::All => {
                     if let Some(lights) = lights_or_report(&controller, "") {
@@ -388,7 +394,7 @@ pub async fn cct(args: CctArgs) -> Result<()> {
 
     let controller = create_controller(&args.std, None).await?;
     let result = async {
-        match select_target(&controller, args.device.as_deref()) {
+        match select_target(controller.devices(), args.device.as_deref()) {
             Target::One(device) => {
                 let id = nid(&device);
                 let data = ok(if args.relative {
@@ -438,16 +444,20 @@ pub async fn cct(args: CctArgs) -> Result<()> {
                 println!("{}", green(&message));
             }
             Target::All => {
-                let result = if args.relative {
-                    controller
-                        .increment_cct_for_all_lights(temperature, intensity)
-                        .await
+                let op = if args.relative {
+                    AllLights::IncrementCct {
+                        delta: temperature,
+                        intensity,
+                    }
                 } else {
-                    controller
-                        .set_cct_and_intensity_for_all_lights(temperature, intensity)
-                        .await
+                    AllLights::Cct {
+                        cct: temperature,
+                        intensity,
+                    }
                 };
-                all_failure(result, "set temperature");
+                controller
+                    .for_all_lights(op, |result| all_failure(result, "set temperature"))
+                    .await;
             }
         }
         Ok(())
@@ -494,7 +504,7 @@ fn tenth(value: &Value) -> String {
     fmt_num(js::to_number(Some(value)) / 10.0)
 }
 
-async fn print_hsi(controller: &BleHttp, device: &Device) {
+async fn print_hsi(controller: &Controller, device: &Device) {
     let data = controller
         .get_node_config(&nid(device))
         .await
@@ -507,7 +517,7 @@ async fn print_hsi(controller: &BleHttp, device: &Device) {
     let mut i = first_defined(&config, &["intensity", "int", "i"]);
     if h.is_none()
         && s.is_none()
-        && let Ok(d) = controller.get_state(&nid(device)).await
+        && let Ok(d) = controller.get_intensity(&nid(device)).await
         && let Some(v) = state_field(d.as_ref(), "intensity")
     {
         i = Some(v);
@@ -539,7 +549,7 @@ pub async fn hsi(args: HsiArgs) -> Result<()> {
         }
         let controller = create_controller(&args.std, None).await?;
         let result = async {
-            match select_target(&controller, target.as_deref()) {
+            match select_target(controller.devices(), target.as_deref()) {
                 Target::One(device) => print_hsi(&controller, &device).await,
                 Target::All => {
                     if let Some(lights) = lights_or_report(&controller, "") {
@@ -577,7 +587,7 @@ pub async fn hsi(args: HsiArgs) -> Result<()> {
     let api_intensity = intensity * 10.0;
     let controller = create_controller(&args.std, None).await?;
     let result = async {
-        match select_target(&controller, args.device.as_deref()) {
+        match select_target(controller.devices(), args.device.as_deref()) {
             Target::One(device) => {
                 ok(controller
                     .set_hsi(&nid(&device), hue, saturation, api_intensity)
@@ -593,12 +603,16 @@ pub async fn hsi(args: HsiArgs) -> Result<()> {
                     ))
                 );
             }
-            Target::All => all_failure(
+            Target::All => {
+                let op = AllLights::Hsi {
+                    hue,
+                    sat: saturation,
+                    intensity: api_intensity,
+                };
                 controller
-                    .set_hsi_for_all_lights(hue, saturation, api_intensity)
-                    .await,
-                "set HSI color",
-            ),
+                    .for_all_lights(op, |result| all_failure(result, "set HSI color"))
+                    .await;
+            }
         }
         Ok(())
     }
@@ -614,7 +628,7 @@ fn non_empty(value: &Option<String>) -> Option<&str> {
     value.as_deref().filter(|v| !v.is_empty())
 }
 
-async fn print_color(controller: &BleHttp, device: &Device) -> Result<()> {
+async fn print_color(controller: &Controller, device: &Device) -> Result<()> {
     let id = nid(device);
     let result = controller.get_node_config(&id).await;
     let data = match result {
@@ -631,12 +645,12 @@ async fn print_color(controller: &BleHttp, device: &Device) -> Result<()> {
     let mut i = first_defined(&config, &["intensity", "int", "i"]);
     let mut cct = get(&config, "cct").filter(|v| !v.is_null());
     if h.is_none() && s.is_none() && cct.is_none() {
-        if let Ok(d) = controller.get_state(&id).await
+        if let Ok(d) = controller.get_cct(&id).await
             && let Some(v) = state_field(d.as_ref(), "cct")
         {
             cct = Some(v);
         }
-        if let Ok(d) = controller.get_state(&id).await
+        if let Ok(d) = controller.get_intensity(&id).await
             && let Some(v) = state_field(d.as_ref(), "intensity")
         {
             i = Some(v);
@@ -673,7 +687,7 @@ pub async fn color(args: ColorArgs) -> Result<()> {
             .or_else(|| args.color.clone().filter(|c| !c.is_empty()));
         let controller = create_controller(&args.std, None).await?;
         let result = async {
-            match select_target(&controller, target.as_deref()) {
+            match select_target(controller.devices(), target.as_deref()) {
                 Target::One(device) => print_color(&controller, &device).await?,
                 Target::All => {
                     if let Some(lights) = lights_or_report(&controller, "") {
@@ -695,7 +709,7 @@ pub async fn color(args: ColorArgs) -> Result<()> {
     let intensity = intensity_option(args.intensity.as_deref());
     let controller = create_controller(&args.std, None).await?;
     let result = async {
-        match select_target(&controller, args.device.as_deref()) {
+        match select_target(controller.devices(), args.device.as_deref()) {
             Target::One(device) => {
                 ok(controller.set_color(&nid(&device), &color, intensity).await)?;
                 let mut message = format!("✓ {} color set to {color}", name(&device));
@@ -704,10 +718,15 @@ pub async fn color(args: ColorArgs) -> Result<()> {
                 }
                 println!("{}", green(&message));
             }
-            Target::All => all_failure(
-                controller.set_color_for_all_lights(&color, intensity).await,
-                "set color",
-            ),
+            Target::All => {
+                let op = AllLights::Color {
+                    color: color.clone(),
+                    intensity,
+                };
+                controller
+                    .for_all_lights(op, |result| all_failure(result, "set color"))
+                    .await;
+            }
         }
         Ok(())
     }
@@ -804,13 +823,13 @@ fn print_device_status(device: &Device, config: &Map<String, Value>) {
 
 /// Fills `sleep`, `cct` and `intensity` from individual state reads when missing.
 async fn fill_status(
-    controller: &BleHttp,
+    controller: &Controller,
     id: &str,
     config: &mut Map<String, Value>,
     include_aliases: bool,
 ) {
     if !config.contains_key("sleep")
-        && let Ok(d) = controller.get_state(id).await
+        && let Ok(d) = controller.get_light_sleep_status(id).await
     {
         let inner = d
             .as_ref()
@@ -826,7 +845,7 @@ async fn fill_status(
         }
     }
     if !config.contains_key("cct")
-        && let Ok(d) = controller.get_state(id).await
+        && let Ok(d) = controller.get_cct(id).await
         && let Some(v) = state_field(d.as_ref(), "cct")
     {
         config.insert("cct".into(), v);
@@ -834,7 +853,7 @@ async fn fill_status(
     let missing_intensity = !config.contains_key("intensity")
         && (!include_aliases || (!config.contains_key("int") && !config.contains_key("i")));
     if missing_intensity
-        && let Ok(d) = controller.get_state(id).await
+        && let Ok(d) = controller.get_intensity(id).await
         && let Some(v) = state_field(d.as_ref(), "intensity")
     {
         config.insert("intensity".into(), v);
@@ -842,7 +861,7 @@ async fn fill_status(
 }
 
 async fn node_status(
-    controller: &BleHttp,
+    controller: &Controller,
     device: &Device,
     debug: bool,
     single: bool,
@@ -881,7 +900,7 @@ async fn node_status(
 pub async fn status(args: DeviceArgs) -> Result<()> {
     let controller = create_controller(&args.std, None).await?;
     let result = async {
-        match select_target(&controller, args.device.as_deref()) {
+        match select_target(controller.devices(), args.device.as_deref()) {
             Target::One(device) => node_status(&controller, &device, args.std.debug, true).await?,
             Target::All => {
                 if let Some(lights) = lights_or_report(&controller, ".") {
@@ -995,7 +1014,7 @@ fn display_config(device: &Device, data: Option<&Value>) {
     println!("  GM v2 Support:      {}", yes_no("gm_v2_support"));
 }
 
-async fn print_info(controller: &BleHttp, device: &Device, trailing_newline: bool) {
+async fn print_info(controller: &Controller, device: &Device, trailing_newline: bool) {
     let id = to_js_string(device.get("node_id"));
     match controller.get_node_config(&id).await {
         Ok(data) => {
@@ -1024,7 +1043,7 @@ async fn print_info(controller: &BleHttp, device: &Device, trailing_newline: boo
 pub async fn info(args: DeviceArgs) -> Result<()> {
     let controller = create_controller(&args.std, None).await?;
     let result = async {
-        match select_target(&controller, args.device.as_deref()) {
+        match select_target(controller.devices(), args.device.as_deref()) {
             Target::One(device) => print_info(&controller, &device, false).await,
             Target::All => {
                 if controller.devices().is_empty() {

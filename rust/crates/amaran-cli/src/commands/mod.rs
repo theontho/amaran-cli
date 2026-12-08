@@ -4,13 +4,13 @@
 pub mod auto_cct;
 pub mod ble;
 pub mod config;
+pub mod desktop;
 pub mod device;
 pub mod effect;
 pub mod fan;
 pub mod library;
 pub mod schedule;
 pub mod service;
-pub mod stubs;
 pub mod weather;
 
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -20,7 +20,9 @@ use serde_json::{Map, Value};
 
 use crate::ble_http::{BleHttp, CmdResult, DEFAULT_BLE_URL, Data, Device};
 use crate::cli::{Command, StdOpts};
-use crate::config::load_config;
+use crate::config::{Config, load_config};
+use crate::controller::Controller;
+use crate::desktop::Desktop;
 use crate::devices::{display_name, find_device, node_id};
 use crate::js;
 use crate::style::{blue, red};
@@ -52,8 +54,9 @@ pub fn print_json(value: Option<&Value>) {
     println!("{}", js::stringify_pretty(value));
 }
 
-/// `parseBackend` + `createController` for the BLE backend.
-pub async fn create_controller(opts: &StdOpts, forced_backend: Option<&str>) -> Result<BleHttp> {
+/// `parseBackend`, then the backend `createController` selects (`--backend`, else the config's
+/// `backend`, else BLE).
+fn selected_backend(opts: &StdOpts, forced_backend: Option<&str>) -> Result<(String, Config)> {
     let requested = forced_backend.or(opts.backend.as_deref());
     if let Some(backend) = requested
         && !matches!(backend, "ble" | "desktop" | "websocket")
@@ -61,12 +64,64 @@ pub async fn create_controller(opts: &StdOpts, forced_backend: Option<&str>) -> 
         bail!("Backend must be \"ble\" or \"desktop\" (\"websocket\" remains an alias)");
     }
     let config = load_config()?.unwrap_or_default();
-    let selected = requested.or(config.backend.as_deref()).unwrap_or("ble");
-    if selected != "ble" {
-        bail!(
-            "The Amaran Desktop (WebSocket) backend is not yet implemented in the Rust port; use --backend ble or the Node CLI"
-        );
+    let selected = requested
+        .or(config.backend.as_deref())
+        .unwrap_or("ble")
+        .to_string();
+    Ok((selected, config))
+}
+
+/// `saveWsUrl` in `cli.ts`.
+pub fn save_ws_url(url: &str) -> Result<()> {
+    let mut config = load_config()?.unwrap_or_default();
+    config.ws_url = Some(url.to_string());
+    config::save_cli_config(&config, &[format!("WebSocket URL: {url}")])
+}
+
+/// `createController` for the Amaran Desktop backend.
+pub async fn connect_desktop(
+    url: Option<&str>,
+    client_id: Option<&str>,
+    debug: bool,
+    config: &Config,
+) -> Result<Desktop> {
+    let url = url
+        .filter(|u| !u.is_empty())
+        .map(str::to_string)
+        .or_else(|| config.ws_url.clone().filter(|u| !u.is_empty()));
+    let client_id = client_id
+        .filter(|c| !c.is_empty())
+        .map(str::to_string)
+        .or_else(|| config.client_id.clone().filter(|c| !c.is_empty()))
+        .unwrap_or_else(|| "amaran-cli".to_string());
+    let debug = debug || config.debug == Some(true);
+    crate::desktop::create_controller(url, client_id, debug, save_ws_url).await
+}
+
+/// `parseBackend` + `createController`: the BLE HTTP or the Amaran Desktop backend.
+pub async fn create_controller(opts: &StdOpts, forced_backend: Option<&str>) -> Result<Controller> {
+    let (selected, config) = selected_backend(opts, forced_backend)?;
+    if selected == "ble" {
+        return Ok(Controller::Ble(connect_ble(opts, config).await?));
     }
+    let desktop = connect_desktop(
+        opts.url.as_deref(),
+        opts.client_id.as_deref(),
+        opts.debug,
+        &config,
+    )
+    .await?;
+    Ok(Controller::Desktop(desktop))
+}
+
+/// `createController(..., 'ble')`, used by the `ble` commands.
+pub async fn create_ble_controller(opts: &StdOpts) -> Result<BleHttp> {
+    let (_, config) = selected_backend(opts, Some("ble"))?;
+    connect_ble(opts, config).await
+}
+
+/// `createController` for the BLE HTTP backend.
+async fn connect_ble(opts: &StdOpts, config: Config) -> Result<BleHttp> {
     let url = opts
         .url
         .clone()
@@ -92,11 +147,11 @@ pub enum Target {
 
 /// `runDeviceAction` target resolution: `all`/omitted selects every light; an unknown or
 /// id-less device prints an error and exits 1 immediately.
-pub fn select_target(controller: &BleHttp, query: Option<&str>) -> Target {
+pub fn select_target(devices: &[Device], query: Option<&str>) -> Target {
     let Some(query) = query.filter(|q| !q.is_empty() && q.to_lowercase() != "all") else {
         return Target::All;
     };
-    let Some(device) = find_device(controller.devices(), query) else {
+    let Some(device) = find_device(devices, query) else {
         exit_with(&format!("Device \"{query}\" not found"));
     };
     if !js::truthy(device.get("node_id")) {
@@ -167,15 +222,22 @@ pub fn parse_json_object(text: &str) -> Result<Map<String, Value>> {
     }
 }
 
-/// Dispatches a parsed command.
+/// Dispatches a parsed command, then closes any Amaran Desktop connection it opened (the
+/// `finally { await controller.disconnect() }` of the TypeScript handlers).
 pub async fn dispatch(command: Command) -> Result<()> {
+    let result = run_command(command).await;
+    crate::desktop::disconnect_all().await;
+    result
+}
+
+async fn run_command(command: Command) -> Result<()> {
     match command {
         Command::AutoCct(args) => auto_cct::run(args).await,
         Command::Ble { command } => ble::run(command).await,
         Command::Cct(args) => device::cct(args).await,
         Command::Color(args) => device::color(args).await,
         Command::Config(args) => config::run(args),
-        Command::Desktop { command } => stubs::desktop(command),
+        Command::Desktop { command } => desktop::run(command).await,
         Command::Effect { command } => effect::run(command).await,
         Command::Fan { command } => fan::run(command).await,
         Command::Group { command } => library::group(command).await,

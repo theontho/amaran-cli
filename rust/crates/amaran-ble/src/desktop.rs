@@ -1,6 +1,6 @@
 //! Read-only access to an Amaran Desktop SQLite database (port of `desktop.ts`).
-//! Only Device-Key import is supported; the Desktop library import
-//! (`desktopLibrary.ts`) is not ported.
+//! Device-Key import; the library import (`desktopLibrary.ts`) is in
+//! [`crate::desktop_library`].
 
 use std::path::Path;
 use std::process::Command;

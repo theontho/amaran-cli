@@ -35,6 +35,7 @@ use crate::dashboard::{
     DASHBOARD_CSS, DASHBOARD_FAVICON, DASHBOARD_HTML, DASHBOARD_JS, DashboardStatus,
     DashboardStore, JsNumber, LuxSettings, estimate_lux, simulated_cct_for_state,
 };
+use crate::desktop_library::plan_desktop_import;
 use crate::error::{BleError, Result};
 use crate::library::{Collection, LocalLibrary, NativeStatus};
 use crate::programs::{Programs, TargetResolver};
@@ -500,7 +501,7 @@ impl AppState {
             "transitions": true,
             "effectTrigger": true,
             "meshConfig": link.supports_configuration(),
-            "desktopImport": false,
+            "desktopImport": true,
             "programs": true,
             "effects": true,
             "color": true,
@@ -772,9 +773,42 @@ async fn dispatch(
         }
     }
     if route == "/desktop/import" && post {
-        return Err(BleError::msg(
-            "Desktop library import is not supported by this daemon; use the TypeScript CLI for amaran-cli ble import-desktop",
-        ));
+        let value = body.object(4096).await?;
+        strict(
+            &value,
+            &["database", "prefix", "apply", "replace", "allowPartial"],
+        )?;
+        let database = PathBuf::from(required_string(&value, "database")?);
+        let prefix = optional_string(&value, "prefix")?;
+        let apply = optional_bool(&value, "apply")?.unwrap_or(false);
+        let replace = optional_bool(&value, "replace")?.unwrap_or(false);
+        let allow_partial = optional_bool(&value, "allowPartial")?.unwrap_or(false);
+        let config = controller.config();
+        let mut report = tokio::task::spawn_blocking(move || {
+            plan_desktop_import(&database, &config, prefix.as_deref())
+        })
+        .await
+        .map_err(|error| BleError::msg(error.to_string()))??;
+        if apply && !report.errors.is_empty() && !allow_partial {
+            return Err(BleError::msg(format!(
+                "Import has unresolved entries: {}",
+                report.errors.join("; ")
+            )));
+        }
+        let changes = match state.library.import_library(&report.plan, apply, replace) {
+            Ok(changes) => Some(changes),
+            Err(error) if !apply => {
+                report.errors.push(error.to_string());
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        let mut result = serde_json::to_value(&report)?;
+        result["valid"] = json!(report.errors.is_empty());
+        if let Some(changes) = changes {
+            result["changes"] = serde_json::to_value(changes)?;
+        }
+        return ok(result);
     }
     if route == "/mesh/inspect" && get {
         return verified(

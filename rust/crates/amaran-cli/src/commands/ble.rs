@@ -1,6 +1,6 @@
 //! `ble ...` (ports of `src/commands/deviceControl/ble.ts` and `program.ts`), including the
 //! daemon itself (`serve`), its macOS service and the one-time mesh import. Local camera and
-//! microphone capture are not ported.
+//! microphone capture run in the CLI and push samples to the daemon.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,17 +9,18 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Map, Value, json};
 
-use super::stubs::not_implemented;
 use super::{
-    Target, create_controller, nid, ok, parse_json_object, print_json, report, select_target,
+    Target, create_ble_controller, nid, ok, parse_json_object, print_json, report, select_target,
     set_exit_code,
 };
 use crate::ble_http::{BleHttp, CmdResult, DEFAULT_BLE_URL, trim_trailing_slashes};
 use crate::cli::{BleCommand, MeshCommand, ProgramOpts, StdOpts};
 use crate::config::load_config;
 use crate::js::{self, defined, to_js_string};
-
-const BLE: Option<&str> = Some("ble");
+use amaran_ble::BleError;
+use amaran_ble::clock::Signal;
+use amaran_ble::programs::MediaProcess;
+use amaran_mesh::media::MediaSource;
 
 /// The BLE state directory: `--dir`, else the default config's `ble/`.
 fn ble_directory(dir: Option<String>) -> std::path::PathBuf {
@@ -55,7 +56,7 @@ fn program_targets(value: Option<&str>) -> Value {
 }
 
 async fn print_result(std: &StdOpts, call: impl AsyncFnOnce(&BleHttp) -> CmdResult) -> Result<()> {
-    let controller = create_controller(std, BLE).await?;
+    let controller = create_ble_controller(std).await?;
     let data = ok(call(&controller).await)?;
     print_json(data.as_ref());
     Ok(())
@@ -65,7 +66,7 @@ pub async fn run(command: BleCommand) -> Result<()> {
     match command {
         BleCommand::Health(args) => print_result(&args.std, async |c| c.get_health().await).await,
         BleCommand::Dashboard { open, std } => {
-            let controller = create_controller(&std, BLE).await?;
+            let controller = create_ble_controller(&std).await?;
             ok(controller.get_health().await)?;
             let configured = load_config()?.and_then(|c| c.ble_url);
             let base = std
@@ -101,7 +102,7 @@ pub async fn run(command: BleCommand) -> Result<()> {
             prefix,
             std,
         } => {
-            let controller = create_controller(&std, BLE).await?;
+            let controller = create_ble_controller(&std).await?;
             let database = realpath(&database)?;
             let data = ok(controller
                 .import_desktop(&database, apply, replace, allow_partial, &prefix)
@@ -176,7 +177,7 @@ pub async fn run(command: BleCommand) -> Result<()> {
                 Ok(())
             }
             MeshCommand::ImportKeys { database, std } => {
-                let controller = create_controller(&std, BLE).await?;
+                let controller = create_ble_controller(&std).await?;
                 let database = realpath(&database)?;
                 print_json(ok(controller.import_device_keys(&database).await)?.as_ref());
                 Ok(())
@@ -189,7 +190,7 @@ pub async fn run(command: BleCommand) -> Result<()> {
             args,
             std,
         } => {
-            let controller = create_controller(&std, BLE).await?;
+            let controller = create_ble_controller(&std).await?;
             let args = parse_json_object(&args)?;
             let data = ok(controller
                 .transition(
@@ -211,7 +212,7 @@ pub async fn run(command: BleCommand) -> Result<()> {
             if !matches!(action.as_str(), "hold" | "resume" | "status") {
                 bail!("Override action must be hold, resume or status");
             }
-            let controller = create_controller(&std, BLE).await?;
+            let controller = create_ble_controller(&std).await?;
             let minutes = match action.as_str() {
                 "status" => None,
                 "resume" => Some(0.0),
@@ -226,9 +227,9 @@ pub async fn run(command: BleCommand) -> Result<()> {
             Ok(())
         }
         BleCommand::Info(args) => {
-            let controller = create_controller(&args.std, BLE).await?;
+            let controller = create_ble_controller(&args.std).await?;
             let result = async {
-                match select_target(&controller, args.device.as_deref()) {
+                match select_target(controller.devices(), args.device.as_deref()) {
                     Target::One(device) => {
                         print_json(ok(controller.get_product_info(&nid(&device)).await)?.as_ref());
                     }
@@ -258,9 +259,9 @@ pub async fn run(command: BleCommand) -> Result<()> {
             report("read product information", result)
         }
         BleCommand::Gm { device, value, std } => {
-            let controller = create_controller(&std, BLE).await?;
+            let controller = create_ble_controller(&std).await?;
             let result = async {
-                match select_target(&controller, Some(&device)) {
+                match select_target(controller.devices(), Some(&device)) {
                     Target::One(d) => {
                         print_json(
                             ok(controller.set_gm(&nid(&d), js::js_number(&value)).await)?.as_ref(),
@@ -280,7 +281,7 @@ pub async fn run(command: BleCommand) -> Result<()> {
             broadcast,
             std,
         } => {
-            let controller = create_controller(&std, BLE).await?;
+            let controller = create_ble_controller(&std).await?;
             let args = parse_json_object(&args)?;
             let data = ok(controller
                 .batch(
@@ -299,7 +300,7 @@ pub async fn run(command: BleCommand) -> Result<()> {
             targets,
             std,
         } => {
-            let controller = create_controller(&std, BLE).await?;
+            let controller = create_ble_controller(&std).await?;
             let data = ok(controller
                 .fade(
                     split_targets(&targets),
@@ -356,8 +357,29 @@ pub async fn run(command: BleCommand) -> Result<()> {
             body.insert("restore".into(), json!(!program.no_restore));
             run_program(&program, body).await
         }
-        BleCommand::Microphone { .. } => {
-            not_implemented("ble microphone (live microphone capture)")
+        BleCommand::Microphone {
+            device,
+            media,
+            program,
+        } => {
+            let device = device
+                .as_deref()
+                .map_or(json!(0), |d| js::num(js::js_number(d)));
+            let mut body = Map::new();
+            body.insert("kind".into(), json!("audio"));
+            body.insert(
+                "targets".into(),
+                program_targets(program.targets.as_deref()),
+            );
+            body.insert(
+                "source".into(),
+                json!({ "kind": "microphone", "device": device }),
+            );
+            body.insert("duration".into(), js::num(js::js_number(&media.seconds)));
+            body.insert("maxBrightness".into(), js::num(js::js_number(&media.max)));
+            body.insert("gain".into(), js::num(js::js_number(&media.gain)));
+            body.insert("restore".into(), json!(!program.no_restore));
+            run_program(&program, body).await
         }
         BleCommand::Picker {
             targets,
@@ -389,12 +411,21 @@ pub async fn run(command: BleCommand) -> Result<()> {
                     Some(json!({ "x": n(0), "y": n(1), "width": n(2), "height": n(3) }))
                 }
             };
-            let Some(image) = image else {
-                return not_implemented("ble picker --camera (live camera capture)");
-            };
             let mut source = Map::new();
-            source.insert("kind".into(), json!("image-file"));
-            source.insert("file".into(), json!(realpath(&image)?));
+            match image {
+                Some(image) => {
+                    source.insert("kind".into(), json!("image-file"));
+                    source.insert("file".into(), json!(realpath(&image)?));
+                }
+                None => {
+                    let device = camera
+                        .as_deref()
+                        .filter(|c| !c.is_empty())
+                        .map_or(json!(0), |c| js::num(js::js_number(c)));
+                    source.insert("kind".into(), json!("camera"));
+                    source.insert("device".into(), device);
+                }
+            }
             if let Some(region) = region {
                 source.insert("region".into(), region);
             }
@@ -419,7 +450,7 @@ pub async fn run(command: BleCommand) -> Result<()> {
             {
                 bail!("Use jobs list, jobs status ID, or jobs stop ID");
             }
-            let controller = create_controller(&std, BLE).await?;
+            let controller = create_ble_controller(&std).await?;
             let data = ok(match action.as_str() {
                 "stop" => {
                     controller
@@ -520,6 +551,62 @@ fn id_of(status: &Map<String, Value>) -> String {
         .to_string()
 }
 
+/// Captures `source` with ffmpeg and posts the latest sample to the daemon's
+/// job until the job ends, the capture ends, or the CLI is interrupted.
+async fn stream_samples(
+    controller: &BleHttp,
+    source: &MediaSource,
+    status: &mut Map<String, Value>,
+    interrupted: &Arc<AtomicBool>,
+) -> Result<()> {
+    let capture = Signal::new();
+    let watcher = {
+        let (capture, interrupted) = (capture.clone(), interrupted.clone());
+        tokio::spawn(async move {
+            while !interrupted.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            capture.abort_with(BleError::msg("CLI capture interrupted"));
+        })
+    };
+    let result = async {
+        let mut process = MediaProcess::spawn(source).map_err(|error| anyhow!("{error}"))?;
+        let streamed = async {
+            let id = id_of(status);
+            while let Some(sample) = process
+                .next(&capture)
+                .await
+                .map_err(|error| anyhow!("{error}"))?
+            {
+                *status = program_status(ok(controller.get_programs(Some(&id)).await)?.as_ref())?;
+                if !matches!(state_of(status), "preparing" | "running") {
+                    break;
+                }
+                let sample = serde_json::to_value(sample)?;
+                if let Err(error) = ok(controller.program_sample(&id, sample).await) {
+                    *status =
+                        program_status(ok(controller.get_programs(Some(&id)).await)?.as_ref())?;
+                    if !matches!(state_of(status), "preparing" | "running") {
+                        break;
+                    }
+                    return Err(error);
+                }
+            }
+            Ok(())
+        };
+        // Ctrl-C must not wait for a stalled daemon request to time out.
+        let streamed = tokio::select! {
+            result = streamed => result,
+            () = capture.cancelled() => Err(anyhow!("CLI capture interrupted")),
+        };
+        process.stop().await;
+        streamed
+    }
+    .await;
+    watcher.abort();
+    result
+}
+
 fn watch_interrupts() -> Arc<AtomicBool> {
     let flag = Arc::new(AtomicBool::new(false));
     let sigint = flag.clone();
@@ -542,9 +629,41 @@ fn watch_interrupts() -> Arc<AtomicBool> {
     flag
 }
 
-/// `run()` from program.ts for daemon-owned sources (timelines and media files).
-async fn run_program(options: &ProgramOpts, body: Map<String, Value>) -> Result<()> {
-    let controller = create_controller(&options.std, BLE).await?;
+/// `run()` from program.ts. Timelines and media files run in the daemon; live
+/// camera and microphone capture runs here, and the daemon gets the samples.
+async fn run_program(options: &ProgramOpts, mut body: Map<String, Value>) -> Result<()> {
+    let source = body
+        .get("source")
+        .filter(|source| !source.is_null())
+        .map(MediaSource::from_json)
+        .transpose()
+        .map_err(|error| anyhow!("{error}"))?;
+    let local = source.filter(|source| {
+        matches!(
+            source,
+            MediaSource::Camera { .. } | MediaSource::Microphone { .. }
+        )
+    });
+    if local.is_some() && options.background {
+        bail!(
+            "Live camera/microphone capture stays with this CLI; use files or timelines for background jobs"
+        );
+    }
+    if let Some(local) = &local {
+        // Check the capture before starting the job: starting it replaces any
+        // program already running on the targets.
+        MediaProcess::check(local).map_err(|error| anyhow!("{error}"))?;
+        let media = if matches!(local, MediaSource::Camera { .. }) {
+            "image"
+        } else {
+            "audio"
+        };
+        body.insert(
+            "source".into(),
+            json!({ "kind": "samples", "media": media }),
+        );
+    }
+    let controller = create_ble_controller(&options.std).await?;
     let interrupted = watch_interrupts();
     let mut status =
         program_status(ok(controller.start_program(Value::Object(body)).await)?.as_ref())?;
@@ -556,6 +675,15 @@ async fn run_program(options: &ProgramOpts, body: Map<String, Value>) -> Result<
     if options.background {
         print_json(Some(&Value::Object(status)));
         return Ok(());
+    }
+    if let Some(local) = local {
+        let result = stream_samples(&controller, &local, &mut status, &interrupted).await;
+        if let Err(error) = result
+            && !interrupted.load(Ordering::SeqCst)
+        {
+            ok(controller.stop_program(&id_of(&status)).await)?;
+            return Err(error);
+        }
     }
     while matches!(state_of(&status), "preparing" | "running" | "restoring") {
         if interrupted.load(Ordering::SeqCst) {
