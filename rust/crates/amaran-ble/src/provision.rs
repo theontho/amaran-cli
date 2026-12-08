@@ -393,8 +393,8 @@ async fn run_provisioning(
             // The light takes one address per element; the checked range is `elements`.
             if u16::from(capabilities.elements) > elements {
                 return Err(BleError::msg(format!(
-                    "The light has {} elements but only {elements} addresses from {address} were \
-                     checked as free; pass --address for a larger free range",
+                    "The light has {} elements; at most {elements} are supported, starting at \
+                     address {address}",
                     capabilities.elements
                 )));
             }
@@ -444,28 +444,23 @@ async fn run_provisioning(
 }
 
 /// Template models (relative) that receive explicitly requested groups: the
-/// ones the template subscribes to any group, or, for a template with no
-/// group memberships, its subscribable native group model.
+/// ones the template subscribes to any group, plus its subscribable native
+/// group model.
 fn group_targets(plan: &TemplatePlan) -> Vec<MeshModel> {
-    let subscribed: Vec<MeshModel> = plan
-        .models
-        .iter()
-        .filter(|item| item.subscribable && !item.groups.is_empty())
-        .map(|item| item.model)
-        .collect();
-    if !subscribed.is_empty() {
-        return subscribed;
-    }
     plan.models
         .iter()
         .filter(|item| {
             item.subscribable
-                && item.model.company.is_none()
-                && item.model.model == NATIVE_GROUP_MODEL
+                && (!item.groups.is_empty()
+                    || (item.model.company.is_none() && item.model.model == NATIVE_GROUP_MODEL))
         })
         .map(|item| item.model)
         .collect()
 }
+
+/// Unicast addresses mesh.json accounts for per fixture (its validator checks
+/// `address` and `address + 1`). Lights with more elements are refused.
+const FIXTURE_ADDRESSES: u16 = 2;
 
 fn next_address(config: &MeshConfig, elements: u16, reserved: &[u16]) -> Result<u16> {
     let mut candidate = config
@@ -640,13 +635,21 @@ pub async fn provision(
         plan.models.len()
     );
 
-    let elements = plan
+    let template_elements = plan
         .composition
         .models
         .iter()
         .map(|m| m.element + 1)
         .max()
         .unwrap_or(1);
+    if template_elements > FIXTURE_ADDRESSES {
+        return Err(BleError::msg(format!(
+            "Template {} has {template_elements} elements; mesh.json supports at most \
+             {FIXTURE_ADDRESSES} per fixture",
+            plan.key
+        )));
+    }
+    let elements = FIXTURE_ADDRESSES;
     let address = match options.address {
         Some(address) => {
             if let Some(taken) = reserved_in(&config, &options.reserved, address, elements) {
@@ -716,9 +719,9 @@ pub async fn provision(
             )));
         }
     };
-    if u16::from(capabilities.elements) != elements {
+    if u16::from(capabilities.elements) != template_elements {
         eprintln!(
-            "Device has {} element(s); template has {elements}",
+            "Device has {} element(s); template has {template_elements}",
             capabilities.elements
         );
     }
@@ -807,6 +810,7 @@ mod tests {
     /// A PB-GATT light built from the same mesh primitives as the provisioner.
     struct FakeLight {
         ending: Ending,
+        elements: u8,
         saved: Arc<Mutex<bool>>,
         random: [u8; 16],
         state: Mutex<DeviceState>,
@@ -817,6 +821,7 @@ mod tests {
         fn new(ending: Ending, saved: Arc<Mutex<bool>>) -> Self {
             Self {
                 ending,
+                elements: 1,
                 saved,
                 random: [7; 16],
                 state: Mutex::new(DeviceState {
@@ -841,7 +846,7 @@ mod tests {
             match pdu[0] {
                 0x00 => {
                     st.inputs.push(pdu[1]);
-                    let capabilities = [1u8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+                    let capabilities = [self.elements, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
                     st.inputs.extend_from_slice(&capabilities);
                     drop(st);
                     let mut out = vec![0x01];
@@ -1111,6 +1116,47 @@ mod tests {
             ],
         };
         assert_eq!(group_targets(&plan), vec![model(NATIVE_GROUP_MODEL)]);
+
+        // Another model's memberships do not crowd out the native group model.
+        let mut mixed = plan.clone();
+        mixed.models[0].subscribable = true;
+        mixed.models[0].groups = vec![0xc000];
+        assert_eq!(
+            group_targets(&mixed),
+            vec![model(2), model(NATIVE_GROUP_MODEL)]
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_a_light_with_more_elements_than_its_address_range() {
+        let saved = Arc::new(Mutex::new(false));
+        let mut light = FakeLight::new(Ending::Complete, saved.clone());
+        light.elements = 3;
+        let light = Arc::new(light);
+        let adapter = FakeAdapter {
+            light: light.clone(),
+            uuids: vec![RAY],
+        };
+        let mut persist = |_: [u8; 16]| -> Result<()> {
+            *saved.lock().unwrap() = true;
+            Ok(())
+        };
+        let (stage, error) = run_provisioning(
+            &adapter,
+            "light-0",
+            &[0x11; 16],
+            0,
+            8,
+            FIXTURE_ADDRESSES,
+            false,
+            &mut persist,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(stage, Stage::BeforeData), "{error}");
+        assert!(error.to_string().contains("3 elements"), "{error}");
+        assert!(!*saved.lock().unwrap());
+        assert!(light.state.lock().unwrap().data.is_none());
     }
 
     #[test]
