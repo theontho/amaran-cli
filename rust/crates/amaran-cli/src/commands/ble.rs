@@ -595,8 +595,12 @@ async fn stream_samples(
                 }
             }
             Ok(())
-        }
-        .await;
+        };
+        // Ctrl-C must not wait for a stalled daemon request to time out.
+        let streamed = tokio::select! {
+            result = streamed => result,
+            () = capture.cancelled() => Err(anyhow!("CLI capture interrupted")),
+        };
         process.stop().await;
         streamed
     }
@@ -632,6 +636,7 @@ fn watch_interrupts() -> Arc<AtomicBool> {
 async fn run_program(options: &ProgramOpts, mut body: Map<String, Value>) -> Result<()> {
     let source = body
         .get("source")
+        .filter(|source| !source.is_null())
         .map(MediaSource::from_json)
         .transpose()
         .map_err(|error| anyhow!("{error}"))?;
@@ -647,6 +652,9 @@ async fn run_program(options: &ProgramOpts, mut body: Map<String, Value>) -> Res
         );
     }
     if let Some(local) = &local {
+        // Check the capture before starting the job: starting it replaces any
+        // program already running on the targets.
+        MediaProcess::check(local).map_err(|error| anyhow!("{error}"))?;
         let media = if matches!(local, MediaSource::Camera { .. }) {
             "image"
         } else {

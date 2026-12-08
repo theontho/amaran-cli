@@ -445,6 +445,32 @@ fn live_capture_stays_with_the_cli() {
     let run = cli.run(&["ble", "microphone", "65"]);
     assert_eq!(run.status, 1);
     assert!(!run.stderr.is_empty());
+    // So is the camera crop: starting a job would replace programs already
+    // running on the targets, so a bad crop must fail before the daemon is reached.
+    let run = cli.run(&[
+        "ble",
+        "picker",
+        "--targets",
+        "ray",
+        "--camera",
+        "0",
+        "--region",
+        "1270,0,20,20",
+    ]);
+    assert_eq!(run.status, 1);
+    assert!(
+        run.stderr
+            .contains("Camera crop is outside the 1280x720 capture"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.stderr.contains("Unable to reach"), "{}", run.stderr);
+    // A timeline with `"source": null` has no media source; it goes to the daemon.
+    let timeline = cli.dir.path().join("timeline.json");
+    std::fs::write(&timeline, r#"{"cues":[],"source":null}"#).unwrap();
+    let run = cli.run(&["ble", "program", timeline.to_str().unwrap()]);
+    assert_eq!(run.status, 1);
+    assert!(run.stderr.contains("Unable to reach"), "{}", run.stderr);
 }
 
 #[test]
