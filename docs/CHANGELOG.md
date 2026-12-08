@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Rust live capture**: `ble microphone` and `ble picker --camera` now work in the Rust CLI. As in the Node CLI, capture runs locally with ffmpeg (macOS AVFoundation) and only the reduced samples are sent to the daemon, so the daemon can run on another machine. When ffmpeg fails, the error now carries ffmpeg's own message (for example a camera permission error) instead of only its exit code.
+
 - **Ray 120c night colours**: Simulated CCT below the Ray 120c's native 2300K now uses its own camera-matched HSI table, so night mode reaches the same deep orange as the 150c instead of a pale peach. Other fixtures keep the existing table.
 
 ## [1.13.0] - 2026-12-07

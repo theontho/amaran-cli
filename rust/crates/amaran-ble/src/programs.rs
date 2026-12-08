@@ -594,11 +594,13 @@ struct ProcessState {
     ended: bool,
 }
 
-/// An ffmpeg capture reduced to the most recent sample.
-struct MediaProcess {
+/// An ffmpeg capture reduced to the most recent sample. The daemon uses it
+/// for media files; the CLI uses it for live camera and microphone capture.
+pub struct MediaProcess {
     child: tokio::process::Child,
     state: Arc<Mutex<ProcessState>>,
     wake: Arc<Notify>,
+    stderr: Arc<Mutex<String>>,
 }
 
 impl MediaProcess {
@@ -617,7 +619,7 @@ impl MediaProcess {
         )?)
     }
 
-    fn spawn(source: &MediaSource) -> Result<Self> {
+    pub fn spawn(source: &MediaSource) -> Result<Self> {
         let command = Self::command(source)?;
         let mut child = tokio::process::Command::new(media_executable()?)
             .args(&command.args)
@@ -679,11 +681,16 @@ impl MediaProcess {
                 wake.notify_one();
             });
         }
-        let _ = stderr_text;
-        Ok(Self { child, state, wake })
+        Ok(Self {
+            child,
+            state,
+            wake,
+            stderr: stderr_text,
+        })
     }
 
-    async fn next(&mut self, signal: &Signal) -> Result<Option<MediaSample>> {
+    /// The most recent sample, or `None` once ffmpeg has ended cleanly.
+    pub async fn next(&mut self, signal: &Signal) -> Result<Option<MediaSample>> {
         loop {
             signal.check()?;
             {
@@ -707,17 +714,24 @@ impl MediaProcess {
             }
         }
         match self.child.wait().await {
-            Ok(status) if !status.success() && !signal.is_aborted() => Err(BleError::msg(format!(
-                "ffmpeg exited {}",
-                status
-                    .code()
-                    .map_or_else(|| "by signal".into(), |code| code.to_string())
-            ))),
+            Ok(status) if !status.success() && !signal.is_aborted() => {
+                let stderr = self.stderr.lock().unwrap().trim().to_string();
+                Err(BleError::msg(if stderr.is_empty() {
+                    format!(
+                        "ffmpeg exited {}",
+                        status
+                            .code()
+                            .map_or_else(|| "by signal".into(), |code| code.to_string())
+                    )
+                } else {
+                    stderr
+                }))
+            }
             _ => Ok(None),
         }
     }
 
-    async fn stop(mut self) {
+    pub async fn stop(mut self) {
         let _ = self.child.start_kill();
         let _ = tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await;
     }

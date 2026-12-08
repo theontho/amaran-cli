@@ -391,15 +391,13 @@ fn validates_config_option_values() {
 #[test]
 fn later_phase_commands_fail_clearly() {
     let cli = Cli::new();
-    for args in [vec!["desktop", "discover"], vec!["ble", "microphone"]] {
-        let run = cli.run(&args);
-        assert_eq!(run.status, 1, "{args:?}");
-        assert!(
-            run.stderr.contains("not yet implemented in the Rust port"),
-            "{args:?}: {}",
-            run.stderr
-        );
-    }
+    let run = cli.run(&["desktop", "discover"]);
+    assert_eq!(run.status, 1);
+    assert!(
+        run.stderr.contains("not yet implemented in the Rust port"),
+        "{}",
+        run.stderr
+    );
     // Service mode prefixes every console line with an ISO timestamp (enableGlobalTimestamps).
     let run = cli.run(&["--service-mode", "auto-cct", "--lat", "abc", "--lon", "1"]);
     assert_eq!(run.status, 1);
@@ -416,6 +414,37 @@ fn later_phase_commands_fail_clearly() {
         "{}",
         run.stderr
     );
+}
+
+#[test]
+fn live_capture_stays_with_the_cli() {
+    let cli = Cli::new();
+    for args in [
+        vec!["ble", "microphone", "--background"],
+        vec![
+            "ble",
+            "picker",
+            "--targets",
+            "ray",
+            "--camera",
+            "0",
+            "--background",
+        ],
+    ] {
+        let run = cli.run(&args);
+        assert_eq!(run.status, 1, "{args:?}");
+        assert!(
+            run.stderr.contains(
+                "Live camera/microphone capture stays with this CLI; use files or timelines for background jobs"
+            ),
+            "{args:?}: {}",
+            run.stderr
+        );
+    }
+    // The device index is validated before anything is started.
+    let run = cli.run(&["ble", "microphone", "65"]);
+    assert_eq!(run.status, 1);
+    assert!(!run.stderr.is_empty());
 }
 
 #[test]
