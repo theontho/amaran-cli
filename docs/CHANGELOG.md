@@ -2,7 +2,7 @@
 
 ## [1.13.0] - 2026-12-07
 
-- **Rust port**: Added a Rust implementation of the CLI, circadian engine and BLE daemon (`rust/`), with the same commands, config files and output. It is checked against the TypeScript code with golden vectors and translated test suites. It runs on Linux through BlueZ, without taking `hci0` down. See `rust/README.md`.
+- **Rust port**: Added a Rust implementation of the CLI, circadian engine and BLE daemon (`rust/`), with the same config files and output. Not yet ported: the Amaran Desktop backend, `desktop discover` and firmware updates, and live microphone and camera capture. It is checked against the TypeScript code with golden vectors and translated test suites. It runs on Linux through BlueZ, without taking `hci0` down. See `rust/README.md`.
 - **Provisioning**: The Rust CLI provisions factory-fresh fixtures over PB-GATT without Amaran Desktop (`ble mesh provision`, `ble mesh template`). It copies a template fixture's AppKey bindings and group subscriptions, saves the Device Key before the light joins the mesh, refuses ambiguous UUID prefixes and fixtures with more than two elements, and can reserve another sender's source address (`--reserve`).
 - **Fixtures**: Added the Amaran Ray 120c (`ray-120c`), a colour fixture with a native 2300–10000K range, to both CLIs, the daemon and native effects.
 - **Circadian**: `config --circadian-runner daemon` runs the circadian loop inside the BLE daemon instead of starting a process every minute.
