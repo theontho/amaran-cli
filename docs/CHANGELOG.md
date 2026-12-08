@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Ray 120c night colours**: Simulated CCT below the Ray 120c's native 2300K now uses its own camera-matched HSI table, so night mode reaches the same deep orange as the 150c instead of a pale peach. Other fixtures keep the existing table.
+
 ## [1.13.0] - 2026-12-07
 
 - **Rust port**: Added a Rust implementation of the CLI, circadian engine and BLE daemon (`rust/`), with the same config files and output. Not yet ported: the Amaran Desktop backend, `desktop discover` and firmware updates, live microphone and camera capture, and IP geolocation (set a location with `--lat`/`--lon` or `config --lat --lon`). It is checked against the TypeScript code with golden vectors and translated test suites. It runs on Linux through BlueZ, without taking `hci0` down. See `rust/README.md`.

@@ -65,8 +65,13 @@ export function estimateLux(
   return Math.round((fullOutput * state.intensity) / 1000);
 }
 
-export function simulatedCctForState(state: FixtureState, nativeMin: number, nativeMax: number): number | undefined {
-  return state.mode === 'hsi' ? inferSimulatedKelvin(state.hue, state.sat, nativeMin, nativeMax) : undefined;
+export function simulatedCctForState(
+  state: FixtureState,
+  nativeMin: number,
+  nativeMax: number,
+  model?: string
+): number | undefined {
+  return state.mode === 'hsi' ? inferSimulatedKelvin(state.hue, state.sat, nativeMin, nativeMax, model) : undefined;
 }
 
 const defaults = (keys: string[]): DashboardSettings => ({

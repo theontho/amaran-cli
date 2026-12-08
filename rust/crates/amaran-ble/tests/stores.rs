@@ -203,14 +203,14 @@ fn interpolates_calibrated_cct_output_and_scales_it_by_live_brightness() {
         sat: Some(20),
         ..state.clone()
     };
-    assert_eq!(simulated_cct_for_state(&cool, 2500, 7500), Some(9000));
+    assert_eq!(simulated_cct_for_state(&cool, 2500, 7500, None), Some(9000));
     let green = FixtureState {
         mode: Mode::Hsi,
         hue: Some(120),
         sat: Some(50),
         ..state
     };
-    assert_eq!(simulated_cct_for_state(&green, 2500, 7500), None);
+    assert_eq!(simulated_cct_for_state(&green, 2500, 7500, None), None);
 }
 
 #[test]

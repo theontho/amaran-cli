@@ -71,7 +71,10 @@ export function createBleServer(
       const simulatedCct = Object.fromEntries(
         controller.config.lights.map((light) => {
           const caps = capabilities(light);
-          return [light.key, simulatedCctForState(lighting[light.key], caps.cct_min, caps.cct_max) ?? null];
+          return [
+            light.key,
+            simulatedCctForState(lighting[light.key], caps.cct_min, caps.cct_max, light.model) ?? null,
+          ];
         })
       );
       return dashboard.saveStatus({

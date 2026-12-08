@@ -315,7 +315,7 @@ export class VerifiedController {
         caps.hsi_support && (kelvin < caps.cct_min || kelvin > caps.cct_max) ? ('hsi' as const) : ('cct' as const);
       const prepared = (() => {
         if (strategy === 'hsi') {
-          const target = kelvinToHSI(kelvin);
+          const target = kelvinToHSI(kelvin, light.model);
           return this.prepare(light, 'hsi', { ...target, brightness: body.brightness }, state);
         }
         return this.prepare(light, 'cct', { ...body, kelvin: Math.min(kelvin, caps.cct_max) }, state);
@@ -914,7 +914,7 @@ export class VerifiedController {
     if (action === 'simulated-cct') {
       const kelvin = numberInRange(body.kelvin, 'simulated CCT', SIMULATED_CCT_MIN, SIMULATED_CCT_MAX);
       if (kelvin >= caps.cct_min && kelvin <= caps.cct_max) return this.prepare(light, 'cct', body, previous);
-      return this.prepare(light, 'hsi', { ...kelvinToHSI(kelvin), brightness: body.brightness }, previous);
+      return this.prepare(light, 'hsi', { ...kelvinToHSI(kelvin, light.model), brightness: body.brightness }, previous);
     }
     if (action === 'color')
       return this.prepare(

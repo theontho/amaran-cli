@@ -219,8 +219,9 @@ async fn refresh_once(state: &AppState) -> Result<DashboardStatus> {
     for light in &config.lights {
         let caps = capabilities(light);
         let state_of = lighting.get(&light.key);
-        let simulated =
-            state_of.and_then(|state| simulated_cct_for_state(state, caps.cct_min, caps.cct_max));
+        let simulated = state_of.and_then(|state| {
+            simulated_cct_for_state(state, caps.cct_min, caps.cct_max, Some(light.model))
+        });
         simulated_cct.insert(light.key.clone(), simulated);
         let lux = state_of.and_then(|s| {
             estimate_lux(
