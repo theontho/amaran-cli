@@ -42,7 +42,14 @@ const PROXY_PROVEN_MS = 300_000;
 const FORCED_GAP_MS = 60_000;
 /** Cooldown for a fixture that stopped answering: doubles per miss after a cooldown ends, capped. */
 const SILENT_MIN_MS = 60_000;
-const SILENT_MAX_MS = 600_000;
+const SILENT_MAX_MS = 120_000;
+
+/** `states` in the order of `lights` (reads may happen in another order). */
+function inOrder<T>(lights: { key: string }[], states: Record<string, T>): Record<string, T> {
+  const ordered: Record<string, T> = {};
+  for (const light of lights) if (light.key in states) ordered[light.key] = states[light.key];
+  return { ...ordered, ...states };
+}
 export interface MeshLink {
   readonly ready: boolean;
   readonly connectionStatus?: ConnectionStatus;
@@ -499,7 +506,7 @@ export class VerifiedController {
     const lights = keys.map((key) => this.light(key));
     return this.serialize(async () => {
       const result: Record<string, FixtureState> = {};
-      for (const light of lights) {
+      for (const light of this.byReach(lights)) {
         const state = await this.readWithReconnect(light.address, signal);
         if (!capabilities(light).gm_support) state.gm = undefined;
         if (includeFans) {
@@ -510,7 +517,7 @@ export class VerifiedController {
         }
         result[light.key] = state;
       }
-      return result;
+      return inOrder(lights, result);
     }, signal);
   }
 
@@ -783,11 +790,11 @@ export class VerifiedController {
     const speed = desired === undefined ? undefined : validateFanRpm(desired, rpm);
     return this.serialize(async () => {
       const states: Record<string, FanState> = {};
-      for (const light of lights) {
+      for (const light of desired === undefined ? this.byReach(lights) : lights) {
         states[light.key] = await this.readFanWithReconnect(light.address, signal);
         if (desired !== undefined) await this.validateFan(light, desired, states[light.key], speed, signal);
       }
-      if (desired === undefined) return states;
+      if (desired === undefined) return inOrder(lights, states);
       const applied: string[] = [];
       for (const light of lights) {
         try {
@@ -1034,6 +1041,23 @@ export class VerifiedController {
   /** When a fixture's silence last replaced the proxy connection. */
   private forcedAt?: number;
 
+  /**
+   * `lights` in the order to read them: those that answered most recently first, those cooling down after a miss
+   * last. Reading a fixture that answers first proves the proxy before a silent one can time out.
+   */
+  private byReach<T extends { address: number }>(lights: T[]): T[] {
+    const now = performance.now();
+    const rank = (light: T) => ({
+      cooling: (this.silent.get(light.address)?.until ?? 0) > now ? 1 : 0,
+      heard: this.heardAt.get(light.address) ?? Number.NEGATIVE_INFINITY,
+    });
+    return [...lights].sort((a, b) => {
+      const x = rank(a);
+      const y = rank(b);
+      return x.cooling - y.cooling || (y.heard === x.heard ? 0 : y.heard > x.heard ? 1 : -1);
+    });
+  }
+
   /** A new proxy connection: replies through the previous one prove nothing about it. Cooldowns stay. */
   private connected() {
     this.heardAt.clear();
@@ -1122,7 +1146,10 @@ export class VerifiedController {
   }
 
   private async telemetryWithReconnect<T>(address: number, read: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-    for (let attempt = 0; attempt < 3; attempt++) {
+    // A fixture cooling down after a miss gets a single attempt, so a few fixtures without power don't hold up reads
+    // of the ones that answer.
+    const attempts = (this.silent.get(address)?.until ?? 0) > performance.now() ? 1 : 3;
+    for (let attempt = 0; attempt < attempts; attempt++) {
       signal?.throwIfAborted();
       if (!this.link.ready) {
         try {
@@ -1141,7 +1168,7 @@ export class VerifiedController {
         return value;
       } catch (error) {
         if (signal?.aborted) throw error;
-        if (attempt === 2) {
+        if (attempt === attempts - 1) {
           this.missed(address);
           throw error;
         }

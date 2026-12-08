@@ -1076,6 +1076,32 @@ describe('verified command execution', () => {
     expect(link.send).toHaveBeenCalledTimes(2);
     expect(link.disconnect).not.toHaveBeenCalled();
   });
+  it('reads fixtures that answered first in snapshots and keeps the requested order', async () => {
+    const link = fakeLink();
+    const controller = new VerifiedController(config, link);
+    await controller.execute('back', 'state', {});
+    vi.mocked(link.readState).mockClear();
+    const states = await controller.snapshot(['desk', 'back'], false);
+    expect(vi.mocked(link.readState).mock.calls.map(([address]) => address)).toEqual([10, 6]);
+    expect(Object.keys(states)).toEqual(['desk', 'back']);
+  });
+  it('gives a cooling fixture a single read attempt', async () => {
+    const link = fakeLink();
+    const controller = new VerifiedController(config, link);
+    await controller.execute('back', 'state', {});
+    const answer = vi.mocked(link.readState).getMockImplementation() as
+      | ((address: number) => ReturnType<typeof link.readState>)
+      | undefined;
+    vi.mocked(link.readState).mockImplementation(async (address: number) => {
+      if (address === 6) throw new Error('BLE access response timed out');
+      if (!answer) throw new Error('No readState implementation');
+      return answer(address);
+    });
+    await expect(controller.execute('desk', 'state', {})).rejects.toThrow('timed out');
+    const reads = vi.mocked(link.readState).mock.calls.length;
+    await expect(controller.execute('desk', 'state', {})).rejects.toThrow('timed out');
+    expect(vi.mocked(link.readState).mock.calls.length).toBe(reads + 1);
+  });
   it('does not let replies through an earlier connection vouch for a new one', async () => {
     const link = fakeLink();
     const controller = new VerifiedController(config, link);

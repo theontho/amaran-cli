@@ -46,6 +46,18 @@ pub type Args = Map<String, Value>;
 /// Fixture-keyed results in request order.
 pub type States<T> = IndexMap<String, T>;
 
+/// `states` in the order of `lights` (reads may happen in another order).
+fn in_order<T>(lights: &[MeshLight], mut states: States<T>) -> States<T> {
+    let mut ordered = States::new();
+    for light in lights {
+        if let Some(state) = states.shift_remove(&light.key) {
+            ordered.insert(light.key.clone(), state);
+        }
+    }
+    ordered.extend(states);
+    ordered
+}
+
 const QUEUE_LIMIT: usize = 16;
 const QUEUE_EXPIRY_MS: i64 = 45_000;
 const TINT_EFFECTS: [Effect; 6] = [
@@ -308,7 +320,7 @@ const PROXY_PROVEN_MS: i64 = 300_000;
 const FORCED_GAP_MS: i64 = 60_000;
 /// Cooldown for a fixture that stopped answering: doubles per miss, capped.
 const SILENT_MIN_MS: i64 = 60_000;
-const SILENT_MAX_MS: i64 = 600_000;
+const SILENT_MAX_MS: i64 = 120_000;
 
 /// Tells a silent fixture (switched off at the wall, out of range) apart from
 /// a broken proxy connection, so one dead fixture does not make the daemon
@@ -655,6 +667,35 @@ impl VerifiedController {
             .missed(address, monotonic_ms());
     }
 
+    /// `lights` in the order to read them: those that answered most recently
+    /// first, those cooling down after a miss last. Reading a fixture that
+    /// answers first proves the proxy before a silent one can time out.
+    fn by_reach(&self, lights: &[MeshLight]) -> Vec<MeshLight> {
+        let now = monotonic_ms();
+        let reach = self.inner.reach.lock().unwrap();
+        let mut ordered = lights.to_vec();
+        ordered.sort_by_key(|light| {
+            let cooling = reach
+                .silent
+                .get(&light.address)
+                .is_some_and(|(until, _)| now < *until);
+            let heard = reach.heard_at.get(&light.address).copied();
+            (cooling, std::cmp::Reverse(heard))
+        });
+        ordered
+    }
+
+    fn cooling(&self, address: u16) -> bool {
+        let now = monotonic_ms();
+        self.inner
+            .reach
+            .lock()
+            .unwrap()
+            .silent
+            .get(&address)
+            .is_some_and(|(until, _)| now < *until)
+    }
+
     fn may_reconnect_for(&self, address: u16) -> bool {
         self.inner
             .reach
@@ -674,7 +715,10 @@ impl VerifiedController {
         Fut: Future<Output = Result<T>>,
     {
         let link = &self.inner.link;
-        for attempt in 0..3 {
+        // A fixture cooling down after a miss gets a single attempt, so a few
+        // fixtures without power don't hold up reads of the ones that answer.
+        let attempts = if self.cooling(address) { 1 } else { 3 };
+        for attempt in 0..attempts {
             check(signal)?;
             if !link.ready() {
                 link.connect().await.map_err(|error| match error {
@@ -696,7 +740,7 @@ impl VerifiedController {
                     if signal.is_some_and(Signal::is_aborted) {
                         return Err(error);
                     }
-                    if attempt == 2 {
+                    if attempt + 1 == attempts {
                         self.missed(address);
                         return Err(error);
                     }
@@ -1370,7 +1414,7 @@ impl VerifiedController {
         self.serialize(signal, move |this| async move {
             let signal = task_signal.as_ref();
             let mut result = States::new();
-            for light in &lights {
+            for light in &this.by_reach(&lights) {
                 let mut state = this.read_state(light.address, signal).await?;
                 if !capabilities(light).gm_support {
                     state.gm = None;
@@ -1390,7 +1434,7 @@ impl VerifiedController {
                 }
                 result.insert(light.key.clone(), state);
             }
-            Ok(result)
+            Ok(in_order(&lights, result))
         })
         .await
     }
@@ -1888,14 +1932,19 @@ impl VerifiedController {
         self.serialize(signal, move |this| async move {
             let signal = task_signal.as_ref();
             let mut states = States::new();
-            for light in &lights {
+            let reads = if desired.is_some() {
+                lights.clone()
+            } else {
+                this.by_reach(&lights)
+            };
+            for light in &reads {
                 let state = this.read_fan(light.address, signal).await?;
                 if let Some(desired) = desired {
                     this.validate_fan(light, desired, &state, speed, signal).await?;
                 }
                 states.insert(light.key.clone(), state);
             }
-            let Some(desired) = desired else { return Ok(states) };
+            let Some(desired) = desired else { return Ok(in_order(&lights, states)) };
             let mut applied: Vec<String> = Vec::new();
             for light in &lights {
                 let result = match check(signal) {

@@ -329,6 +329,8 @@ pub struct FakeLink {
     pub read_gate: Mutex<Option<watch::Receiver<bool>>>,
     /// Fixtures that never answer (switched off at the wall).
     pub silent: Mutex<std::collections::HashSet<u16>>,
+    /// Addresses of state reads, in order.
+    pub read_order: Mutex<Vec<u16>>,
 }
 
 pub type ConfigResponder = Box<dyn FnMut(u16, &[u8]) -> Result<Vec<u8>> + Send>;
@@ -356,6 +358,7 @@ impl FakeLink {
             fail_reads_after_send: AtomicBool::new(false),
             read_gate: Mutex::new(None),
             silent: Mutex::new(std::collections::HashSet::new()),
+            read_order: Mutex::new(Vec::new()),
         })
     }
 
@@ -420,6 +423,7 @@ impl MeshLink for FakeLink {
     }
     async fn read_state(&self, address: u16) -> Result<FixtureState> {
         self.state_reads.fetch_add(1, Ordering::SeqCst);
+        self.read_order.lock().unwrap().push(address);
         let gate = self.read_gate.lock().unwrap().clone();
         if let Some(mut gate) = gate {
             let _ = gate.wait_for(|open| *open).await;
