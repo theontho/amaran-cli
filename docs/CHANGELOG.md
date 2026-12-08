@@ -1,5 +1,20 @@
 ## Unreleased
 
+## [1.13.0] - 2026-12-07
+
+- **Rust port**: Added a Rust implementation of the CLI, circadian engine and BLE daemon (`rust/`), with the same config files and output. Not yet ported: the Amaran Desktop backend, `desktop discover` and firmware updates, live microphone and camera capture, and IP geolocation (set a location with `--lat`/`--lon` or `config --lat --lon`). It is checked against the TypeScript code with golden vectors and translated test suites. It runs on Linux through BlueZ, without taking `hci0` down. See `rust/README.md`.
+- **Provisioning**: The Rust CLI provisions factory-fresh fixtures over PB-GATT without Amaran Desktop (`ble mesh provision`, `ble mesh template`). It copies a template fixture's AppKey bindings and group subscriptions, saves the Device Key before the light joins the mesh, refuses ambiguous UUID prefixes and fixtures with more than two elements, and can reserve another sender's source address (`--reserve`).
+- **Fixtures**: Added the Amaran Ray 120c (`ray-120c`), a colour fixture with a native 2300–10000K range, to both CLIs, the daemon and native effects.
+- **Circadian**: `config --circadian-runner daemon` runs the circadian loop inside the BLE daemon instead of starting a process every minute.
+- **Circadian**: Added per-light service brightness caps (`circadianMaxByLight`, `config --circadian-service-max desk=25`), also editable from each dashboard fixture card.
+- **Circadian**: Colour fixtures simulate colour temperatures below their native range with calibrated HSI output (amber at the warm extreme), and simulated 7500–20000K is available. Fixtures that cannot reach a target sleep instead; persisted options control extending below and above each fixture's native range. 200x fixtures keep their native ceiling above 6500K.
+- **Dashboard**: Calibrated per-fixture lux targets, a 150c slider extended to 1000K with simulated values labelled, colour-matched graph tooltip markers, and Linux user-systemd status and settings for the circadian service.
+- **Reliability**: Amaran power outages and stuck Bluetooth connections are handled with bounded reconnect backoff, stale-command expiry and supervised adapter recovery. Transient BLE reads are retried on the current proxy before reconnecting, and the dashboard stays responsive while the mesh reconnects.
+- **Fix**: The BLE daemon no longer grows without bound from noble's advertisement cache, and CLI startup is lighter.
+- **Fix**: Circadian service logs are rotated past 5 MB, and the weather cache works under the systemd sandbox.
+- **Fix**: Weather, public-IP and sunrise requests time out after 10 s, so a stalled service cannot hang `auto-cct`.
+- **Fix**: wttr.in responses without `localObsDateTime` are accepted again, instead of silently falling back to clear skies.
+
 ## [1.12.0] - 2026-09-13
 
 - **Breaking change**: Direct BLE is now the default command backend.
