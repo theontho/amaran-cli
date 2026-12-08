@@ -1,26 +1,37 @@
 # Amaran photometrics reference
 
-Published illuminance at **1 m, in lux**, for amaran fixtures, collected so
-lux curves (`maxLuxByModel` in `config.json`) can be set for any model. Only
-figures printed by the manufacturer are listed. Nothing is interpolated.
+Published illuminance at **1 m, in lux**, for amaran fixtures and their
+accessories. Only figures printed by the manufacturer are listed. Nothing is
+interpolated.
+
+Only the four supported fixtures (200x, 200x S, 150c, Ray 120c) can be given
+a curve: `maxLuxByModel` accepts only their keys, and an unknown key makes the
+config fail to load. Tables for other models are reference material until
+those fixtures are supported.
 
 - **Bare** means no accessory ("No Accessories", "bare bulb", "naked"). The
   built-in curves (`DEFAULT_MAX_LUX_BY_MODEL` in `src/config.ts` and
   `default_lux_by_model` in `rust/crates/amaran-ble/src/dashboard.rs`) use the
   bare figures, so different fixtures are compared on the same basis.
-- With a modifier, scale the curve yourself (or use the accessory column).
-  For example, the Ray 120c's included Octa Dome 30 gives about 36% of bare.
+- With a modifier, use that accessory's column at each Kelvin value. The
+  ratio to bare varies with CCT: the Ray 120c's included Octa Dome 30 gives
+  about 41% of bare at 2300K but about 36% at 5600K.
 - Sources are the amaran help center
   (`help.amarancreators.com`, mirrored on `help.aputure.com`), product pages
   and official user manuals, checked on 2026-12-07. Older models whose pages
   are gone use Aputure documents hosted by retailers; those are marked.
-- Fixtures the CLI supports today: **200x**, **200x S**, **150c**, **Ray 120c**.
+- The built-in 150c curve also has calibrated points outside the 150c's
+  native 2500–7500K range, for simulated colour temperatures. Those points are
+  this project's own calibration, not manufacturer figures.
 
-To give a fixture its own curve:
+For example, to estimate a Ray 120c fitted with its Octa Dome 30 softbox, add
+this property to the top-level object in `config.json` (it replaces the
+built-in bare curve for that model):
 
-```sh
-# config.json
-"maxLuxByModel": { "ray-120c": { "2300": 1968, "5600": 2378, "10000": 2128 } }
+```json
+"maxLuxByModel": {
+  "ray-120c": { "2300": 1968, "3200": 2497, "4300": 2470, "5600": 2378, "6500": 2326, "10000": 2128 }
+}
 ```
 
 ## Supported fixtures
@@ -135,11 +146,12 @@ Beam: bare 90°, Hyper Reflector 65°. Same help center page as the 150c.
 | 5600K | 9370 | 26580 | 25120 | 43600 | 28560 | 9620 |
 | 7500K | 9180 | 26200 | 24750 | 43000 | 27230 | 9140 |
 
-### Original 100x, 100d, COB 60x, COB 60d
+### Original 100x, 100d, 200d, COB 60x, COB 60d
 
 Aputure documents hosted by retailers:
 [100x one-sheet (Teltec)](https://teltec.de/media/pdf/2e/g0/0d/Amaran-100x_One-Sheet_2020-12-08f.pdf),
 [100d manual (Adorama)](https://www.adorama.com/col/productManuals/APAMARAN100D.pdf),
+[200d one-sheet (foto.no)](https://www.foto.no/media/multicase/documents/amaran/amaran%20200d%20spesifikasjoner.pdf),
 [COB 60x manual (foto.no)](https://www.foto.no/media/multicase/documents/amaran/amaran%20cob%2060x%20manual.pdf),
 [COB 60d manual (foto.no)](https://www.foto.no/media/multicase/documents/amaran/amaran%20cob%2060d%20manual.pdf).
 
@@ -151,8 +163,9 @@ Aputure documents hosted by retailers:
 | 5600K | 3700 | 34300 | 2374 | 35700 |
 | 6500K | 3300 | 31100 | 2508 | 37775 |
 
-100d at 5500K: bare 4300, 55° Hyper-Reflector 39500. COB 60d at 5600K: bare
-3310, Hyper-Reflector 45100.
+100d at 5500K: bare 4300, 55° Hyper-Reflector 39500. 200d at 5600K: bare
+8200, 55° Hyper-Reflector 65000. COB 60d at 5600K: bare 3310, Hyper-Reflector
+45100.
 
 ## Ray series (2300–10000K; CCT+ mode 1800–20000K)
 
@@ -318,5 +331,5 @@ PT1c's, and is probably a typo.
 ## Not covered
 
 - amaran Go: only 0.5 m figures are published.
-- Original 200d and F22c (see above), and accessories such as the Spotlight SE
-  on their own: no usable 1 m figures.
+- F22c (see above), and accessories such as the Spotlight SE on their own: no
+  usable 1 m figures.

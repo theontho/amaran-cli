@@ -277,7 +277,8 @@ native 2500-7500K range use camera-calibrated HSI simulation. Sleeping fixtures 
 states show no CCT-based estimate.
 
 Each fixture model has a built-in calibration from the manufacturer's bare-head figures at 1 m
-([PHOTOMETRICS.md](PHOTOMETRICS.md)). Measured curves can be assigned by model in `config.json` under
+([PHOTOMETRICS.md](PHOTOMETRICS.md)). The 150c curve also has this project's calibrated points for simulated
+colour temperatures outside its native range; those are not manufacturer figures. Measured curves can be assigned by model in `config.json` under
 `maxLuxByModel`, whose supported keys are `200x`, `200x-s`, `150c`, and `ray-120c`. Each value uses the same
 Kelvin-to-lux map shape as `maxLux`. Use the locally measured curves for the actual setup (or a modifier's figures from
 PHOTOMETRICS.md); a model-specific entry takes precedence over the built-in curve, and `maxLux` is the fallback only for
