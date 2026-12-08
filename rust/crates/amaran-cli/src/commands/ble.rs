@@ -1,6 +1,6 @@
 //! `ble ...` (ports of `src/commands/deviceControl/ble.ts` and `program.ts`), including the
 //! daemon itself (`serve`), its macOS service and the one-time mesh import. Local camera and
-//! microphone capture are not ported.
+//! microphone capture run in the CLI and push samples to the daemon.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,7 +9,6 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Map, Value, json};
 
-use super::stubs::not_implemented;
 use super::{
     Target, create_controller, nid, ok, parse_json_object, print_json, report, select_target,
     set_exit_code,
@@ -18,6 +17,10 @@ use crate::ble_http::{BleHttp, CmdResult, DEFAULT_BLE_URL, trim_trailing_slashes
 use crate::cli::{BleCommand, MeshCommand, ProgramOpts, StdOpts};
 use crate::config::load_config;
 use crate::js::{self, defined, to_js_string};
+use amaran_ble::BleError;
+use amaran_ble::clock::Signal;
+use amaran_ble::programs::MediaProcess;
+use amaran_mesh::media::MediaSource;
 
 const BLE: Option<&str> = Some("ble");
 
@@ -356,8 +359,29 @@ pub async fn run(command: BleCommand) -> Result<()> {
             body.insert("restore".into(), json!(!program.no_restore));
             run_program(&program, body).await
         }
-        BleCommand::Microphone { .. } => {
-            not_implemented("ble microphone (live microphone capture)")
+        BleCommand::Microphone {
+            device,
+            media,
+            program,
+        } => {
+            let device = device
+                .as_deref()
+                .map_or(json!(0), |d| js::num(js::js_number(d)));
+            let mut body = Map::new();
+            body.insert("kind".into(), json!("audio"));
+            body.insert(
+                "targets".into(),
+                program_targets(program.targets.as_deref()),
+            );
+            body.insert(
+                "source".into(),
+                json!({ "kind": "microphone", "device": device }),
+            );
+            body.insert("duration".into(), js::num(js::js_number(&media.seconds)));
+            body.insert("maxBrightness".into(), js::num(js::js_number(&media.max)));
+            body.insert("gain".into(), js::num(js::js_number(&media.gain)));
+            body.insert("restore".into(), json!(!program.no_restore));
+            run_program(&program, body).await
         }
         BleCommand::Picker {
             targets,
@@ -389,12 +413,21 @@ pub async fn run(command: BleCommand) -> Result<()> {
                     Some(json!({ "x": n(0), "y": n(1), "width": n(2), "height": n(3) }))
                 }
             };
-            let Some(image) = image else {
-                return not_implemented("ble picker --camera (live camera capture)");
-            };
             let mut source = Map::new();
-            source.insert("kind".into(), json!("image-file"));
-            source.insert("file".into(), json!(realpath(&image)?));
+            match image {
+                Some(image) => {
+                    source.insert("kind".into(), json!("image-file"));
+                    source.insert("file".into(), json!(realpath(&image)?));
+                }
+                None => {
+                    let device = camera
+                        .as_deref()
+                        .filter(|c| !c.is_empty())
+                        .map_or(json!(0), |c| js::num(js::js_number(c)));
+                    source.insert("kind".into(), json!("camera"));
+                    source.insert("device".into(), device);
+                }
+            }
             if let Some(region) = region {
                 source.insert("region".into(), region);
             }
@@ -520,6 +553,62 @@ fn id_of(status: &Map<String, Value>) -> String {
         .to_string()
 }
 
+/// Captures `source` with ffmpeg and posts the latest sample to the daemon's
+/// job until the job ends, the capture ends, or the CLI is interrupted.
+async fn stream_samples(
+    controller: &BleHttp,
+    source: &MediaSource,
+    status: &mut Map<String, Value>,
+    interrupted: &Arc<AtomicBool>,
+) -> Result<()> {
+    let capture = Signal::new();
+    let watcher = {
+        let (capture, interrupted) = (capture.clone(), interrupted.clone());
+        tokio::spawn(async move {
+            while !interrupted.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            capture.abort_with(BleError::msg("CLI capture interrupted"));
+        })
+    };
+    let result = async {
+        let mut process = MediaProcess::spawn(source).map_err(|error| anyhow!("{error}"))?;
+        let streamed = async {
+            let id = id_of(status);
+            while let Some(sample) = process
+                .next(&capture)
+                .await
+                .map_err(|error| anyhow!("{error}"))?
+            {
+                *status = program_status(ok(controller.get_programs(Some(&id)).await)?.as_ref())?;
+                if !matches!(state_of(status), "preparing" | "running") {
+                    break;
+                }
+                let sample = serde_json::to_value(sample)?;
+                if let Err(error) = ok(controller.program_sample(&id, sample).await) {
+                    *status =
+                        program_status(ok(controller.get_programs(Some(&id)).await)?.as_ref())?;
+                    if !matches!(state_of(status), "preparing" | "running") {
+                        break;
+                    }
+                    return Err(error);
+                }
+            }
+            Ok(())
+        };
+        // Ctrl-C must not wait for a stalled daemon request to time out.
+        let streamed = tokio::select! {
+            result = streamed => result,
+            () = capture.cancelled() => Err(anyhow!("CLI capture interrupted")),
+        };
+        process.stop().await;
+        streamed
+    }
+    .await;
+    watcher.abort();
+    result
+}
+
 fn watch_interrupts() -> Arc<AtomicBool> {
     let flag = Arc::new(AtomicBool::new(false));
     let sigint = flag.clone();
@@ -542,8 +631,40 @@ fn watch_interrupts() -> Arc<AtomicBool> {
     flag
 }
 
-/// `run()` from program.ts for daemon-owned sources (timelines and media files).
-async fn run_program(options: &ProgramOpts, body: Map<String, Value>) -> Result<()> {
+/// `run()` from program.ts. Timelines and media files run in the daemon; live
+/// camera and microphone capture runs here, and the daemon gets the samples.
+async fn run_program(options: &ProgramOpts, mut body: Map<String, Value>) -> Result<()> {
+    let source = body
+        .get("source")
+        .filter(|source| !source.is_null())
+        .map(MediaSource::from_json)
+        .transpose()
+        .map_err(|error| anyhow!("{error}"))?;
+    let local = source.filter(|source| {
+        matches!(
+            source,
+            MediaSource::Camera { .. } | MediaSource::Microphone { .. }
+        )
+    });
+    if local.is_some() && options.background {
+        bail!(
+            "Live camera/microphone capture stays with this CLI; use files or timelines for background jobs"
+        );
+    }
+    if let Some(local) = &local {
+        // Check the capture before starting the job: starting it replaces any
+        // program already running on the targets.
+        MediaProcess::check(local).map_err(|error| anyhow!("{error}"))?;
+        let media = if matches!(local, MediaSource::Camera { .. }) {
+            "image"
+        } else {
+            "audio"
+        };
+        body.insert(
+            "source".into(),
+            json!({ "kind": "samples", "media": media }),
+        );
+    }
     let controller = create_controller(&options.std, BLE).await?;
     let interrupted = watch_interrupts();
     let mut status =
@@ -556,6 +677,15 @@ async fn run_program(options: &ProgramOpts, body: Map<String, Value>) -> Result<
     if options.background {
         print_json(Some(&Value::Object(status)));
         return Ok(());
+    }
+    if let Some(local) = local {
+        let result = stream_samples(&controller, &local, &mut status, &interrupted).await;
+        if let Err(error) = result
+            && !interrupted.load(Ordering::SeqCst)
+        {
+            ok(controller.stop_program(&id_of(&status)).await)?;
+            return Err(error);
+        }
     }
     while matches!(state_of(&status), "preparing" | "running" | "restoring") {
         if interrupted.load(Ordering::SeqCst) {

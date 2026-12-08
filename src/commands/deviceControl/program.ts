@@ -2,7 +2,7 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Command } from 'commander';
 import { z } from 'zod';
-import { MediaSourceSchema, mediaSamples } from '../../ble/media.js';
+import { MediaSourceSchema, mediaCommand, mediaSamples } from '../../ble/media.js';
 import type { CommandDeps, CommandOptions } from '../../deviceControl/types.js';
 import { addStandardOptions, commandCallbackResult, requireBleController } from '../cmdUtils.js';
 
@@ -25,6 +25,8 @@ async function run(deps: CommandDeps, options: CommandOptions, body: Record<stri
   const localSource = source && (source.kind === 'camera' || source.kind === 'microphone') ? source : undefined;
   if (localSource && options.background)
     throw new Error('Live camera/microphone capture stays with this CLI; use files or timelines for background jobs');
+  // Check the capture before starting the job: starting it replaces any program already running on the targets.
+  if (localSource) mediaCommand(localSource);
   const capture = new AbortController();
   const controller = await deps.createController(options.url, options.clientId, options.debug, 'ble');
   const ble = requireBleController(controller);
