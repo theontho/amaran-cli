@@ -297,6 +297,61 @@ struct Inner {
     steady: Mutex<HashMap<String, FixtureState>>,
     overrides: Mutex<HashMap<String, i64>>,
     automatic_off: Mutex<HashSet<String>>,
+    reach: Mutex<Reachability>,
+}
+
+/// How long a reply from any fixture proves that the current proxy relays.
+const PROXY_PROVEN_MS: i64 = 60_000;
+/// Cooldown for a fixture that stopped answering: doubles per miss, capped.
+const SILENT_MIN_MS: i64 = 60_000;
+const SILENT_MAX_MS: i64 = 600_000;
+
+/// Tells a silent fixture (switched off at the wall, out of range) apart from
+/// a broken proxy connection, so one dead fixture does not make the daemon
+/// tear down the connection that every other fixture depends on.
+#[derive(Default)]
+struct Reachability {
+    /// When each fixture last answered.
+    heard_at: HashMap<u16, i64>,
+    /// Fixtures that stopped answering: (cooldown end, consecutive misses).
+    silent: HashMap<u16, (i64, u32)>,
+}
+
+impl Reachability {
+    fn heard(&mut self, address: u16, now: i64) {
+        self.heard_at.insert(address, now);
+        self.silent.remove(&address);
+    }
+
+    /// Records a miss. Misses during a cooldown do not extend it; a miss on the
+    /// first attempt after it ends doubles the next one.
+    fn missed(&mut self, address: u16, now: i64) {
+        if self
+            .silent
+            .get(&address)
+            .is_some_and(|(until, _)| now < *until)
+        {
+            return;
+        }
+        let misses = self.silent.get(&address).map_or(0, |(_, misses)| *misses) + 1;
+        let cooldown = (SILENT_MIN_MS << (misses - 1).min(4)).min(SILENT_MAX_MS);
+        self.silent.insert(address, (now + cooldown, misses));
+    }
+
+    /// Whether a failure to reach `address` justifies replacing the proxy
+    /// connection: not when another fixture answered recently (the proxy
+    /// relays), and not while `address` is cooling down after earlier misses.
+    fn may_reconnect_for(&self, address: u16, now: i64) -> bool {
+        let proven = self
+            .heard_at
+            .iter()
+            .any(|(other, heard)| *other != address && now - heard < PROXY_PROVEN_MS);
+        let cooling = self
+            .silent
+            .get(&address)
+            .is_some_and(|(until, _)| now < *until);
+        !proven && !cooling
+    }
 }
 
 /// The verified controller. Cheap to clone; clones share one queue.
@@ -330,6 +385,7 @@ impl VerifiedController {
                 steady: Mutex::new(HashMap::new()),
                 overrides: Mutex::new(HashMap::new()),
                 automatic_off: Mutex::new(HashSet::new()),
+                reach: Mutex::new(Reachability::default()),
             }),
         }
     }
@@ -559,7 +615,36 @@ impl VerifiedController {
 
     // ----- telemetry -----
 
-    async fn telemetry<T, F, Fut>(&self, signal: Option<&Signal>, read: F) -> Result<T>
+    fn heard(&self, address: u16) {
+        self.inner
+            .reach
+            .lock()
+            .unwrap()
+            .heard(address, monotonic_ms());
+    }
+
+    fn missed(&self, address: u16) {
+        self.inner
+            .reach
+            .lock()
+            .unwrap()
+            .missed(address, monotonic_ms());
+    }
+
+    fn may_reconnect_for(&self, address: u16) -> bool {
+        self.inner
+            .reach
+            .lock()
+            .unwrap()
+            .may_reconnect_for(address, monotonic_ms())
+    }
+
+    async fn telemetry<T, F, Fut>(
+        &self,
+        address: u16,
+        signal: Option<&Signal>,
+        read: F,
+    ) -> Result<T>
     where
         F: Fn() -> Fut,
         Fut: Future<Output = Result<T>>,
@@ -578,14 +663,25 @@ impl VerifiedController {
                 Err(error) => Err(error),
             };
             match result {
-                Ok(value) => return Ok(value),
+                Ok(value) => {
+                    self.heard(address);
+                    return Ok(value);
+                }
                 Err(error) => {
-                    if attempt == 2 || signal.is_some_and(Signal::is_aborted) {
+                    if signal.is_some_and(Signal::is_aborted) {
+                        return Err(error);
+                    }
+                    if attempt == 2 {
+                        self.missed(address);
                         return Err(error);
                     }
                     if attempt == 0 && link.ready() {
                         eprintln!("BLE telemetry read failed; retrying current proxy: {error}");
                         sleep(200, None).await?;
+                    } else if link.ready() && !self.may_reconnect_for(address) {
+                        // The proxy relays for other fixtures; this one is silent.
+                        self.missed(address);
+                        return Err(error);
                     } else {
                         eprintln!("BLE telemetry retry failed; reconnecting: {error}");
                         link.disconnect().await;
@@ -598,12 +694,13 @@ impl VerifiedController {
 
     async fn read_state(&self, address: u16, signal: Option<&Signal>) -> Result<FixtureState> {
         let link = self.inner.link.clone();
-        self.telemetry(signal, || link.read_state(address)).await
+        self.telemetry(address, signal, || link.read_state(address))
+            .await
     }
 
     async fn read_fan(&self, address: u16, signal: Option<&Signal>) -> Result<FanState> {
         let link = self.inner.link.clone();
-        self.telemetry(signal, || async {
+        self.telemetry(address, signal, || async {
             Ok(describe_fan(&link.read_fan(address).await?))
         })
         .await
@@ -635,15 +732,27 @@ impl VerifiedController {
             }
             .await;
             match result {
-                Ok(state) => return Ok(state),
+                Ok(state) => {
+                    self.heard(item.light.address);
+                    return Ok(state);
+                }
                 Err(error) => {
                     eprintln!(
                         "{} attempt {}/3 failed: {error}",
                         item.light.name,
                         attempt + 1
                     );
+                    let mismatch = error.to_string().starts_with("Fixture readback mismatch");
                     last_error = error;
                     if attempt < 2 {
+                        if attempt > 0
+                            && link.ready()
+                            && !mismatch
+                            && !self.may_reconnect_for(item.light.address)
+                        {
+                            // The proxy relays for other fixtures; this one is silent.
+                            break;
+                        }
                         if attempt > 0 || !link.ready() {
                             link.disconnect().await;
                         }
@@ -651,6 +760,12 @@ impl VerifiedController {
                     }
                 }
             }
+        }
+        if !last_error
+            .to_string()
+            .starts_with("Fixture readback mismatch")
+        {
+            self.missed(item.light.address);
         }
         Err(BleError::msg(format!(
             "Unable to verify {}: {last_error}",
@@ -1976,8 +2091,10 @@ impl VerifiedController {
         let light = self.light(key)?;
         self.serialize(None, move |this| async move {
             let link = this.inner.link.clone();
-            this.telemetry(None, || link.read_product_info(light.address))
-                .await
+            this.telemetry(light.address, None, || {
+                link.read_product_info(light.address)
+            })
+            .await
         })
         .await
     }

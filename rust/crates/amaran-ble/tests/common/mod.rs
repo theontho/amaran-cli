@@ -327,6 +327,8 @@ pub struct FakeLink {
     pub fail_reads_after_send: AtomicBool,
     /// Blocks state reads until notified (for coalescing tests).
     pub read_gate: Mutex<Option<watch::Receiver<bool>>>,
+    /// Fixtures that never answer (switched off at the wall).
+    pub silent: Mutex<std::collections::HashSet<u16>>,
 }
 
 pub type ConfigResponder = Box<dyn FnMut(u16, &[u8]) -> Result<Vec<u8>> + Send>;
@@ -353,6 +355,7 @@ impl FakeLink {
             drop_sends: AtomicUsize::new(0),
             fail_reads_after_send: AtomicBool::new(false),
             read_gate: Mutex::new(None),
+            silent: Mutex::new(std::collections::HashSet::new()),
         })
     }
 
@@ -421,7 +424,7 @@ impl MeshLink for FakeLink {
         if let Some(mut gate) = gate {
             let _ = gate.wait_for(|open| *open).await;
         }
-        if Self::take(&self.fail_state_reads) {
+        if Self::take(&self.fail_state_reads) || self.silent.lock().unwrap().contains(&address) {
             return Err(BleError::msg("BLE access response timed out"));
         }
         if !self.fixtures.states.lock().unwrap().contains_key(&address) {
