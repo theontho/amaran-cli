@@ -416,15 +416,8 @@ fn validates_config_option_values() {
 }
 
 #[test]
-fn later_phase_commands_fail_clearly() {
+fn service_mode_timestamps_console_lines() {
     let cli = Cli::new();
-    let run = cli.run(&["ble", "microphone"]);
-    assert_eq!(run.status, 1);
-    assert!(
-        run.stderr.contains("not yet implemented in the Rust port"),
-        "{}",
-        run.stderr
-    );
     // Service mode prefixes every console line with an ISO timestamp (enableGlobalTimestamps).
     let run = cli.run(&["--service-mode", "auto-cct", "--lat", "abc", "--lon", "1"]);
     assert_eq!(run.status, 1);
@@ -441,6 +434,75 @@ fn later_phase_commands_fail_clearly() {
         "{}",
         run.stderr
     );
+}
+
+#[test]
+fn live_capture_stays_with_the_cli() {
+    // Never the default port, where a real daemon may be running.
+    const UNREACHABLE: &str = "http://127.0.0.1:1";
+    let cli = Cli::new();
+    for args in [
+        vec!["ble", "microphone", "--background"],
+        vec![
+            "ble",
+            "picker",
+            "--targets",
+            "ray",
+            "--camera",
+            "0",
+            "--background",
+        ],
+    ] {
+        let mut args = args;
+        args.extend(["--url", UNREACHABLE]);
+        let run = cli.run(&args);
+        assert_eq!(run.status, 1, "{args:?}");
+        assert!(
+            run.stderr.contains(
+                "Live camera/microphone capture stays with this CLI; use files or timelines for background jobs"
+            ),
+            "{args:?}: {}",
+            run.stderr
+        );
+    }
+    // The device index is validated before anything is started.
+    let run = cli.run(&["ble", "microphone", "65", "--url", UNREACHABLE]);
+    assert_eq!(run.status, 1);
+    assert!(!run.stderr.is_empty());
+    // So is the camera crop: starting a job would replace programs already
+    // running on the targets, so a bad crop must fail before the daemon is reached.
+    let run = cli.run(&[
+        "ble",
+        "picker",
+        "--targets",
+        "ray",
+        "--camera",
+        "0",
+        "--region",
+        "1270,0,20,20",
+        "--url",
+        UNREACHABLE,
+    ]);
+    assert_eq!(run.status, 1);
+    assert!(
+        run.stderr
+            .contains("Camera crop is outside the 1280x720 capture"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.stderr.contains("Unable to reach"), "{}", run.stderr);
+    // A timeline with `"source": null` has no media source; it goes to the daemon.
+    let timeline = cli.dir.path().join("timeline.json");
+    std::fs::write(&timeline, r#"{"cues":[],"source":null}"#).unwrap();
+    let run = cli.run(&[
+        "ble",
+        "program",
+        timeline.to_str().unwrap(),
+        "--url",
+        UNREACHABLE,
+    ]);
+    assert_eq!(run.status, 1);
+    assert!(run.stderr.contains("Unable to reach"), "{}", run.stderr);
 }
 
 #[test]

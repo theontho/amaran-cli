@@ -1024,6 +1024,14 @@ impl BleHttp {
         );
         self.library_request(&path, Method::GET, None).await
     }
+    pub async fn program_sample(&self, id: &str, sample: Value) -> CmdResult {
+        self.library_request(
+            &format!("/programs/{}/sample", enc(id)),
+            Method::POST,
+            Some(sample),
+        )
+        .await
+    }
     pub async fn stop_program(&self, id: &str) -> CmdResult {
         self.library_request(&format!("/programs/{}", enc(id)), Method::DELETE, None)
             .await

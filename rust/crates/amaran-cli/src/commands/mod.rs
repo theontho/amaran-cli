@@ -11,7 +11,6 @@ pub mod fan;
 pub mod library;
 pub mod schedule;
 pub mod service;
-pub mod stubs;
 pub mod weather;
 
 use std::sync::atomic::{AtomicI32, Ordering};

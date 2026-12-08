@@ -24,6 +24,7 @@ pub mod controller;
 pub mod daemon;
 pub mod dashboard;
 pub mod desktop;
+pub mod desktop_library;
 pub mod error;
 pub mod library;
 pub mod link;

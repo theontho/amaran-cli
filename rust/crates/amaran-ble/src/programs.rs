@@ -594,14 +594,25 @@ struct ProcessState {
     ended: bool,
 }
 
-/// An ffmpeg capture reduced to the most recent sample.
-struct MediaProcess {
+/// An ffmpeg capture reduced to the most recent sample. The daemon uses it
+/// for media files; the CLI uses it for live camera and microphone capture.
+pub struct MediaProcess {
     child: tokio::process::Child,
     state: Arc<Mutex<ProcessState>>,
     wake: Arc<Notify>,
+    stderr: Arc<Mutex<String>>,
+    stderr_reader: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl MediaProcess {
+    /// Checks that `source` can be captured here (arguments, crop and ffmpeg)
+    /// without starting anything.
+    pub fn check(source: &MediaSource) -> Result<()> {
+        Self::command(source)?;
+        media_executable()?;
+        Ok(())
+    }
+
     fn command(source: &MediaSource) -> Result<amaran_mesh::media::MediaCommand> {
         let file = match source {
             MediaSource::AudioFile { file } | MediaSource::ImageFile { file, .. } => {
@@ -617,7 +628,7 @@ impl MediaProcess {
         )?)
     }
 
-    fn spawn(source: &MediaSource) -> Result<Self> {
+    pub fn spawn(source: &MediaSource) -> Result<Self> {
         let command = Self::command(source)?;
         let mut child = tokio::process::Command::new(media_executable()?)
             .args(&command.args)
@@ -629,9 +640,10 @@ impl MediaProcess {
         let state = Arc::new(Mutex::new(ProcessState::default()));
         let wake = Arc::new(Notify::new());
         let stderr_text = Arc::new(Mutex::new(String::new()));
+        let mut stderr_reader = None;
         if let Some(mut stderr) = child.stderr.take() {
             let text = stderr_text.clone();
-            tokio::spawn(async move {
+            stderr_reader = Some(tokio::spawn(async move {
                 let mut buffer = [0u8; 1024];
                 while let Ok(read @ 1..) = stderr.read(&mut buffer).await {
                     let mut text = text.lock().unwrap();
@@ -644,7 +656,7 @@ impl MediaProcess {
                         text.drain(..cut);
                     }
                 }
-            });
+            }));
         }
         if let Some(mut stdout) = child.stdout.take() {
             let (state, wake) = (state.clone(), wake.clone());
@@ -679,11 +691,17 @@ impl MediaProcess {
                 wake.notify_one();
             });
         }
-        let _ = stderr_text;
-        Ok(Self { child, state, wake })
+        Ok(Self {
+            child,
+            state,
+            wake,
+            stderr: stderr_text,
+            stderr_reader,
+        })
     }
 
-    async fn next(&mut self, signal: &Signal) -> Result<Option<MediaSample>> {
+    /// The most recent sample, or `None` once ffmpeg has ended cleanly.
+    pub async fn next(&mut self, signal: &Signal) -> Result<Option<MediaSample>> {
         loop {
             signal.check()?;
             {
@@ -707,17 +725,28 @@ impl MediaProcess {
             }
         }
         match self.child.wait().await {
-            Ok(status) if !status.success() && !signal.is_aborted() => Err(BleError::msg(format!(
-                "ffmpeg exited {}",
-                status
-                    .code()
-                    .map_or_else(|| "by signal".into(), |code| code.to_string())
-            ))),
+            Ok(status) if !status.success() && !signal.is_aborted() => {
+                // The process has exited, so its stderr pipe reaches EOF and the reader ends.
+                if let Some(reader) = self.stderr_reader.take() {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), reader).await;
+                }
+                let stderr = self.stderr.lock().unwrap().trim().to_string();
+                Err(BleError::msg(if stderr.is_empty() {
+                    format!(
+                        "ffmpeg exited {}",
+                        status
+                            .code()
+                            .map_or_else(|| "by signal".into(), |code| code.to_string())
+                    )
+                } else {
+                    stderr
+                }))
+            }
             _ => Ok(None),
         }
     }
 
-    async fn stop(mut self) {
+    pub async fn stop(mut self) {
         let _ = self.child.start_kill();
         let _ = tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await;
     }
