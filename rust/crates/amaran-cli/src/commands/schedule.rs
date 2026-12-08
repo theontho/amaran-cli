@@ -15,10 +15,11 @@ use amaran_circadian::{
 use anyhow::{Result, anyhow};
 use futures_util::future::try_join_all;
 
-use crate::ble_http::{BleHttp, Device};
+use crate::ble_http::Device;
 use crate::circadian::{live_deps, load_settings, local_tz};
 use crate::cli::{ScheduleCommand, StdOpts};
 use crate::commands::{create_controller, exit_with, nid};
+use crate::controller::Controller;
 use crate::devices::{display_name, find_device, light_devices};
 use crate::graph::{GraphOptions, Metrics, render_png};
 use crate::style::{blue, color_enabled, cyan, gray, green, red, yellow};
@@ -361,7 +362,7 @@ async fn simulate(args: SimulateArgs) -> Result<()> {
 }
 
 async fn run_simulation(
-    controller: &BleHttp,
+    controller: &Controller,
     schedule: &Schedule,
     ids: &[String],
     label: &str,
