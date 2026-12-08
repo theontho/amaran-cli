@@ -315,6 +315,8 @@ struct Reachability {
     heard_at: HashMap<u16, i64>,
     /// Fixtures that stopped answering: (cooldown end, consecutive misses).
     silent: HashMap<u16, (i64, u32)>,
+    /// When a fixture's silence last replaced the proxy connection.
+    forced_at: Option<i64>,
 }
 
 impl Reachability {
@@ -338,10 +340,22 @@ impl Reachability {
         self.silent.insert(address, (now + cooldown, misses));
     }
 
+    fn forced(&mut self, now: i64) {
+        self.forced_at = Some(now);
+    }
+
     /// Whether a failure to reach `address` justifies replacing the proxy
     /// connection: not when another fixture answered recently (the proxy
-    /// relays), and not while `address` is cooling down after earlier misses.
+    /// relays), not while `address` is cooling down after earlier misses, and
+    /// at most once a minute, so the fixtures still powered get a chance to
+    /// answer on the new connection before another one is tried.
     fn may_reconnect_for(&self, address: u16, now: i64) -> bool {
+        if self
+            .forced_at
+            .is_some_and(|forced| now - forced < PROXY_PROVEN_MS)
+        {
+            return false;
+        }
         let proven = self
             .heard_at
             .iter()
@@ -684,6 +698,9 @@ impl VerifiedController {
                         return Err(error);
                     } else {
                         eprintln!("BLE telemetry retry failed; reconnecting: {error}");
+                        if link.ready() {
+                            self.inner.reach.lock().unwrap().forced(monotonic_ms());
+                        }
                         link.disconnect().await;
                     }
                 }
@@ -754,6 +771,9 @@ impl VerifiedController {
                             break;
                         }
                         if attempt > 0 || !link.ready() {
+                            if link.ready() {
+                                self.inner.reach.lock().unwrap().forced(monotonic_ms());
+                            }
                             link.disconnect().await;
                         }
                         sleep(300, None).await?;

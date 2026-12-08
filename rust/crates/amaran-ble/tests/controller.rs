@@ -1137,6 +1137,23 @@ async fn a_silent_fixture_forces_at_most_one_reconnect_per_cooldown() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn silent_fixtures_force_at_most_one_reconnect_a_minute_between_them() {
+    let link = FakeLink::new(&config());
+    let control = controller(&link, None);
+    // Both fixtures are silent and nothing has answered yet.
+    link.silent.lock().unwrap().extend([6, 10]);
+    fails(
+        control.execute("desk", "state", Args::new(), None).await,
+        "timed out",
+    );
+    fails(
+        control.execute("back", "state", Args::new(), None).await,
+        "timed out",
+    );
+    assert_eq!(link.disconnects.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn never_reports_success_when_writes_do_not_change_the_fixture() {
     let link = FakeLink::new(&config());
     link.fixtures.frozen.store(true, Ordering::SeqCst);

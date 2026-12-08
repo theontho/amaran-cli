@@ -518,6 +518,8 @@ pub struct FakePeripheral {
     pub writes: Mutex<Vec<Vec<u8>>>,
     /// The next write blocks until this receiver sees `true`.
     pub write_gate: Mutex<Option<watch::Receiver<bool>>>,
+    /// Skip the secure network beacon on connect (as the Ray 120c does on quick reconnects).
+    pub skip_beacon: AtomicBool,
     /// Device-key configuration responder (replies may need segmentation).
     pub configuration: Mutex<Option<ConfigResponder>>,
     /// Segment acknowledgements received.
@@ -545,6 +547,7 @@ impl FakePeripheral {
             disconnects: AtomicUsize::new(0),
             writes: Mutex::new(Vec::new()),
             write_gate: Mutex::new(None),
+            skip_beacon: AtomicBool::new(false),
             configuration: Mutex::new(None),
             acks: AtomicUsize::new(0),
         })
@@ -771,7 +774,9 @@ impl BlePeripheral for FakePeripheral {
     async fn subscribe(&self) -> Result<mpsc::UnboundedReceiver<Vec<u8>>> {
         let (tx, rx) = mpsc::unbounded_channel();
         *self.notify.lock().unwrap() = Some(tx);
-        self.emit(1, &beacon(&self.config.net_key, 0));
+        if !self.skip_beacon.load(Ordering::SeqCst) {
+            self.emit(1, &beacon(&self.config.net_key, 0));
+        }
         Ok(rx)
     }
     async fn write(&self, data: &[u8], _without_response: bool) -> Result<()> {
