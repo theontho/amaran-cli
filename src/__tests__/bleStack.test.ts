@@ -1034,6 +1034,34 @@ describe('verified command execution', () => {
     });
     expect(link.connect).toHaveBeenCalledOnce();
   });
+  it('keeps a proxy that relays for other fixtures when one fixture is silent', async () => {
+    const link = fakeLink();
+    const controller = new VerifiedController(config, link);
+    await controller.execute('back', 'state', {});
+    const answer = vi.mocked(link.readState).getMockImplementation() as
+      | ((address: number) => ReturnType<typeof link.readState>)
+      | undefined;
+    // The desk is switched off at the wall.
+    vi.mocked(link.readState).mockImplementation(async (address: number) => {
+      if (address === 6) throw new Error('BLE access response timed out');
+      if (!answer) throw new Error('No readState implementation');
+      return answer(address);
+    });
+    await expect(controller.execute('desk', 'state', {})).rejects.toThrow('timed out');
+    await expect(controller.execute('desk', 'on', {})).rejects.toThrow('timed out');
+    expect(link.disconnect).not.toHaveBeenCalled();
+    expect(link.connect).not.toHaveBeenCalled();
+    await expect(controller.execute('back', 'on', {})).resolves.toMatchObject({ sleep: false });
+  });
+  it('lets a silent fixture force at most one reconnect per cooldown', async () => {
+    const link = fakeLink();
+    const controller = new VerifiedController(config, link);
+    vi.mocked(link.readState).mockRejectedValue(new Error('BLE access response timed out'));
+    await expect(controller.execute('desk', 'state', {})).rejects.toThrow('timed out');
+    expect(link.disconnect).toHaveBeenCalledOnce();
+    for (let i = 0; i < 3; i++) await expect(controller.execute('desk', 'state', {})).rejects.toThrow('timed out');
+    expect(link.disconnect).toHaveBeenCalledOnce();
+  });
   it('never reports success when writes do not change the actual fixture', async () => {
     const link = fakeLink();
     vi.mocked(link.send).mockResolvedValue(undefined);
