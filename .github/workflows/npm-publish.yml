@@ -6,6 +6,8 @@ name: Publish to npm
 on:
   release:
     types: [published]
+  # Re-publish the current main (for example after a failed release run).
+  workflow_dispatch:
 
 jobs:
   build-and-test:
@@ -27,11 +29,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Trusted publishing (OIDC) needs npm 11.5.1 or later, which Node 24 ships.
+      # npmjs.com authorizes this repository and workflow, so no token is stored.
       - uses: actions/setup-node@v4.1.0
         with:
-          node-version: 20
+          node-version: 24
           registry-url: https://registry.npmjs.org/
+      - run: npm --version
       - run: npm ci
       - run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
