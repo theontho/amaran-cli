@@ -1,0 +1,71 @@
+name: Rust release binaries
+
+# Builds the Rust amaran-cli for each platform and attaches it to the GitHub
+# release, next to the npm publish of the Node.js CLI.
+on:
+  release:
+    types: [published]
+  # Rebuild and re-upload the binaries of an existing release.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag, for example v1.14.0
+        required: true
+  # Build (without uploading) when this workflow changes.
+  pull_request:
+    paths: [ ".github/workflows/rust-release.yml" ]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-24.04 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag || github.sha }}
+      - name: Install D-Bus headers (BlueZ backend)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+      - uses: dtolnay/rust-toolchain@1.100
+        with:
+          targets: ${{ matrix.target }}
+      - name: Check the tag matches the package version
+        shell: bash
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if [ -z "$TAG" ]; then echo "TAG=v$version" >> "$GITHUB_ENV"; exit 0; fi
+          test "v$version" = "$TAG" || { echo "package.json is $version but the tag is $TAG"; exit 1; }
+      - name: Build
+        working-directory: rust
+        run: cargo build --release --locked -p amaran-cli --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          name="amaran-cli-$TAG-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp "rust/target/${{ matrix.target }}/release/amaran-cli" "dist/$name/"
+          cp LICENSE rust/README.md "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+      - name: Smoke test
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: rust/target/${{ matrix.target }}/release/amaran-cli --version
+      - name: Upload to the release
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" dist/*.tar.gz dist/*.sha256 --clobber

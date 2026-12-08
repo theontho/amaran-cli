@@ -19,6 +19,23 @@ through `amaran_ble::circadian::CircadianService`.
 
 ## Build and install
 
+Each [GitHub release](https://github.com/theontho/amaran-cli/releases) has
+prebuilt binaries for macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`)
+and Linux (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, which also
+runs on 64-bit Raspberry Pi OS):
+
+```sh
+tag=v1.14.0 target=aarch64-unknown-linux-gnu
+curl -LO https://github.com/theontho/amaran-cli/releases/download/$tag/amaran-cli-$tag-$target.tar.gz
+tar -xzf amaran-cli-$tag-$target.tar.gz
+sudo install amaran-cli-$tag-$target/amaran-cli /usr/local/bin/
+```
+
+On macOS, a downloaded binary is quarantined; clear it with
+`xattr -d com.apple.quarantine amaran-cli` (or build from source).
+
+To build from source:
+
 ```sh
 # from a checkout
 cargo install --path rust/crates/amaran-cli
