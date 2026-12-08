@@ -344,6 +344,12 @@ impl Reachability {
         self.silent.insert(address, (now + cooldown, misses));
     }
 
+    /// A new proxy connection: replies through the previous one prove nothing
+    /// about it. Cooldowns describe fixtures, not proxies, so they stay.
+    fn connected(&mut self) {
+        self.heard_at.clear();
+    }
+
     fn forced(&mut self, now: i64) {
         self.forced_at = Some(now);
     }
@@ -675,6 +681,7 @@ impl VerifiedController {
                     BleError::Unavailable { .. } => error,
                     other => BleError::unavailable(other.to_string(), 0),
                 })?;
+                self.inner.reach.lock().unwrap().connected();
             }
             let result = match check(signal) {
                 Ok(()) => read().await,
@@ -737,6 +744,7 @@ impl VerifiedController {
             let result = async {
                 if !link.ready() {
                     link.connect().await?;
+                    self.inner.reach.lock().unwrap().connected();
                 }
                 check(signal)?;
                 link.send(item.light.address, &item.payload).await?;

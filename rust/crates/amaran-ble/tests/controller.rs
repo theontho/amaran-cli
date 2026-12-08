@@ -1083,14 +1083,21 @@ async fn a_silent_fixture_does_not_tear_down_a_proxy_that_relays_for_others() {
         .execute("back", "state", Args::new(), None)
         .await
         .unwrap();
-    // The desk is switched off at the wall: reads and commands fail without reconnecting.
+    // A command whose readback stops answering after the send gives up after
+    // two attempts on the same proxy instead of reconnecting.
+    link.fail_reads_after_send.store(true, Ordering::SeqCst);
+    fails(
+        control.execute("desk", "on", Args::new(), None).await,
+        "Unable to verify 200x desk",
+    );
+    assert_eq!(link.sent_kinds().len(), 2);
+    assert_eq!(link.disconnects.load(Ordering::SeqCst), 0);
+    link.fail_reads_after_send.store(false, Ordering::SeqCst);
+    link.fail_state_reads.store(0, Ordering::SeqCst);
+    // The desk is switched off at the wall: reads fail without reconnecting.
     link.silent.lock().unwrap().insert(6);
     fails(
         control.execute("desk", "state", Args::new(), None).await,
-        "timed out",
-    );
-    fails(
-        control.execute("desk", "on", Args::new(), None).await,
         "timed out",
     );
     assert_eq!(link.disconnects.load(Ordering::SeqCst), 0);
@@ -1106,6 +1113,25 @@ async fn a_silent_fixture_does_not_tear_down_a_proxy_that_relays_for_others() {
         .execute("desk", "state", Args::new(), None)
         .await
         .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn replies_through_an_earlier_connection_do_not_vouch_for_a_new_one() {
+    let link = FakeLink::new(&config());
+    let control = controller(&link, None);
+    control
+        .execute("back", "state", Args::new(), None)
+        .await
+        .unwrap();
+    // The proxy drops; the controller connects a new one, through which the desk is silent.
+    link.ready.store(false, Ordering::SeqCst);
+    link.silent.lock().unwrap().insert(6);
+    fails(
+        control.execute("desk", "state", Args::new(), None).await,
+        "timed out",
+    );
+    assert_eq!(link.connects.load(Ordering::SeqCst), 2);
+    assert_eq!(link.disconnects.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(start_paused = true)]

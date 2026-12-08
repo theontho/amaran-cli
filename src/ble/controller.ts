@@ -1034,6 +1034,11 @@ export class VerifiedController {
   /** When a fixture's silence last replaced the proxy connection. */
   private forcedAt?: number;
 
+  /** A new proxy connection: replies through the previous one prove nothing about it. Cooldowns stay. */
+  private connected() {
+    this.heardAt.clear();
+  }
+
   private heard(address: number) {
     this.heardAt.set(address, performance.now());
     this.silent.delete(address);
@@ -1068,7 +1073,10 @@ export class VerifiedController {
     for (let attempt = 0; attempt < 3; attempt++) {
       signal?.throwIfAborted();
       try {
-        if (!this.link.ready) await this.link.connect();
+        if (!this.link.ready) {
+          await this.link.connect();
+          this.connected();
+        }
         signal?.throwIfAborted();
         await this.link.send(item.light.address, item.payload);
         await delay(200);
@@ -1119,6 +1127,7 @@ export class VerifiedController {
       if (!this.link.ready) {
         try {
           await this.link.connect();
+          this.connected();
         } catch (error) {
           throw error instanceof BleUnavailableError
             ? error

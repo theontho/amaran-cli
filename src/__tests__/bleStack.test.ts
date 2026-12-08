@@ -1048,10 +1048,42 @@ describe('verified command execution', () => {
       return answer(address);
     });
     await expect(controller.execute('desk', 'state', {})).rejects.toThrow('timed out');
-    await expect(controller.execute('desk', 'on', {})).rejects.toThrow('timed out');
     expect(link.disconnect).not.toHaveBeenCalled();
     expect(link.connect).not.toHaveBeenCalled();
     await expect(controller.execute('back', 'on', {})).resolves.toMatchObject({ sleep: false });
+  });
+  it('gives up on a command whose readback goes silent without reconnecting a proven proxy', async () => {
+    const link = fakeLink();
+    const controller = new VerifiedController(config, link);
+    await controller.execute('back', 'state', {});
+    const answer = vi.mocked(link.readState).getMockImplementation() as
+      | ((address: number) => ReturnType<typeof link.readState>)
+      | undefined;
+    const send = vi.mocked(link.send).getMockImplementation() as
+      | ((address: number, payload: Uint8Array) => ReturnType<typeof link.send>)
+      | undefined;
+    let silent = false;
+    vi.mocked(link.send).mockImplementation(async (address, payload) => {
+      await send?.(address, payload);
+      if (address === 6) silent = true;
+    });
+    vi.mocked(link.readState).mockImplementation(async (address: number) => {
+      if (address === 6 && silent) throw new Error('BLE access response timed out');
+      if (!answer) throw new Error('No readState implementation');
+      return answer(address);
+    });
+    await expect(controller.execute('desk', 'on', {})).rejects.toThrow('Unable to verify 200x desk');
+    expect(link.send).toHaveBeenCalledTimes(2);
+    expect(link.disconnect).not.toHaveBeenCalled();
+  });
+  it('does not let replies through an earlier connection vouch for a new one', async () => {
+    const link = fakeLink();
+    const controller = new VerifiedController(config, link);
+    await controller.execute('back', 'state', {});
+    link.ready = false;
+    vi.mocked(link.readState).mockRejectedValue(new Error('BLE access response timed out'));
+    await expect(controller.execute('desk', 'state', {})).rejects.toThrow('timed out');
+    expect(link.disconnect).toHaveBeenCalledOnce();
   });
   it('lets a silent fixture force at most one reconnect per cooldown', async () => {
     const link = fakeLink();
