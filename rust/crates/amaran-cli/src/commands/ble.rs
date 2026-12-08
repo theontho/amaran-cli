@@ -21,6 +21,14 @@ use crate::js::{self, defined, to_js_string};
 
 const BLE: Option<&str> = Some("ble");
 
+/// The BLE state directory: `--dir`, else the default config's `ble/`.
+fn ble_directory(dir: Option<String>) -> std::path::PathBuf {
+    dir.map_or_else(
+        || amaran_ble::daemon::mesh_directory(&amaran_ble::daemon::default_config_dir()),
+        std::path::PathBuf::from,
+    )
+}
+
 /// `realpathSync` with Node's error text.
 fn realpath(path: &str) -> Result<String> {
     match std::fs::canonicalize(path) {
@@ -107,6 +115,65 @@ pub async fn run(command: BleCommand) -> Result<()> {
             }
             MeshCommand::Inspect(args) => {
                 print_result(&args.std, async |c| c.inspect_mesh().await).await
+            }
+            MeshCommand::Template { key, dir, debug } => {
+                let directory = ble_directory(dir);
+                let adapter = amaran_ble::daemon::default_adapter()?;
+                let plan =
+                    amaran_ble::provision::inspect_template(adapter, &directory, &key, debug)
+                        .await?;
+                println!("{}", serde_json::to_string_pretty(&plan)?);
+                Ok(())
+            }
+            MeshCommand::Provision {
+                uuid,
+                key,
+                name,
+                model,
+                template,
+                address,
+                mac,
+                groups,
+                reserve,
+                dir,
+                debug,
+            } => {
+                let model: amaran_mesh::LightModel =
+                    serde_json::from_value(json!(model)).map_err(|_| {
+                        anyhow!("Unknown model {model}; use 200x, 200x-s, 150c or ray-120c")
+                    })?;
+                let groups = groups
+                    .map(|text| {
+                        text.split(',')
+                            .map(|g| {
+                                let g = g.trim().trim_start_matches("0x");
+                                u16::from_str_radix(g, 16)
+                                    .map_err(|_| anyhow!("Invalid group address {g}"))
+                            })
+                            .collect::<Result<Vec<u16>>>()
+                    })
+                    .transpose()?;
+                let directory = ble_directory(dir);
+                let adapter = amaran_ble::daemon::default_adapter()?;
+                let report = amaran_ble::provision::provision(
+                    adapter,
+                    &directory,
+                    amaran_ble::provision::ProvisionOptions {
+                        uuid,
+                        key,
+                        name,
+                        model,
+                        mac,
+                        address,
+                        template,
+                        groups,
+                        reserved: reserve,
+                        debug,
+                    },
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                Ok(())
             }
             MeshCommand::ImportKeys { database, std } => {
                 let controller = create_controller(&std, BLE).await?;

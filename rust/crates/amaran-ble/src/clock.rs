@@ -244,9 +244,11 @@ mod wall_clock_tests {
 
     #[tokio::test(start_paused = true)]
     async fn monotonic_time_advances_with_a_paused_tokio_clock() {
+        monotonic_ms();
+        tokio::time::advance(Duration::from_secs(1)).await;
         let start = monotonic_ms();
         tokio::time::advance(Duration::from_millis(2500)).await;
-        assert!((2499..=2500).contains(&(monotonic_ms() - start)));
+        assert_eq!(monotonic_ms() - start, 2500);
     }
 
     #[test]
@@ -260,10 +262,12 @@ mod wall_clock_tests {
 
     #[tokio::test(start_paused = true)]
     async fn advances_with_a_paused_tokio_clock() {
+        // The paused clock froze when the runtime started, possibly just before
+        // now_ms() set its anchor; move past the anchor before measuring.
+        now_ms();
+        tokio::time::advance(Duration::from_secs(1)).await;
         let start = now_ms();
         tokio::time::advance(Duration::from_secs(1800)).await;
-        let advanced = now_ms() - start;
-        // Both readings are floored to whole milliseconds.
-        assert!((1_799_999..=1_800_000).contains(&advanced), "{advanced}");
+        assert_eq!(now_ms() - start, 1_800_000);
     }
 }

@@ -228,7 +228,7 @@ describe('actual Amaran packet encoding', () => {
   it('rejects corrupt replies and nonfinite or out-of-range commands', () => {
     expect(() => decodeState(Buffer.alloc(10, 1))).toThrow('checksum');
     for (const value of [NaN, Infinity, -1, 1001]) expect(() => brightnessPacket(value)).toThrow();
-    expect(() => cctPacket(8000, 10)).toThrow();
+    expect(() => cctPacket(12000, 10)).toThrow();
     expect(() => hsiPacket(361, 100, 10)).toThrow();
   });
   it('encodes neutral G/M as index ten, not the old full-magenta index zero', () => {
@@ -261,6 +261,23 @@ describe('actual Amaran packet encoding', () => {
       frequency: 1,
       ...(['lightning', 'faulty-bulb', 'pulsing', 'strobe', 'explosion'].includes(name) ? { trigger: 2 } : {}),
     });
+  });
+  it.each([2300, 10000])('keeps a Ray 120c native CCT of %iK in every effect', (kelvin) => {
+    for (const effect of Object.keys(EFFECTS) as (keyof typeof EFFECTS)[]) {
+      const packet = effectPacket({
+        effect,
+        intensity: 20,
+        frequency: 1,
+        speed: 2,
+        trigger: 1,
+        cct: kelvin,
+        gm: 0,
+        palette: 0,
+      });
+      const state = decodeState(packet);
+      expect(state?.effect).toBe(effect);
+      if (state?.cct !== undefined) expect(state.cct).toBe(kelvin);
+    }
   });
   it('encodes the separate HSI effect layout without CCT/G/M overlap', () => {
     const packet = effectPacket({
@@ -957,6 +974,15 @@ describe('verified command execution', () => {
     expect(() => validateAction(config.lights[0], 'cct', { kelvin: 3200, gm: 50 })).toThrow('does not support G/M');
     expect(link.send).not.toHaveBeenCalled();
     expect(link.readState).not.toHaveBeenCalled();
+  });
+  it('accepts the Ray 120c as a colour fixture with its wider native range', () => {
+    const ray = { key: 'ray', name: 'Ray 120c', mac: '', address: 12, model: 'ray-120c' as const };
+    expect(MeshConfigSchema.parse({ ...config, lights: [...config.lights, ray] }).lights.at(-1)?.model).toBe(
+      'ray-120c'
+    );
+    expect(capabilities(ray)).toMatchObject({ hsi_support: true, gm_support: true, cct_min: 2300, cct_max: 10000 });
+    expect(() => validateAction(ray, 'cct', { kelvin: 10000, gm: 20 })).not.toThrow();
+    expect(() => validateAction(ray, 'cct', { kelvin: 2200 })).toThrow('2300');
   });
   it('preserves actual brightness when CCT omits brightness', async () => {
     const link = fakeLink();

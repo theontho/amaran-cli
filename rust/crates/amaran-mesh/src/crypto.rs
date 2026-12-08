@@ -31,7 +31,7 @@ pub fn cmac(key: &Key, message: &[u8]) -> [u8; 16] {
     mac.finalize().into_bytes().into()
 }
 
-fn s1(text: &[u8]) -> Key {
+pub(crate) fn s1(text: &[u8]) -> Key {
     cmac(&[0; 16], text)
 }
 

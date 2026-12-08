@@ -29,6 +29,7 @@ pub mod library;
 pub mod link;
 pub mod native_groups;
 pub mod programs;
+pub mod provision;
 pub mod provisioning;
 pub mod server;
 pub mod service;

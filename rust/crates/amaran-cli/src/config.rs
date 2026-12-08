@@ -562,7 +562,7 @@ impl Ctx {
         value: &Value,
         path: &[Value],
     ) -> Result<Outcome, ValidationError> {
-        const MODELS: [&str; 3] = ["200x", "200x-s", "150c"];
+        const MODELS: [&str; 4] = ["200x", "200x-s", "150c", "ray-120c"];
         let Value::Object(map) = value else {
             return Ok(self.type_issue("object", parsed_type(value), path));
         };

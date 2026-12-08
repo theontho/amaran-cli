@@ -68,7 +68,7 @@ export function effectPacket(options: EffectOptions): Buffer {
   const id = EFFECTS[effect];
   const intensity = BigInt(Math.round(numberInRange(options.intensity, 'intensity', 0, 1000)));
   const frequency = BigInt(Math.round(numberInRange(options.frequency, 'frequency', 1, 10)));
-  const cct = BigInt(Math.round(numberInRange(options.cct, 'CCT', 2500, 7500) / 10));
+  const cct = BigInt(Math.round(numberInRange(options.cct, 'CCT', 2300, 10000) / 10));
   const gm = BigInt(Math.round(numberInRange(options.gm, 'G/M', -100, 100) / 10) + 10);
   const speed = BigInt(Math.round(numberInRange(options.speed, 'speed', 0, 10)));
   const palette = BigInt(Math.round(numberInRange(options.palette, 'palette', 0, 2)));

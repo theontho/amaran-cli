@@ -84,8 +84,10 @@ pub fn brightness_packet(intensity: f64) -> Result<Packet> {
 }
 
 /// Set CCT (type `0x82`). The fixtures use 10-K units and a G/M index where 10 is neutral.
+/// The bounds span every supported model (Ray 120c: 2300-10000K); per-model
+/// ranges are enforced by the capability checks before a packet is built.
 pub fn cct_packet(kelvin: f64, intensity: f64, gm: f64) -> Result<Packet> {
-    let cct = js_round(number_in_range(kelvin, "CCT", 2500.0, 7500.0)? / 10.0) as u128;
+    let cct = js_round(number_in_range(kelvin, "CCT", 2300.0, 10000.0)? / 10.0) as u128;
     let tint = (js_round(number_in_range(gm, "G/M", -100.0, 100.0)? / 10.0) + 10.0) as u128;
     Ok(packet(
         0x82,

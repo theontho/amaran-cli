@@ -16,6 +16,10 @@ use crate::error::Result;
 pub const MESH_PROVISIONING_SERVICE: u16 = 0x1827;
 /// 16-bit UUID of the Mesh Proxy service.
 pub const MESH_PROXY_SERVICE: u16 = 0x1828;
+/// Mesh Provisioning Data In (write without response).
+pub const MESH_PROVISIONING_DATA_IN: u16 = 0x2adb;
+/// Mesh Provisioning Data Out (notify).
+pub const MESH_PROVISIONING_DATA_OUT: u16 = 0x2adc;
 /// Mesh Proxy Data In (write without response).
 pub const MESH_PROXY_DATA_IN: u16 = 0x2add;
 /// Mesh Proxy Data Out (notify).
@@ -90,6 +94,13 @@ pub trait BlePeripheral: Send + Sync {
     fn cancel_connect(&self);
     /// Discovers the Mesh Proxy service and its Data In/Out characteristics.
     async fn discover_proxy(&self) -> Result<ProxyCharacteristics>;
+    /// Discovers the Mesh Provisioning service (PB-GATT); afterwards
+    /// [`Self::subscribe`] and [`Self::write`] use its Data Out/In.
+    async fn discover_provisioning(&self) -> Result<ProxyCharacteristics> {
+        Err(crate::error::BleError::msg(
+            "Mesh provisioning is unavailable on this adapter",
+        ))
+    }
     /// Subscribes to Data Out notifications.
     async fn subscribe(&self) -> Result<mpsc::UnboundedReceiver<Vec<u8>>>;
     /// Writes one proxy fragment to Data In.

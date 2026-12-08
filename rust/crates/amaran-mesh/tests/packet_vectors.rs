@@ -197,7 +197,7 @@ fn rejects_corrupt_replies_and_out_of_range_commands() {
     for value in [f64::NAN, f64::INFINITY, -1.0, 1001.0] {
         assert!(telink::brightness_packet(value).is_err());
     }
-    assert!(telink::cct_packet(8000.0, 10.0, 0.0).is_err());
+    assert!(telink::cct_packet(12000.0, 10.0, 0.0).is_err());
     assert!(telink::hsi_packet(361.0, 100.0, 10.0).is_err());
 }
 
@@ -238,6 +238,34 @@ fn every_effect_uses_its_wire_id_and_round_trips() {
         assert_eq!(state.frequency, Some(1));
         if effect.has_trigger() {
             assert_eq!(state.trigger, Some(2));
+        }
+    }
+}
+
+/// The Ray 120c's native range (2300-10000K) fits the 10-bit effect CCT field,
+/// so an effect started on a Ray at either end keeps its Kelvin.
+#[test]
+fn effects_encode_the_widest_native_cct_range() {
+    for effect in Effect::ALL {
+        for kelvin in [2300.0, 10000.0] {
+            let p = effect_packet(&EffectOptions {
+                effect,
+                intensity: 20.0,
+                frequency: 1.0,
+                speed: 2.0,
+                trigger: Some(1.0),
+                cct: kelvin,
+                gm: 0.0,
+                palette: 0.0,
+                hue: None,
+                saturation: None,
+            })
+            .unwrap();
+            let state = decode_state(&p).unwrap().unwrap();
+            assert_eq!(state.effect, Some(effect));
+            if let Some(cct) = state.cct {
+                assert_eq!(f64::from(cct), kelvin, "{effect:?}");
+            }
         }
     }
 }
