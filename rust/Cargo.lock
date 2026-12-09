@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "amaran-ble"
-version = "1.14.0"
+version = "1.15.0"
 dependencies = [
  "amaran-mesh",
  "async-trait",
@@ -69,7 +69,7 @@ dependencies = [
 
 [[package]]
 name = "amaran-circadian"
-version = "1.14.0"
+version = "1.15.0"
 dependencies = [
  "jiff",
  "libm",
@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "amaran-cli"
-version = "1.14.0"
+version = "1.15.0"
 dependencies = [
  "amaran-ble",
  "amaran-circadian",
@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "amaran-mesh"
-version = "1.14.0"
+version = "1.15.0"
 dependencies = [
  "aes",
  "ccm",
