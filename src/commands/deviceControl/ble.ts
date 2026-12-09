@@ -181,7 +181,7 @@ export default function registerBle(program: Command, deps: CommandDeps): void {
       .command('override <action>')
       .description('Hold, resume or inspect circadian control for selected fixtures')
       .option('--targets <keys>', 'Comma-separated fixture keys/group IDs or all', 'all')
-      .option('--minutes <minutes>', 'Manual hold duration, 1-1440 minutes', '30')
+      .option('--minutes <minutes>', 'Manual hold duration in minutes (1-525600) or "never" for no expiry', '30')
   ).action(
     asyncCommand(async (action: string, options: CommandOptions) => {
       if (!['hold', 'resume', 'status'].includes(action))
@@ -194,9 +194,18 @@ export default function registerBle(program: Command, deps: CommandDeps): void {
             : String(options.targets)
                 .split(',')
                 .map((key) => key.trim());
-        const minutes = action === 'status' ? undefined : action === 'resume' ? 0 : Number(options.minutes);
-        if (action === 'hold' && (minutes === undefined || !Number.isFinite(minutes) || minutes < 1 || minutes > 1440))
-          throw new Error('Hold duration must be between 1 and 1440 minutes');
+        const rawMinutes = String(options.minutes ?? '')
+          .trim()
+          .toLowerCase();
+        const isNever = ['never', 'none', 'indefinite', 'forever'].includes(rawMinutes);
+        const minutes: number | 'never' | undefined =
+          action === 'status' ? undefined : action === 'resume' ? 0 : isNever ? 'never' : Number(options.minutes);
+        if (
+          action === 'hold' &&
+          minutes !== 'never' &&
+          (minutes === undefined || !Number.isFinite(minutes) || minutes < 1 || minutes > 525_600)
+        )
+          throw new Error('Hold duration must be between 1 and 525600 minutes, or "never"');
         console.log(
           JSON.stringify(
             await commandCallbackResult((cb) => requireBleController(controller).overrides(targets, minutes, cb)),
@@ -351,14 +360,15 @@ export default function registerBle(program: Command, deps: CommandDeps): void {
     .command('serve')
     .description('Run a foreground, loopback-only BLE daemon; quit Amaran Desktop first')
     .option('--port <port>', 'Local HTTP port', '2708')
+    .option('--dashboard-dir <dir>', 'Directory containing static dashboard files (overrides AMARAN_DASHBOARD_DIR)')
     .option('-d, --debug', 'Log authenticated protocol traffic (no mesh keys)')
     .action(
-      asyncCommand(async (options: { port: string; debug?: boolean }) => {
+      asyncCommand(async (options: { port: string; dashboardDir?: string; debug?: boolean }) => {
         const port = Number(options.port);
         if (!Number.isInteger(port) || port < 1 || port > 65535)
           throw new Error('Port must be an integer from 1 to 65535');
         const { serveBle } = await import('../../ble/daemon.js');
-        await serveBle(port, options.debug);
+        await serveBle(port, options.debug, options.dashboardDir);
       })
     );
 }

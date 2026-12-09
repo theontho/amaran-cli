@@ -5,10 +5,14 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "CLI and BLE mesh daemon for Aputure Amaran lights (Rust port)"
 
 build = "build.rs"
 include = ["src/**/*", "tests/**/*", "assets/**/*", "build.rs", "Cargo.toml"]
+readme = "../../README.md"
 
 [lib]
 name = "amaran_cli"
@@ -19,9 +23,9 @@ name = "amaran-cli"
 path = "src/main.rs"
 
 [dependencies]
-amaran-mesh = { path = "../amaran-mesh" }
-amaran-circadian = { path = "../amaran-circadian" }
-amaran-ble = { path = "../amaran-ble" }
+amaran-mesh.workspace = true
+amaran-circadian.workspace = true
+amaran-ble.workspace = true
 anyhow = "1"
 async-trait = "0.1"
 futures-util = { version = "0.3", default-features = false, features = ["alloc", "sink"] }

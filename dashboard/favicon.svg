@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#1f2d25"/>
+      <stop offset="1" stop-color="#0a0d0c"/>
+    </linearGradient>
+    <radialGradient id="halo" cx="30" cy="30" r="30" gradientUnits="userSpaceOnUse">
+      <stop offset=".4" stop-color="#ffd38f" stop-opacity=".4"/>
+      <stop offset="1" stop-color="#ffd38f" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="cct" x1="12" y1="50" x2="50" y2="12" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#ff7438"/>
+      <stop offset=".5" stop-color="#fff0d2"/>
+      <stop offset="1" stop-color="#78b2ff"/>
+    </linearGradient>
+    <radialGradient id="cob" cx="27" cy="26" r="17" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#fff"/>
+      <stop offset=".55" stop-color="#ffe7bd"/>
+      <stop offset="1" stop-color="#ffb05a"/>
+    </radialGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#bg)"/>
+  <circle cx="30" cy="30" r="29" fill="url(#halo)"/>
+  <circle cx="30" cy="30" r="19" fill="none" stroke="url(#cct)" stroke-width="5.5"/>
+  <circle cx="30" cy="30" r="16.3" fill="#0d1210"/>
+  <circle cx="30" cy="30" r="12.5" fill="url(#cob)"/>
+  <circle cx="50" cy="50" r="6.5" fill="#79f2a7" stroke="#0a0d0c" stroke-width="3"/>
+</svg>

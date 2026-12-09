@@ -90,6 +90,8 @@ pub struct DaemonOptions {
     pub adapter: Option<Arc<dyn BleAdapter>>,
     /// Background dashboard readback (on in the TypeScript daemon).
     pub monitor: bool,
+    /// Optional directory containing static dashboard files (overrides `AMARAN_DASHBOARD_DIR`).
+    pub dashboard_dir: Option<PathBuf>,
 }
 
 impl Default for DaemonOptions {
@@ -104,6 +106,7 @@ impl Default for DaemonOptions {
             circadian: None,
             adapter: None,
             monitor: true,
+            dashboard_dir: None,
         }
     }
 }
@@ -236,6 +239,7 @@ pub async fn run(
                 circadian: circadian.clone(),
                 monitor: options.monitor,
                 api_key: options.api_key,
+                dashboard_dir: options.dashboard_dir,
             },
         )?;
         Ok::<_, BleError>((link, controller, circadian, server))

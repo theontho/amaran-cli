@@ -117,6 +117,20 @@ pub fn parse_update(value: &Value) -> Result<CircadianSettingsUpdate, String> {
                 }
                 update.circadian_max_by_light = Some(caps.clone());
             }
+            "manualOverrideMinutes" => {
+                if !v.is_null() {
+                    number_in(
+                        v,
+                        key,
+                        0.0,
+                        amaran_ble::controller::MAX_OVERRIDE_MINUTES,
+                        false,
+                    )?;
+                }
+                update
+                    .fields
+                    .insert("circadianManualOverrideMinutes".into(), v.clone());
+            }
             other => {
                 return Err(issue(
                     "",

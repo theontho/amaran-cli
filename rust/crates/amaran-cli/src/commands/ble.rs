@@ -215,14 +215,28 @@ pub async fn run(command: BleCommand) -> Result<()> {
             let controller = create_ble_controller(&std).await?;
             let minutes = match action.as_str() {
                 "status" => None,
-                "resume" => Some(0.0),
-                _ => Some(js::js_number(&minutes)),
+                "resume" => Some(json!(0)),
+                _ => {
+                    let trimmed = minutes.trim().to_ascii_lowercase();
+                    if matches!(
+                        trimmed.as_str(),
+                        "never" | "none" | "indefinite" | "forever"
+                    ) {
+                        Some(Value::String("never".into()))
+                    } else {
+                        let value = js::js_number(&minutes);
+                        if !value.is_finite()
+                            || !(1.0..=amaran_ble::controller::MAX_OVERRIDE_MINUTES)
+                                .contains(&value)
+                        {
+                            bail!(
+                                "Hold duration must be between 1 and 525600 minutes, or \"never\""
+                            );
+                        }
+                        Some(js::num(value))
+                    }
+                }
             };
-            if action == "hold"
-                && !minutes.is_some_and(|m| m.is_finite() && (1.0..=1440.0).contains(&m))
-            {
-                bail!("Hold duration must be between 1 and 1440 minutes");
-            }
             print_json(ok(controller.overrides(split_targets(&targets), minutes).await)?.as_ref());
             Ok(())
         }
@@ -495,12 +509,16 @@ pub async fn run(command: BleCommand) -> Result<()> {
             );
             Ok(())
         }
-        BleCommand::Serve { port, debug } => {
+        BleCommand::Serve {
+            port,
+            dashboard_dir,
+            debug,
+        } => {
             let port = js::js_number(&port);
             if port.fract() != 0.0 || !(1.0..=65535.0).contains(&port) {
                 bail!("Port must be an integer from 1 to 65535");
             }
-            let code = crate::ble_daemon::serve(port as u16, debug).await?;
+            let code = crate::ble_daemon::serve(port as u16, debug, dashboard_dir).await?;
             // Exit like `process.exit`: a stuck native stack must not hold the process open
             // through runtime shutdown.
             std::process::exit(code);

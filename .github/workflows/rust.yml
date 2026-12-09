@@ -37,6 +37,11 @@ jobs:
     - run: cargo fmt --all --check
     - run: cargo clippy --workspace --all-targets --locked -- -D warnings
     - run: cargo test --workspace --locked
+    # The crates must still package for crates.io: internal versions in step,
+    # no files outside a crate.
+    - name: Package crates
+      if: runner.os == 'Linux'
+      run: cargo package --workspace --locked --no-verify
     - name: Smoke test built CLI
       run: |
         cargo build --release -p amaran-cli --locked

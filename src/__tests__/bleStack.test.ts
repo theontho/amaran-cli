@@ -411,8 +411,21 @@ describe('verified command execution', () => {
     await expect(controller.automaticCct('desk', { kelvin: 2500, brightness: 5 })).resolves.toMatchObject({
       skipped: false,
       strategy: 'off',
-      state: { sleep: true },
+      state: { sleep: true, mode: 'cct', cct: 2700, intensity: 50 },
     });
+    expect(link.states.get(6)).toMatchObject({ sleep: true, mode: 'cct', cct: 2700, intensity: 50 });
+
+    // Even if an automatic-off fixture was asleep at a warmer/cooler CCT with 0% brightness, it updates to cct_min.
+    const sleepingDesk = link.states.get(6);
+    if (!sleepingDesk) throw new Error('Missing desk state');
+    sleepingDesk.cct = 4200;
+    sleepingDesk.intensity = 0;
+    await expect(controller.automaticCct('desk', { kelvin: 1500, brightness: 0 })).resolves.toMatchObject({
+      skipped: false,
+      strategy: 'off',
+      state: { sleep: true, mode: 'cct', cct: 2700, intensity: 0 },
+    });
+    expect(link.states.get(6)).toMatchObject({ sleep: true, mode: 'cct', cct: 2700, intensity: 0 });
     await expect(controller.automaticCct('back', { kelvin: 2000, brightness: 5 })).resolves.toMatchObject({
       skipped: false,
       strategy: 'hsi',
@@ -479,6 +492,17 @@ describe('verified command execution', () => {
     const now = Date.now();
     vi.spyOn(Date, 'now').mockReturnValue(now + 61_000);
     expect(restarted.overrideStatus(['back']).back).toBe(0);
+
+    // No-expiry manual override persists across restart and long time advances.
+    restarted.setManualOverrideMinutes(null);
+    await restarted.execute('back', 'brightness', { value: 20 });
+    expect(restarted.overrideStatus(['back']).back).toBe(Number.MAX_SAFE_INTEGER);
+    vi.spyOn(Date, 'now').mockReturnValue(now + 30 * 86_400_000);
+    expect(restarted.overrideStatus(['back']).back).toBe(Number.MAX_SAFE_INTEGER);
+    const reloaded = new VerifiedController(config, link, new LocalLibrary(directory));
+    expect(reloaded.overrideStatus(['back']).back).toBe(Number.MAX_SAFE_INTEGER);
+    await reloaded.override(['back'], 0);
+    expect(reloaded.overrideStatus(['back']).back).toBe(0);
   });
   it('skips automatic changes for sleeping, stopped-cooling and thermally protected fixtures', async () => {
     const link = fakeLink();
@@ -1272,6 +1296,7 @@ describe('verified command execution', () => {
         intensityMin: 5,
         intensityMax: 25,
         circadianMaxByLight: {},
+        manualOverrideMinutes: 30,
       },
       current: {
         time: '2026-09-13T22:30:00.000Z',

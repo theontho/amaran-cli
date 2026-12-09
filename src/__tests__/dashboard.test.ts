@@ -6,14 +6,18 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   brightnessForLux,
   DashboardStore,
-  dashboardCss,
-  dashboardFavicon,
-  dashboardHtml,
-  dashboardJs,
   estimateLux,
   fullOutputLux,
+  readDashboardAsset,
   simulatedCctForState,
 } from '../ble/dashboard.js';
+
+// Read once per test run through the request-time reader the servers use.
+const dashboardHtml = readDashboardAsset('dashboard.html');
+const dashboardCss = readDashboardAsset('dashboard.css');
+const dashboardJs = readDashboardAsset('dashboard.js');
+const dashboardFavicon = readDashboardAsset('favicon.svg');
+
 import { DEFAULT_MAX_LUX_BY_MODEL } from '../config.js';
 import { getCircadianDashboardStatus } from '../daylightSimulation/dashboardStatus.js';
 
@@ -329,6 +333,538 @@ describe('DashboardStore', () => {
     await vi.waitFor(() => expect(new Script('statusRefreshing').runInContext(context)).toBe(false));
     expect(element('connection').textContent).not.toBe('Connected');
     expect(element('updated').textContent).toContain('Last known');
+  });
+
+  it('loads dashboard assets directly from disk and reflects live edits without rebuilding', () => {
+    const assetsDir = path.resolve(import.meta.dirname, '../../dashboard');
+    expect(dashboardHtml).toBe(readFileSync(path.join(assetsDir, 'dashboard.html'), 'utf8'));
+    expect(dashboardCss).toBe(readFileSync(path.join(assetsDir, 'dashboard.css'), 'utf8'));
+    expect(dashboardJs).toBe(readFileSync(path.join(assetsDir, 'dashboard.js'), 'utf8'));
+    expect(dashboardFavicon).toBe(readFileSync(path.join(assetsDir, 'favicon.svg'), 'utf8'));
+
+    const customDir = mkdtempSync(path.join(tmpdir(), 'amaran-dashboard-assets-'));
+    directories.push(customDir);
+    writeFileSync(path.join(customDir, 'dashboard.js'), 'console.log("v1");');
+    expect(readDashboardAsset('dashboard.js', customDir)).toBe('console.log("v1");');
+    writeFileSync(path.join(customDir, 'dashboard.js'), 'console.log("v2");');
+    expect(readDashboardAsset('dashboard.js', customDir)).toBe('console.log("v2");');
+  });
+
+  it('reuses slider DOM nodes, coalesces rapid drags to at most one in-flight request, and prevents stale snap-back', async () => {
+    type FakeNode = {
+      tag: string;
+      value: string;
+      checked: boolean;
+      min: string;
+      max: string;
+      step: string;
+      disabled: boolean;
+      textContent: string;
+      className: string;
+      innerHTML: string;
+      children: FakeNode[];
+      options: { value: string }[];
+      attrs: Map<string, string>;
+      cssVars: Map<string, string>;
+      style: { setProperty: (name: string, value: string) => void; background?: string };
+      setAttribute: (name: string, value: string) => void;
+      getAttribute: (name: string) => string | null;
+      removeAttribute: (name: string) => void;
+      hasAttribute: (name: string) => boolean;
+      append: (...nodes: FakeNode[]) => void;
+      querySelector: (selector: string) => FakeNode | null;
+      querySelectorAll: (selector: string) => FakeNode[];
+      onpointerdown?: () => void;
+      onkeydown?: () => void;
+      onkeyup?: () => void;
+      onblur?: () => void;
+      oninput?: () => void;
+      onchange?: () => void | Promise<void>;
+      onclick?: () => void | Promise<void>;
+    };
+
+    const makeNode = (tag: string, attrs: Record<string, string> = {}): FakeNode => {
+      const attrMap = new Map(Object.entries(attrs));
+      const cssVars = new Map<string, string>();
+      const node: FakeNode = {
+        tag,
+        value: attrs.value ?? '',
+        checked: false,
+        min: attrs.min ?? '',
+        max: attrs.max ?? '',
+        step: attrs.step ?? '',
+        disabled: false,
+        textContent: '',
+        className: '',
+        innerHTML: '',
+        children: [],
+        options: [],
+        attrs: attrMap,
+        cssVars,
+        style: { setProperty: (name, value) => cssVars.set(name, value) },
+        setAttribute: (name, value) => {
+          attrMap.set(name, value);
+        },
+        getAttribute: (name) => attrMap.get(name) ?? null,
+        removeAttribute: (name) => {
+          attrMap.delete(name);
+        },
+        hasAttribute: (name) => attrMap.has(name),
+        append: (...nodes) => {
+          node.children.push(...nodes);
+        },
+        querySelector: (selector) => node.querySelectorAll(selector)[0] ?? null,
+        querySelectorAll: (selector) => {
+          const match = (candidate: FakeNode): boolean =>
+            selector.split(',').some((part) => {
+              const trimmed = part.trim();
+              if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+                return candidate.hasAttribute(trimmed.slice(1, -1));
+              }
+              if (trimmed === 'p.on' || trimmed === 'p.off') {
+                return candidate.tag === 'p' && candidate.className === trimmed.slice(2);
+              }
+              if (trimmed === '.card-controls') return candidate.className === 'card-controls';
+              return candidate.tag === trimmed;
+            });
+          const out: FakeNode[] = [];
+          const visit = (parent: FakeNode) => {
+            for (const child of parent.children) {
+              if (match(child)) out.push(child);
+              visit(child);
+            }
+          };
+          visit(node);
+          return out;
+        },
+      };
+      return node;
+    };
+
+    const elements = new Map<string, FakeNode>();
+    const getElement = (id: string) => {
+      let node = elements.get(id);
+      if (!node) {
+        node = makeNode('div');
+        if (id === 'brightness') {
+          node.min = '0';
+          node.max = '100';
+          node.value = '5';
+        }
+        elements.set(id, node);
+      }
+      return node;
+    };
+    const root = getElement('fixture-cards');
+    Object.defineProperty(root, 'textContent', {
+      get: () => '',
+      set: (value: string) => {
+        if (value === '') root.children.length = 0;
+      },
+    });
+
+    const createElement = (tag: string): FakeNode => {
+      const node = makeNode(tag);
+      if (tag === 'article') {
+        Object.defineProperty(node, 'innerHTML', {
+          get: () => '',
+          set: () => {
+            const controls = makeNode('div');
+            controls.className = 'card-controls';
+            controls.append(
+              makeNode('input', { 'data-card-brightness': '', min: '0', max: '100', step: '1', value: '0' }),
+              makeNode('output', { 'data-card-brightness-output': '' }),
+              makeNode('input', { 'data-card-lux-target': '', min: '0', max: '1', step: '1', value: '0' }),
+              makeNode('output', { 'data-card-lux-output': '' }),
+              makeNode('input', { 'data-card-kelvin': '', min: '2500', max: '7500', step: '100', value: '3200' }),
+              makeNode('output', { 'data-card-kelvin-output': '' })
+            );
+            const circadianWrap = makeNode('label', { 'data-card-circadian-wrap': '' });
+            circadianWrap.append(
+              makeNode('input', { 'data-card-circadian-follow': '' }),
+              makeNode('span', { 'data-card-circadian-label': '' })
+            );
+            node.children = [
+              makeNode('h3', { 'data-card-name': '' }),
+              makeNode('p', { 'data-card-meta': '' }),
+              makeNode('button', { 'data-card-power': '' }),
+              makeNode('p', { 'data-card-summary': '' }),
+              makeNode('strong', { 'data-card-lux': '' }),
+              makeNode('span', { 'data-card-fan': '' }),
+              circadianWrap,
+              controls,
+            ];
+          },
+        });
+      }
+      return node;
+    };
+
+    const windowListeners = new Map<string, Set<() => void>>();
+    const fakeWindow = {
+      addEventListener: (event: string, listener: () => void) => {
+        let set = windowListeners.get(event);
+        if (!set) {
+          set = new Set();
+          windowListeners.set(event, set);
+        }
+        set.add(listener);
+      },
+      emit: (event: string) => {
+        const set = windowListeners.get(event);
+        if (!set) return;
+        const listeners = [...set];
+        set.clear();
+        for (const listener of listeners) listener();
+      },
+    };
+
+    const timers: Array<{ id: number; at: number; fn: () => void; cleared: boolean }> = [];
+    let now = 1_000_000;
+    let nextTimerId = 1;
+    const fakeSetTimeout = (fn: () => void, ms: number) => {
+      const id = nextTimerId++;
+      timers.push({ id, at: now + ms, fn, cleared: false });
+      return id;
+    };
+    const fakeClearTimeout = (id: number) => {
+      const entry = timers.find((timer) => timer.id === id);
+      if (entry) entry.cleared = true;
+    };
+    const advanceTimers = (ms: number) => {
+      now += ms;
+      for (;;) {
+        const ready = timers.find((timer) => !timer.cleared && timer.at <= now);
+        if (!ready) break;
+        ready.cleared = true;
+        ready.fn();
+      }
+    };
+
+    const pendingPosts: Array<{
+      route: string;
+      body: Record<string, unknown>;
+      resolve: (result: unknown) => void;
+    }> = [];
+    const pendingStatusPolls: Array<(result: unknown) => void> = [];
+    let pollCallback: (() => void) | undefined;
+
+    const lights = [
+      {
+        key: 'ray',
+        name: 'Ray 120c',
+        model: 'ray-120c',
+        capabilities: { cct_min: 2300, cct_max: 10000, cct_step: 100, hsi_support: true, effects: ['fire'] },
+        luxCalibration: { 2300: 4770, 5600: 6520 },
+      },
+      {
+        key: 'desk',
+        name: '200x desk',
+        model: '200x-s',
+        capabilities: { cct_min: 2700, cct_max: 6500, cct_step: 100, hsi_support: false, effects: ['fire'] },
+        luxCalibration: { 2700: 9500, 5600: 15000 },
+      },
+    ];
+    const initialStatus = {
+      version: 1,
+      updatedAt: '2026-12-09T01:00:00.000Z',
+      connected: true,
+      lighting: {
+        ray: { sleep: false, intensity: 200, mode: 'cct', cct: 4000, gm: 0, observedAt: '2026-12-09T01:00:00.000Z' },
+        desk: { sleep: false, intensity: 200, mode: 'cct', cct: 4000, observedAt: '2026-12-09T01:00:00.000Z' },
+      },
+      fans: {},
+      simulatedCct: { ray: null, desk: null },
+      estimatedLux: { ray: 1200, desk: 2500 },
+    };
+
+    const overrideState: Record<string, number | 'never'> = { ray: 0, desk: 12 * 60_000 };
+    const overrideCalls: Array<Record<string, unknown>> = [];
+
+    const autoCctCalls: Array<{ route: string; body: Record<string, unknown> }> = [];
+    const fetch = vi.fn(async (route: string, init?: { method?: string; body?: string }) => {
+      if (route === '/dashboard/settings') {
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            result: {
+              title: 'Studio',
+              refreshSeconds: 10,
+              defaultTransitionSeconds: 2,
+              fixtureOrder: ['ray', 'desk'],
+              fixtureLabels: {},
+            },
+          }),
+        };
+      }
+      if (route === '/health') {
+        return { ok: true, json: async () => ({ ok: true, connected: true, lights, groups: [] }) };
+      }
+      if (route === '/dashboard/status-cache') {
+        return { ok: true, json: async () => ({ ok: true, result: structuredClone(initialStatus) }) };
+      }
+      if (route === '/dashboard/circadian') {
+        throw new Error('Not needed in slider test');
+      }
+      if (route === '/dashboard/status') {
+        if (
+          pendingStatusPolls.length === 0 &&
+          fetch.mock.calls.filter(([r]) => r === '/dashboard/status').length === 1
+        ) {
+          return { ok: true, json: async () => ({ ok: true, result: structuredClone(initialStatus) }) };
+        }
+        return new Promise((resolve) => {
+          pendingStatusPolls.push((result) => resolve({ ok: true, json: async () => ({ ok: true, result }) }));
+        });
+      }
+      if (route === '/overrides' && init?.method === 'POST') {
+        const body = JSON.parse(init.body ?? '{}') as {
+          targets?: string | string[];
+          minutes?: number | 'never' | null;
+        };
+        overrideCalls.push(body);
+        const keys = body.targets === 'all' ? ['ray', 'desk'] : (body.targets ?? []);
+        const result: Record<string, number | 'never'> = {};
+        for (const key of keys) {
+          if (body.minutes === 'never' || body.minutes === null) overrideState[key] = 'never';
+          else if (body.minutes !== undefined) overrideState[key] = body.minutes * 60_000;
+          result[key] = overrideState[key] ?? 0;
+        }
+        return { ok: true, json: async () => ({ ok: true, result }) };
+      }
+      if (init?.method === 'POST' && route.endsWith('/auto-cct')) {
+        const body = JSON.parse(init.body ?? '{}') as Record<string, unknown>;
+        autoCctCalls.push({ route, body });
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            verified: true,
+            result: {
+              skipped: false,
+              strategy: 'hsi',
+              state: {
+                sleep: false,
+                intensity: Math.round(Number(body.brightness ?? 8) * 10),
+                mode: 'hsi',
+                hue: 16,
+                sat: 99,
+                observedAt: '2026-12-09T01:00:06.000Z',
+              },
+            },
+          }),
+        };
+      }
+      if (init?.method === 'POST' && route.startsWith('/lights/')) {
+        const body = JSON.parse(init.body ?? '{}') as Record<string, unknown>;
+        const lightKey = route.split('/')[2];
+        return new Promise((resolve) => {
+          pendingPosts.push({
+            route,
+            body,
+            resolve: (result) => {
+              if (lightKey) {
+                const current = overrideState[lightKey];
+                overrideState[lightKey] =
+                  current === 'never' ? 'never' : Math.max(typeof current === 'number' ? current : 0, 30 * 60_000);
+              }
+              resolve({ ok: true, json: async () => ({ ok: true, verified: true, result }) });
+            },
+          });
+        });
+      }
+      throw new Error(`Unexpected route ${route}`);
+    });
+
+    class FakeDate extends Date {
+      constructor(...args: [] | [string | number | Date]) {
+        super(args.length ? (args[0] as string | number | Date) : now);
+      }
+      static override now() {
+        return now;
+      }
+    }
+
+    const context = createContext({
+      document: { getElementById: getElement, querySelectorAll: () => [], createElement, activeElement: null },
+      window: fakeWindow,
+      fetch,
+      AbortSignal,
+      Date: FakeDate,
+      setTimeout: fakeSetTimeout,
+      clearTimeout: fakeClearTimeout,
+      setInterval: (fn: () => void) => {
+        pollCallback = fn;
+        return 1;
+      },
+      console,
+    });
+
+    const mustQuery = (node: FakeNode, selector: string): FakeNode => {
+      const found = node.querySelector(selector);
+      if (!found) throw new Error(`Missing node matching ${selector}`);
+      return found;
+    };
+    const nextPost = () => {
+      const entry = pendingPosts.shift();
+      if (!entry) throw new Error('Expected a pending POST request');
+      return entry;
+    };
+    const nextPoll = () => {
+      const entry = pendingStatusPolls.shift();
+      if (!entry) throw new Error('Expected a pending status poll');
+      return entry;
+    };
+
+    new Script(dashboardJs).runInContext(context);
+    await vi.waitFor(() => expect(pollCallback).toBeDefined());
+    await vi.waitFor(() => expect(root.children).toHaveLength(2));
+
+    const rayCard = root.children[0];
+    const brightnessInput = mustQuery(rayCard, '[data-card-brightness]');
+    const brightnessOutput = mustQuery(rayCard, '[data-card-brightness-output]');
+    expect(brightnessInput.value).toBe('20');
+
+    // Re-rendering status reuses the exact same card and slider DOM nodes.
+    new Script('renderStatus()').runInContext(context);
+    expect(root.children[0]).toBe(rayCard);
+    expect(root.children[0].querySelector('[data-card-brightness]')).toBe(brightnessInput);
+
+    // Start dragging brightness: 20 -> 40 (live preview fires) -> 60 -> 80 -> release.
+    brightnessInput.onpointerdown?.();
+    brightnessInput.value = '40';
+    brightnessInput.oninput?.();
+    expect(pendingPosts).toHaveLength(0);
+    expect(brightnessOutput.getAttribute('data-syncing')).toBe('true');
+
+    // Background interval skips /dashboard/status while a slider is active.
+    const pollsBeforeDrag = fetch.mock.calls.filter(([r]) => r === '/dashboard/status').length;
+    pollCallback?.();
+    expect(fetch.mock.calls.filter(([r]) => r === '/dashboard/status')).toHaveLength(pollsBeforeDrag);
+
+    // After debounce (140ms), exactly one live preview POST fires for 40.
+    advanceTimers(150);
+    expect(pendingPosts).toHaveLength(1);
+    expect(pendingPosts[0]).toMatchObject({ route: '/lights/ray/brightness', body: { value: 40 } });
+
+    // While 40 is in flight, drag through 60 to 80 and release. No second concurrent POST is sent!
+    brightnessInput.value = '60';
+    brightnessInput.oninput?.();
+    advanceTimers(200);
+    brightnessInput.value = '80';
+    brightnessInput.oninput?.();
+    fakeWindow.emit('pointerup');
+    brightnessInput.onchange?.();
+    expect(pendingPosts).toHaveLength(1);
+    expect(brightnessInput.value).toBe('80');
+
+    // When the 40 POST completes, slider must NOT snap back to 40; it drops 60 and sends 80 next.
+    nextPost().resolve({
+      sleep: false,
+      intensity: 400,
+      mode: 'cct',
+      cct: 4000,
+      gm: 0,
+      observedAt: '2026-12-09T01:00:01.000Z',
+    });
+    await vi.waitFor(() => expect(pendingPosts).toHaveLength(1));
+    expect(pendingPosts[0]).toMatchObject({ route: '/lights/ray/brightness', body: { value: 80 } });
+    expect(brightnessInput.value).toBe('80');
+    expect(brightnessOutput.getAttribute('data-syncing')).toBe('true');
+    // Slider writes do not trigger full /dashboard/status readbacks.
+    expect(fetch.mock.calls.filter(([r]) => r === '/dashboard/status')).toHaveLength(pollsBeforeDrag);
+
+    // Complete 80 POST: slider settles at 80 and clears syncing indicator.
+    nextPost().resolve({
+      sleep: false,
+      intensity: 800,
+      mode: 'cct',
+      cct: 4000,
+      gm: 0,
+      observedAt: '2026-12-09T01:00:02.000Z',
+    });
+    await vi.waitFor(() => expect(brightnessOutput.getAttribute('data-syncing')).toBeNull());
+    expect(brightnessInput.value).toBe('80');
+
+    // No duplicate POST if live preview already sent the release value.
+    brightnessInput.onpointerdown?.();
+    brightnessInput.value = '55';
+    brightnessInput.oninput?.();
+    advanceTimers(150);
+    expect(pendingPosts).toHaveLength(1);
+    nextPost().resolve({
+      sleep: false,
+      intensity: 550,
+      mode: 'cct',
+      cct: 4000,
+      gm: 0,
+      observedAt: '2026-12-09T01:00:03.000Z',
+    });
+    await vi.waitFor(() =>
+      expect(new Script("sliderChannel('ray','brightness').inFlight").runInContext(context)).toBe(false)
+    );
+    fakeWindow.emit('pointerup');
+    brightnessInput.onchange?.();
+    expect(pendingPosts).toHaveLength(0);
+
+    // Stale in-flight /dashboard/status poll never reverts a newer slider write.
+    new Script('refreshStatus()').runInContext(context);
+    await vi.waitFor(() => expect(pendingStatusPolls).toHaveLength(1));
+    brightnessInput.value = '90';
+    brightnessInput.onchange?.();
+    await vi.waitFor(() => expect(pendingPosts).toHaveLength(1));
+    nextPost().resolve({
+      sleep: false,
+      intensity: 900,
+      mode: 'cct',
+      cct: 4000,
+      gm: 0,
+      observedAt: '2026-12-09T01:00:05.000Z',
+    });
+    await vi.waitFor(() => expect(brightnessOutput.getAttribute('data-syncing')).toBeNull());
+    // Now the older /dashboard/status poll resolves with stale ray=20% and updated desk=50%.
+    nextPoll()({
+      ...structuredClone(initialStatus),
+      lighting: {
+        ray: { sleep: false, intensity: 200, mode: 'cct', cct: 4000, gm: 0, observedAt: '2026-12-09T01:00:00.000Z' },
+        desk: { sleep: false, intensity: 500, mode: 'cct', cct: 4000, observedAt: '2026-12-09T01:00:04.000Z' },
+      },
+    });
+    await vi.waitFor(() => expect(new Script('statusRefreshing').runInContext(context)).toBe(false));
+    expect(brightnessInput.value).toBe('90');
+    expect(mustQuery(root.children[1], '[data-card-brightness]').value).toBe('50');
+
+    // Circadian follow checkbox reflects overrides and toggles cleanly per light.
+    const rayFollow = mustQuery(rayCard, '[data-card-circadian-follow]');
+    const rayFollowLabel = mustQuery(rayCard, '[data-card-circadian-label]');
+    const deskFollow = mustQuery(root.children[1], '[data-card-circadian-follow]');
+    const deskFollowLabel = mustQuery(root.children[1], '[data-card-circadian-label]');
+    // Desk had a 12-minute override from /overrides; ray was just manually adjusted (30m hold).
+    expect(deskFollow.checked).toBe(false);
+    expect(deskFollowLabel.textContent).toContain('paused 12m');
+    expect(rayFollow.checked).toBe(false);
+    expect(rayFollowLabel.textContent).toContain('paused 30m');
+
+    // Checking ray's box clears its override (minutes: 0) AND immediately applies the circadian target.
+    new Script(
+      'circadian={settings:{enabled:true,extendCctBelowNative:true,extendCctAboveNative:false,circadianMaxByLight:{ray:100}},current:{cct:1000,intensity:8}}'
+    ).runInContext(context);
+    rayFollow.checked = true;
+    await rayFollow.onchange?.();
+    expect(overrideCalls.at(-1)).toEqual({ targets: ['ray'], minutes: 0 });
+    expect(autoCctCalls).toEqual([{ route: '/lights/ray/auto-cct', body: { kelvin: 1000, brightness: 8 } }]);
+    expect(brightnessInput.value).toBe('8');
+    expect(mustQuery(rayCard, '[data-card-kelvin]').value).toBe('1000');
+    expect(rayFollow.checked).toBe(true);
+    expect(rayFollowLabel.textContent).toBe('Circadian');
+
+    // Unchecking ray's box pauses circadian with no expiry (minutes: 'never').
+    rayFollow.checked = false;
+    await rayFollow.onchange?.();
+    expect(overrideCalls.at(-1)).toEqual({ targets: ['ray'], minutes: 'never' });
+    expect(rayFollow.checked).toBe(false);
+    expect(rayFollowLabel.textContent).toContain('paused (no expiry)');
   });
 });
 

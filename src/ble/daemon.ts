@@ -11,7 +11,7 @@ import { createBleServer } from './server.js';
 import { atomicJson, loadMeshConfig, meshDirectory, SequenceStore } from './storage.js';
 import { MeshTransport } from './transport.js';
 
-export async function serveBle(port = 2708, debug = false): Promise<void> {
+export async function serveBle(port = 2708, debug = false, dashboardDir?: string): Promise<void> {
   const config = loadMeshConfig();
   const appConfig = loadConfig();
   const crypto = new MeshCrypto(config.netKey, config.appKey);
@@ -23,11 +23,15 @@ export async function serveBle(port = 2708, debug = false): Promise<void> {
     config.lights.map((light) => light.key)
   );
   const controller = new VerifiedController(config, link, library);
+  if (appConfig?.circadianManualOverrideMinutes !== undefined) {
+    controller.setManualOverrideMinutes(appConfig.circadianManualOverrideMinutes);
+  }
   const circadian = new CircadianScheduler({ controller, lights: config.lights, loadConfig });
   const circadianStatusDeps = { loadConfig, daemonCircadian: () => circadian.state() };
   let circadianCache: { expiresAt: number; value: Awaited<ReturnType<typeof getCircadianDashboardStatus>> } | undefined;
   const server = createBleServer(controller, library, {
     monitor: true,
+    dashboardDir,
     persistMesh: (value) => atomicJson(path.join(meshDirectory(), 'mesh.json'), value),
     dashboard,
     luxCalibration: appConfig?.maxLux,
@@ -44,6 +48,10 @@ export async function serveBle(port = 2708, debug = false): Promise<void> {
         saveConfig,
         fixtureKeys: config.lights.map((light) => light.key),
       });
+      const latestConfig = loadConfig();
+      controller.setManualOverrideMinutes(
+        latestConfig?.circadianManualOverrideMinutes === undefined ? 30 : latestConfig.circadianManualOverrideMinutes
+      );
       circadian.refresh();
       circadianCache = undefined;
       const status = await getCircadianDashboardStatus(circadianStatusDeps);

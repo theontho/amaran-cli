@@ -56,6 +56,7 @@ export interface CircadianDashboardStatus {
     intensityMin: number;
     intensityMax: number;
     circadianMaxByLight: Record<string, number>;
+    manualOverrideMinutes: number | null;
   };
   current?: {
     time: string;
@@ -158,6 +159,8 @@ export async function getCircadianDashboardStatus(deps: CircadianDashboardDeps):
       intensityMin: config.intensityMin ?? CCT_DEFAULTS.intensityMinPct,
       intensityMax: config.intensityMax ?? CCT_DEFAULTS.intensityMaxPct,
       circadianMaxByLight: config.circadianMaxByLight ?? {},
+      manualOverrideMinutes:
+        config.circadianManualOverrideMinutes === undefined ? 30 : config.circadianManualOverrideMinutes,
     },
   };
 

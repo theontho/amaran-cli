@@ -49,6 +49,14 @@ pub struct Config {
     pub intensity_max: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub circadian_max_by_light: Option<Map<String, Value>>,
+    /// Manual override hold duration in minutes after manual fixture changes.
+    /// `None` = unset (default 30 min); `Some(Value::Null)` = no expiry; `Some(Value::Number)` = minutes.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_nullable_field",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub circadian_manual_override_minutes: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub circadian_daemon: Option<CircadianDaemon>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -72,7 +80,25 @@ pub struct CircadianDaemon {
     pub interval_seconds: Option<f64>,
 }
 
+fn deserialize_nullable_field<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Value::deserialize(deserializer)?))
+}
+
 impl Config {
+    /// Configured manual override hold in minutes (`None` = no expiry). Defaults to 30 when omitted.
+    pub fn manual_override_minutes(&self) -> Option<f64> {
+        match &self.circadian_manual_override_minutes {
+            None => Some(amaran_ble::controller::DEFAULT_MANUAL_OVERRIDE_MINUTES),
+            Some(Value::Null) => None,
+            Some(v) => v.as_f64().or(Some(
+                amaran_ble::controller::DEFAULT_MANUAL_OVERRIDE_MINUTES,
+            )),
+        }
+    }
+
     /// The config as the JSON object TypeScript would hold after `ConfigSchema.parse`.
     pub fn to_json(&self) -> Value {
         js::normalize(serde_json::to_value(self).unwrap_or_else(|_| json!({})))
@@ -583,7 +609,7 @@ impl Ctx {
     }
 }
 
-const KNOWN_KEYS: [&str; 21] = [
+const KNOWN_KEYS: [&str; 22] = [
     "backend",
     "wsUrl",
     "bleUrl",
@@ -600,6 +626,7 @@ const KNOWN_KEYS: [&str; 21] = [
     "intensityMin",
     "intensityMax",
     "circadianMaxByLight",
+    "circadianManualOverrideMinutes",
     "circadianDaemon",
     "autoStartApp",
     "maxLux",
@@ -651,6 +678,20 @@ pub fn validate(input: &Value) -> Result<Value, ValidationError> {
                 &[NumCheck::Min(0.0, true), NumCheck::Max(100.0)],
             ),
             "circadianMaxByLight" => ctx.circadian_max_by_light(value, &path),
+            "circadianManualOverrideMinutes" => {
+                if value.is_null() {
+                    (Status::Valid, Value::Null)
+                } else {
+                    ctx.number(
+                        value,
+                        &path,
+                        &[
+                            NumCheck::Min(0.0, true),
+                            NumCheck::Max(amaran_ble::controller::MAX_OVERRIDE_MINUTES),
+                        ],
+                    )
+                }
+            }
             "circadianDaemon" => ctx.circadian_daemon(value, &path),
             "maxLux" => ctx.max_lux(value, &path)?,
             "maxLuxByModel" => ctx.max_lux_by_model(value, &path)?,

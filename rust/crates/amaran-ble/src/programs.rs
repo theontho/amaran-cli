@@ -24,7 +24,7 @@ use amaran_mesh::util::js_round;
 use amaran_mesh::{FixtureState, Mode};
 
 use crate::clock::{Signal, iso_now, monotonic_ms, now_ms, sleep};
-use crate::controller::{Args, VerifiedController};
+use crate::controller::{Args, NO_EXPIRY, VerifiedController};
 use crate::error::{BleError, Result};
 
 /// Resolves program targets (`"all"`, keys and `group:` IDs) to fixture keys.
@@ -351,7 +351,16 @@ async fn run(controller: &VerifiedController, job: &Arc<Job>) {
         prior = controller
             .override_status(&targets)?
             .into_iter()
-            .map(|(key, ms)| (key, if ms > 0 { now + ms } else { 0 }))
+            .map(|(key, ms)| {
+                let until = if ms >= NO_EXPIRY {
+                    NO_EXPIRY
+                } else if ms > 0 {
+                    now + ms
+                } else {
+                    0
+                };
+                (key, until)
+            })
             .collect();
         if program.kind != ProgramKind::Timeline
             && snapshot
@@ -405,7 +414,11 @@ async fn run(controller: &VerifiedController, job: &Arc<Job>) {
             }
             if held {
                 for (key, until) in &prior {
-                    let minutes = ((until - now_ms()) as f64 / 60_000.0).max(0.0);
+                    let minutes = if *until >= NO_EXPIRY {
+                        None
+                    } else {
+                        Some(((until - now_ms()) as f64 / 60_000.0).max(0.0))
+                    };
                     controller
                         .override_hold(vec![key.clone()], minutes, None)
                         .await?;

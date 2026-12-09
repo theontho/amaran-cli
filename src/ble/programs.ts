@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
-import { type VerifiedController, validateAction } from './controller.js';
+import { NO_EXPIRY, type VerifiedController, validateAction } from './controller.js';
 import { type MediaSample, MediaSampleSchema, MediaSourceSchema, mediaCommand, mediaSamples } from './media.js';
 import type { FixtureState } from './telink.js';
 
@@ -256,7 +256,9 @@ export class Programs {
       before = await this.controller.snapshot(job.status.targets);
       cancel.signal.throwIfAborted();
       const remaining = this.controller.overrideStatus(job.status.targets);
-      prior = Object.fromEntries(Object.entries(remaining).map(([key, ms]) => [key, ms ? Date.now() + ms : 0]));
+      prior = Object.fromEntries(
+        Object.entries(remaining).map(([key, ms]) => [key, ms >= NO_EXPIRY ? NO_EXPIRY : ms ? Date.now() + ms : 0])
+      );
       if (program.kind !== 'timeline' && Object.values(before).some((state) => state.sleep || state.mode === 'effect'))
         throw new Error('Start media control with awake fixtures in steady CCT or HSI mode');
       await this.controller.reserveControl(job.status.targets, Math.max(30, program.duration / 60 + 1), cancel.signal);
@@ -329,7 +331,10 @@ export class Programs {
           if (job.changed) await this.controller.restore(before);
           if (held)
             for (const [key, until] of Object.entries(prior))
-              await this.controller.override([key], Math.max(0, (until - Date.now()) / 60_000));
+              await this.controller.override(
+                [key],
+                until >= NO_EXPIRY ? null : Math.max(0, (until - Date.now()) / 60_000)
+              );
           job.status.state = cancel.signal.aborted && outcome !== 'failed' ? 'cancelled' : outcome;
         } catch (error) {
           job.status.state = 'failed';

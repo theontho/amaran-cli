@@ -157,7 +157,11 @@ export default class BleHttpController {
       callback?.(false, (error as Error).message);
     }
   }
-  public overrides(targets: 'all' | string[], minutes: number | undefined, callback?: CommandCallback) {
+  public overrides(
+    targets: 'all' | string[],
+    minutes: number | 'never' | null | undefined,
+    callback?: CommandCallback
+  ) {
     return this.libraryRequest(
       '/overrides',
       'POST',

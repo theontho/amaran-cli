@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#101312">
+  <title>Amaran Control</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/dashboard.css">
+</head>
+<body>
+  <header>
+    <div class="brand"><img src="/favicon.svg" alt="" width="34" height="34"><div><p class="eyebrow">DIRECT BLUETOOTH MESH</p><h1 id="title">Amaran Control</h1></div></div>
+    <div class="connection" role="status" aria-live="polite"><span id="connection-dot"></span><strong id="connection">Connecting</strong><small id="updated"></small></div>
+  </header>
+  <nav>
+    <div class="tabs" role="tablist" aria-label="Dashboard sections">
+      <button type="button" role="tab" data-tab="lights" aria-selected="true">Lights</button>
+      <button type="button" role="tab" data-tab="circadian" aria-selected="false">Circadian</button>
+      <button type="button" role="tab" data-tab="create" aria-selected="false">Effects &amp; scenes</button>
+      <button type="button" role="tab" data-tab="system" aria-selected="false">System</button>
+    </div>
+    <div class="nav-tools">
+      <button id="refresh" type="button" title="Read state back from every fixture">Refresh</button>
+      <a href="/health" target="_blank" rel="noreferrer" title="Open the raw /health API response">API</a>
+    </div>
+  </nav>
+  <main>
+    <section class="wide live" data-panel="always"><div class="section-head"><h2>Live status</h2><span>Readback, not assumed state</span></div>
+      <div class="selection-bar"><div id="selection" class="chips" role="group" aria-label="Lights the controls apply to"></div><span id="selection-summary" class="hint"></span></div>
+      <div id="fixture-cards" class="cards"></div></section>
+
+    <section data-panel="lights"><h2>Power &amp; brightness</h2><div class="button-row segmented"><button data-power="on">On</button><button data-power="off">Off</button><button data-power="toggle">Toggle</button></div>
+      <label>Brightness <output id="brightness-value">5%</output><input id="brightness" type="range" min="0" max="100" value="5"></label>
+      <div class="button-row"><button id="set-brightness" class="primary">Set</button><label>Fade seconds <input id="fade-seconds" type="number" min=".5" max="20" step=".5" value="2"></label><button id="fade">Fade</button></div>
+    </section>
+
+    <section data-panel="lights"><h2>White light</h2>
+      <label for="kelvin">Kelvin <span class="field-pair"><input id="kelvin-range" class="kelvin-track" type="range" min="2500" max="7500" step="100" value="3200" aria-label="Kelvin slider"><input id="kelvin" type="number" min="2500" max="7500" step="100" value="3200"></span></label>
+      <div class="chips" aria-label="Kelvin presets"><button type="button" data-kelvin="2700">2700K</button><button type="button" data-kelvin="3200">3200K</button><button type="button" data-kelvin="4300">4300K</button><button type="button" data-kelvin="5600">5600K</button><button type="button" data-kelvin="6500">6500K</button></div>
+      <p id="cct-note" class="cap-note"></p>
+      <div class="grid two"><label data-cap-gm title="-100 magenta, +100 green">G/M tint <input id="gm" type="number" min="-100" max="100" step="10" value="0"></label>
+      <label>Brightness % <input id="cct-brightness" type="number" min="0" max="100" value="5"></label></div>
+      <div class="button-row"><button id="set-cct" class="primary">Set CCT</button><label>Transition <input id="cct-seconds" type="number" min=".5" max="20" step=".5" value="2"></label><button id="transition-cct">Transition</button></div>
+    </section>
+
+    <section data-panel="lights"><div class="section-head"><h2>Color / HSI</h2><span id="hsi-preview" class="preview-swatch" aria-hidden="true"></span></div><p id="hsi-note" class="cap-note"></p>
+      <label for="hue">Hue <span class="field-pair"><input id="hue-range" class="hue-track" type="range" min="0" max="360" value="0" aria-label="Hue slider"><input id="hue" type="number" min="0" max="360" value="0"></span></label>
+      <div class="grid two"><label>Saturation % <input id="saturation" type="number" min="0" max="100" value="100"></label>
+      <label>Brightness % <input id="hsi-brightness" type="number" min="0" max="100" value="5"></label></div>
+      <div class="button-row"><button id="set-hsi" class="primary">Set HSI</button><button id="transition-hsi">Transition</button></div>
+      <label for="color">Named or hex color <span class="field-pair color-pair"><input id="color-picker" type="color" value="#ff6b35" aria-label="Pick a color"><input id="color" value="#ff6b35"></span></label><div class="button-row"><button id="set-color">Set color</button></div>
+    </section>
+
+    <section data-panel="lights"><h2>Fan &amp; thermal state</h2><label>Mode <select id="fan-mode"><option value="smart" selected>smart</option><option value="manual">manual</option><option value="max">max</option><option value="high">high</option><option value="medium">medium</option><option value="low">low</option><option value="silent">silent</option><option value="off">off</option></select></label>
+      <p id="fan-note" class="cap-note"></p><label data-fan-rpm>Manual RPM <input id="fan-rpm" type="number" min="0" max="65535" value="1500"></label><div class="button-row"><button id="set-fan" class="primary">Set fan</button><button id="fan-info">Read fan state</button></div>
+    </section>
+
+    <section class="wide" data-panel="circadian"><div class="section-head"><h2>Circadian service</h2><span id="circadian-generated">Loading schedule</span></div>
+      <div class="circadian-summary">
+        <div class="metric"><small>Service</small><strong id="circadian-active">Checking</strong><span id="circadian-last-run"></span></div>
+        <div class="metric"><small>Latest target</small><strong id="circadian-target">—</strong><span id="circadian-applied"></span></div>
+        <div class="metric"><small>Schedule</small><strong id="circadian-curve">—</strong><span id="circadian-bounds"></span></div>
+        <div class="metric"><small>Weather</small><strong id="circadian-weather">—</strong><span id="circadian-weather-detail"></span></div>
+      </div>
+      <div class="graph-wrap">
+        <svg id="circadian-graph" viewBox="0 0 1100 300" role="img" aria-label="Circadian Kelvin, intensity, and sunlight lux schedule"></svg>
+        <div id="circadian-tooltip" class="graph-tooltip" hidden></div>
+      </div>
+      <div class="graph-legend"><span class="kelvin-key">Kelvin</span><span class="intensity-key">Natural intensity</span><span class="sunlight-key">Actual sunlight lux (modeled)</span><span class="capacity-key">System lux capacity</span><span>Hover or slide over the graph for exact values</span></div>
+      <h3 class="subhead">Settings</h3>
+      <div class="circadian-controls">
+        <fieldset><legend>Service</legend>
+          <label class="switch"><input id="circadian-setting-enabled" type="checkbox"><span>Service enabled</span></label>
+          <label class="switch"><input id="circadian-setting-weather" type="checkbox"><span>Use live weather</span></label>
+          <label>Curve <select id="circadian-setting-curve"><option value="cie-daylight">CIE Daylight</option><option value="sun-altitude">Sun Altitude</option><option value="perez-daylight">Perez Daylight</option><option value="physics">Physics</option><option value="blackbody">Blackbody</option><option value="hazy">Hazy</option><option value="hann">Hann</option><option value="wider-middle-small">Wider Middle (Small)</option><option value="wider-middle-medium">Wider Middle (Medium)</option><option value="wider-middle-large">Wider Middle (Large)</option></select></label>
+          <label>Update interval seconds <input id="circadian-setting-interval" type="number" min="10" max="86400" step="1"></label>
+        </fieldset>
+        <fieldset><legend>Color temperature</legend>
+          <div class="grid two"><label>Minimum Kelvin <input id="circadian-setting-cct-min" type="number" min="1000" max="20000" step="100"></label>
+          <label>Maximum Kelvin <input id="circadian-setting-cct-max" type="number" min="1000" max="20000" step="100"></label></div>
+          <label class="switch"><input id="circadian-setting-extend-below" type="checkbox"><span>Go below fixture Kelvin range</span></label>
+          <label class="switch"><input id="circadian-setting-extend-above" type="checkbox"><span>Go above fixture Kelvin range</span></label>
+        </fieldset>
+        <fieldset><legend>Intensity &amp; location</legend>
+          <div class="grid two"><label>Minimum intensity % <input id="circadian-setting-intensity-min" type="number" min="0" max="100" step="1"></label>
+          <label>Maximum intensity % <input id="circadian-setting-intensity-max" type="number" min="0" max="100" step="1"></label>
+          <label>Latitude <input id="circadian-setting-latitude" type="number" min="-90" max="90" step="0.0001" placeholder="Automatic"></label>
+          <label>Longitude <input id="circadian-setting-longitude" type="number" min="-180" max="180" step="0.0001" placeholder="Automatic"></label></div>
+        </fieldset>
+        <fieldset><legend>Manual overrides</legend>
+          <label>Manual override minutes <input id="circadian-setting-override-minutes" type="number" min="0" max="525600" step="1" value="30"></label>
+          <label class="switch"><input id="circadian-setting-override-never" type="checkbox"><span>Manual override never expires</span></label>
+          <p class="hint">How long a manual change from a card or control pauses the service for that light.</p>
+        </fieldset>
+      </div>
+      <div class="button-row"><button id="circadian-save-settings" class="primary">Save circadian settings</button><span id="circadian-settings-state"></span></div>
+    </section>
+
+    <section class="wide" data-panel="circadian"><h2>Circadian override</h2><p class="hint">Pause or resume the service for the selected target. Each fixture card also has its own Circadian switch.</p>
+      <div class="inline-form"><label>Hold minutes <input id="hold-minutes" type="number" min="1" max="525600" value="30"></label>
+      <label class="switch"><input id="hold-never" type="checkbox"><span>No expiry (hold until resumed)</span></label>
+      <div class="button-row"><button id="hold" class="primary">Hold</button><button id="resume">Resume</button><button id="override-status">Status</button></div></div>
+    </section>
+
+    <section class="wide" data-panel="create"><h2>Native effects</h2><p id="effect-note" class="cap-note"></p><div class="grid compact">
+      <label>Effect <select id="effect"></select></label><label>Brightness % <input id="effect-brightness" type="number" min="0" max="100" value="5"></label>
+      <label>Frequency 1-10 <input id="effect-frequency" type="number" min="1" max="10" value="5"></label>
+      <label data-effect-field="tint">Tint <select id="effect-tint"><option value="white">White (Kelvin, G/M)</option><option value="color">Colour (hue, saturation)</option></select></label>
+      <label data-effect-field="speed">Animation speed 0-10 <input id="effect-speed" type="number" min="0" max="10" value="0"></label>
+      <label data-effect-field="kelvin">Kelvin <input id="effect-kelvin" type="number" min="2500" max="7500" step="100" value="3200"></label><label data-effect-field="gm">G/M <input id="effect-gm" type="number" min="-100" max="100" step="10" value="0"></label>
+      <label data-effect-field="palette">Palette 0-2 <input id="effect-palette" type="number" min="0" max="2" value="0"></label><label data-effect-field="hue">Hue <input id="effect-hue" type="number" min="0" max="360" value="0"></label>
+      <label data-effect-field="saturation">Saturation % <input id="effect-saturation" type="number" min="0" max="100" value="100"></label>
+    </div><div class="button-row"><button id="set-effect" class="primary">Apply effect</button><button id="effect-animation" data-effect-field="speed">Update animation speed</button><button id="trigger-effect">Trigger</button><button id="stop-effect">Stop &amp; restore</button></div></section>
+
+    <section class="wide" data-panel="create"><h2>Scenes, presets &amp; quickshots</h2><div class="grid compact"><label>Collection <select id="collection"><option>scenes</option><option>presets</option><option>quickshots</option></select></label><label>Name / ID <input id="saved-key"></label><label>Transition seconds (optional) <input id="saved-seconds" type="number" min=".5" max="20" step=".5"></label></div>
+      <div class="button-row"><button id="saved-recall" class="primary">Recall</button><button id="saved-list">List</button><button id="saved-show">Show</button><button id="saved-save">Save selected lights</button><button id="saved-update">Update</button><button id="saved-delete" class="danger">Delete</button></div>
+    </section>
+
+    <section class="wide" data-panel="create"><h2>Timeline &amp; media programs</h2>
+      <div class="split">
+        <div><h3 class="subhead">Timeline</h3><label>Timeline JSON <textarea id="program-json" rows="5" spellcheck="false">{"kind":"timeline","duration":3,"restore":true,"steps":[{"at":0,"action":"brightness","args":{"value":1}},{"at":1,"action":"cct","args":{"kelvin":3200,"brightness":2}}]}</textarea></label>
+          <div class="button-row"><button id="program-start" class="primary">Start timeline</button><button id="jobs-list">List jobs</button></div>
+          <div class="button-row"><input id="job-id" placeholder="Job ID"><button id="job-stop">Stop job</button></div></div>
+        <div><h3 class="subhead">Media &amp; live capture</h3><div class="grid two"><label>Local audio path <input id="audio-path"></label><label>Local image path <input id="image-path"></label><label>Duration seconds <input id="media-seconds" type="number" min="1" max="1200" value="30"></label><label>Max brightness % <input id="media-max" type="number" min="0" max="100" value="100"></label></div>
+          <div class="button-row"><button id="audio-start">Run audio file</button><button id="image-start">Run image file</button><button id="camera-start">Use browser camera</button><button id="microphone-start">Use browser microphone</button><button id="capture-stop" class="danger">Stop live capture</button></div>
+          <video id="camera-preview" muted playsinline></video><canvas id="camera-canvas" hidden></canvas></div>
+      </div>
+    </section>
+
+    <section class="wide" data-panel="system"><h2>Groups</h2><div class="grid compact four"><label>Group ID/name <input id="group-id"></label><label>New name <input id="group-name"></label><label>Fixture key <input id="group-member"></label><label>Native address (optional) <input id="group-address" placeholder="0xc100"></label></div>
+      <div class="button-row"><button id="group-list">List/show</button><button id="group-create">Create</button><button id="group-rename">Rename</button><button id="group-add">Add member</button><button id="group-remove">Remove member</button><span class="divider"></span><button id="group-native-enable">Native enable</button><button id="group-native-sync">Native sync</button><button id="group-native-disable">Native disable</button><span class="divider"></span><button id="group-delete" class="danger">Delete</button></div>
+    </section>
+
+    <section class="wide" data-panel="system"><h2>Advanced verified control</h2><div class="grid compact"><label>Action <input id="advanced-action" value="increment-brightness"></label><label>Arguments JSON <input id="advanced-args" value='{"delta":1}' spellcheck="false"></label><label>Automatic CCT brightness % <input id="automatic-brightness" type="number" min="0" max="100" value="5"></label></div>
+      <div class="button-row"><button id="advanced-run" class="primary">Run on target</button><button id="advanced-batch">Verified batch</button><button id="advanced-broadcast">Mesh broadcast</button><button id="automatic-cct">Automatic CCT</button><button id="product-info">Product info</button></div>
+    </section>
+
+    <section class="half" data-panel="system"><h2>Mesh diagnostics</h2><div class="button-row"><button id="mesh-inspect">Inspect mesh</button><button id="mesh-discover">Discover unprovisioned</button></div>
+      <h3 class="subhead">Amaran Desktop import</h3><label>Desktop database path <input id="database-path"></label><div class="button-row"><button id="desktop-preview">Preview Desktop import</button><button id="desktop-apply">Apply Desktop import</button><button id="mesh-import-keys">Import Device Keys</button></div>
+    </section>
+
+    <section class="half" data-panel="system"><h2>Dashboard settings</h2><div class="grid two"><label>Title <input id="setting-title"></label><label>Refresh seconds <input id="setting-refresh" type="number" min="5" max="300"></label><label>Default transition seconds <input id="setting-transition" type="number" min=".5" max="20" step=".5"></label><label>Fixture order (comma-separated keys) <input id="setting-order"></label></div><label>Fixture labels JSON <input id="setting-labels" value="{}" spellcheck="false"></label><div class="button-row"><button id="save-settings" class="primary">Save settings</button></div></section>
+
+    <section class="wide activity" data-panel="always"><details id="activity"><summary><h2>Activity</h2><span id="activity-latest" class="activity-latest">Ready.</span><button id="clear-log" type="button">Clear</button></summary><pre id="log">Ready.</pre></details></section>
+  </main>
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+  <script src="/dashboard.js"></script>
+</body>
+</html>

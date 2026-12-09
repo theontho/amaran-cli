@@ -25,14 +25,27 @@ and Linux (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, which also
 runs on 64-bit Raspberry Pi OS):
 
 ```sh
-tag=v1.14.0 target=aarch64-unknown-linux-gnu
+tag=v1.15.0 target=aarch64-unknown-linux-gnu
 curl -LO https://github.com/theontho/amaran-cli/releases/download/$tag/amaran-cli-$tag-$target.tar.gz
 tar -xzf amaran-cli-$tag-$target.tar.gz
 sudo install amaran-cli-$tag-$target/amaran-cli /usr/local/bin/
 ```
 
+The binary has the web dashboard built in. To customise it, copy the archive's
+`dashboard/` folder to `/usr/local/share/amaran-cli/dashboard` (or next to the
+binary) and edit it there: `ble serve` reads `dashboard/` next to the binary,
+then `../share/amaran-cli/dashboard`, the working directory and the source
+tree, on each request, so edits show up on the next browser reload.
+`--dashboard-dir` or `AMARAN_DASHBOARD_DIR` names a folder explicitly.
+
 On macOS, a downloaded binary is quarantined; clear it with
 `xattr -d com.apple.quarantine amaran-cli` (or build from source).
+
+Or install it from [crates.io](https://crates.io/crates/amaran-cli):
+
+```sh
+cargo install amaran-cli
+```
 
 To build from source:
 

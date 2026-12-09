@@ -1,5 +1,15 @@
 ## Unreleased
 
+## [1.15.0] - 2026-12-09
+
+- **Dashboard redesign**: The web dashboard is split into Lights, Circadian, Effects & scenes and System tabs. Fixture cards show a swatch of each light's actual colour, the quick controls gain Kelvin presets and gradient, hue and colour pickers, circadian settings are grouped with switch toggles, and actions report through toasts. It has a new icon.
+- **Dashboard targeting**: Live status shows on every tab, with chips to apply the controls to all lights, any set of lights or a group's members. Commands are planned per light: lights that can't do an action are skipped instead of failing the whole batch, Kelvin outside a light's range is simulated on colour lights and clamped on the rest, and G/M goes only where supported. Each panel notes how the selected lights differ.
+- **Dashboard effects**: The "Use 150c HSI variant" checkbox is replaced by a Tint choice for effects with a colour form (faulty bulb, pulsing), used by every colour fixture. Effect fields only appear when the effect uses them.
+- **Dashboard files**: Both daemons serve the dashboard from a shared `dashboard/` folder, read on each request (`--dashboard-dir` or `AMARAN_DASHBOARD_DIR` to override). The Rust binary also has it built in, used when no folder is found; release archives and the npm package include the folder.
+- **crates.io**: The Rust CLI is published to crates.io (`cargo install amaran-cli`), with its library crates `amaran-mesh`, `amaran-circadian` and `amaran-ble`; each release publishes them through trusted publishing.
+- **Manual overrides**: The hold after a manual change is configurable (`circadianManualOverrideMinutes`, also in the dashboard) and can be set to never expire; `ble override hold --minutes never` holds until resumed. Holds can last up to a year.
+- **Circadian**: When the target is below a white-only fixture's range, the fixture is parked at its minimum CCT, never brighter than it was, before it is switched off, so it wakes warm. Power-off is still attempted if that write fails.
+
 ## [1.14.0] - 2026-12-08
 
 - **Rust binaries**: Each GitHub release now carries prebuilt Rust `amaran-cli` binaries for macOS (Apple silicon and Intel) and Linux (x86_64 and arm64, including Raspberry Pi OS), with SHA-256 checksums.

@@ -848,7 +848,7 @@ pub enum BleCommand {
             allow_hyphen_values = true
         )]
         targets: String,
-        /// Manual hold duration, 1-1440 minutes
+        /// Manual hold duration in minutes (1-525600) or "never" for no expiry
         #[arg(
             long,
             value_name = "minutes",
@@ -914,6 +914,9 @@ pub enum BleCommand {
             allow_hyphen_values = true
         )]
         port: String,
+        /// Directory containing static dashboard files (overrides AMARAN_DASHBOARD_DIR)
+        #[arg(long = "dashboard-dir", value_name = "dir")]
+        dashboard_dir: Option<std::path::PathBuf>,
         /// Log authenticated protocol traffic (no mesh keys)
         #[arg(short = 'd', long)]
         debug: bool,
