@@ -124,3 +124,20 @@ section>label:has(>output)>input{grid-column:1/-1}
 .button-row label input{width:72px}
 .button-row>input{flex:1;width:auto;min-width:120px}
 .grid.two{align-items:end}
+.selection-bar{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;margin:2px 0 10px}
+.selection-bar .chips{margin:0}
+.selection-bar .hint{margin:0}
+.chips button[aria-pressed="true"]{background:#1f3328}
+.card[data-selected="true"]{border-color:var(--green);box-shadow:0 0 0 1px var(--green) inset}
+.card .swatch,.card .card-title{cursor:pointer}
+.card .card-title:hover h3{color:var(--green)}
+.cap-note{margin:2px 0 8px;padding:6px 9px;border-radius:7px;background:#121816;border:1px solid var(--line);color:var(--muted);font-size:.86rem}
+.cap-note[data-level="warn"]{border-color:#5c4a26;color:#f3d29a;background:#1d1912}
+.cap-note[data-level="error"]{border-color:#6b3a3a;color:#ffb0b0;background:#211414}
+.toast.warn{border-left-color:var(--amber)}
+html:not([data-view="lights"]) .live .card-controls,html:not([data-view="lights"]) .live .card-circadian,html:not([data-view="lights"]) .live .section-head{display:none}
+html:not([data-view="lights"]) .live .cards{grid-template-columns:repeat(auto-fill,minmax(230px,1fr))}
+html:not([data-view="lights"]) .live .card{padding:10px 11px}
+html:not([data-view="lights"]) .live .card p{font-size:.86rem}
+@media (max-width:520px){html:not([data-view="lights"]) .live .cards{grid-template-columns:1fr 1fr;gap:6px}html:not([data-view="lights"]) .live .card>p:not([data-card-summary]),html:not([data-view="lights"]) .live [data-card-meta]{display:none}html:not([data-view="lights"]) .live .card-head{flex-wrap:wrap}html:not([data-view="lights"]) .live .swatch{width:22px;height:22px}html:not([data-view="lights"]) .live [data-card-power]{padding:3px 9px;font-size:.8rem}html:not([data-view="lights"]) .live .card h3{font-size:.95rem}}
+@media (max-width:520px){html:not([data-view="lights"]) .live .card-title{flex:1 1 calc(100% - 32px)}html:not([data-view="lights"]) .live .card-title h3{white-space:normal}}

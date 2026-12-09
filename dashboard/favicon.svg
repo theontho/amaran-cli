@@ -1,13 +1,28 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <defs>
-    <linearGradient id="glow" x1="12" y1="8" x2="52" y2="56" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#fff3a6"/>
-      <stop offset=".48" stop-color="#ffbb55"/>
-      <stop offset="1" stop-color="#ff6b35"/>
+    <linearGradient id="bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#1f2d25"/>
+      <stop offset="1" stop-color="#0a0d0c"/>
     </linearGradient>
+    <radialGradient id="halo" cx="30" cy="30" r="30" gradientUnits="userSpaceOnUse">
+      <stop offset=".4" stop-color="#ffd38f" stop-opacity=".4"/>
+      <stop offset="1" stop-color="#ffd38f" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="cct" x1="12" y1="50" x2="50" y2="12" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#ff7438"/>
+      <stop offset=".5" stop-color="#fff0d2"/>
+      <stop offset="1" stop-color="#78b2ff"/>
+    </linearGradient>
+    <radialGradient id="cob" cx="27" cy="26" r="17" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#fff"/>
+      <stop offset=".55" stop-color="#ffe7bd"/>
+      <stop offset="1" stop-color="#ffb05a"/>
+    </radialGradient>
   </defs>
-  <rect width="64" height="64" rx="15" fill="#101312"/>
-  <circle cx="32" cy="27" r="15" fill="url(#glow)"/>
-  <path d="M25 43h14v4H25zm2 6h10v4H27z" fill="#79f2a7"/>
-  <path d="M32 5v5M12 27H7m50 0h-5M17.9 12.9l3.5 3.5m25.2-3.5-3.5 3.5" fill="none" stroke="#fff3a6" stroke-linecap="round" stroke-width="3"/>
+  <rect width="64" height="64" rx="14" fill="url(#bg)"/>
+  <circle cx="30" cy="30" r="29" fill="url(#halo)"/>
+  <circle cx="30" cy="30" r="19" fill="none" stroke="url(#cct)" stroke-width="5.5"/>
+  <circle cx="30" cy="30" r="16.3" fill="#0d1210"/>
+  <circle cx="30" cy="30" r="12.5" fill="url(#cob)"/>
+  <circle cx="50" cy="50" r="6.5" fill="#79f2a7" stroke="#0a0d0c" stroke-width="3"/>
 </svg>

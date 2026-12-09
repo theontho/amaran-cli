@@ -21,13 +21,14 @@
       <button type="button" role="tab" data-tab="system" aria-selected="false">System</button>
     </div>
     <div class="nav-tools">
-      <label title="Fixture or group the control panels act on">Target <select id="target"></select></label>
       <button id="refresh" type="button" title="Read state back from every fixture">Refresh</button>
       <a href="/health" target="_blank" rel="noreferrer" title="Open the raw /health API response">API</a>
     </div>
   </nav>
   <main>
-    <section class="wide" data-panel="lights"><div class="section-head"><h2>Live status</h2><span>Readback, not assumed state</span></div><div id="fixture-cards" class="cards"></div></section>
+    <section class="wide live" data-panel="always"><div class="section-head"><h2>Live status</h2><span>Readback, not assumed state</span></div>
+      <div class="selection-bar"><div id="selection" class="chips" role="group" aria-label="Lights the controls apply to"></div><span id="selection-summary" class="hint"></span></div>
+      <div id="fixture-cards" class="cards"></div></section>
 
     <section data-panel="lights"><h2>Power &amp; brightness</h2><div class="button-row segmented"><button data-power="on">On</button><button data-power="off">Off</button><button data-power="toggle">Toggle</button></div>
       <label>Brightness <output id="brightness-value">5%</output><input id="brightness" type="range" min="0" max="100" value="5"></label>
@@ -37,12 +38,13 @@
     <section data-panel="lights"><h2>White light</h2>
       <label>Kelvin <span class="field-pair"><input id="kelvin-range" class="kelvin-track" type="range" min="2500" max="7500" step="100" value="3200" aria-label="Kelvin slider"><input id="kelvin" type="number" min="2500" max="7500" step="100" value="3200"></span></label>
       <div class="chips" aria-label="Kelvin presets"><button type="button" data-kelvin="2700">2700K</button><button type="button" data-kelvin="3200">3200K</button><button type="button" data-kelvin="4300">4300K</button><button type="button" data-kelvin="5600">5600K</button><button type="button" data-kelvin="6500">6500K</button></div>
-      <div class="grid two"><label title="-100 magenta, +100 green">G/M tint <input id="gm" type="number" min="-100" max="100" step="10" value="0"></label>
+      <p id="cct-note" class="cap-note"></p>
+      <div class="grid two"><label data-cap-gm title="-100 magenta, +100 green">G/M tint <input id="gm" type="number" min="-100" max="100" step="10" value="0"></label>
       <label>Brightness % <input id="cct-brightness" type="number" min="0" max="100" value="5"></label></div>
       <div class="button-row"><button id="set-cct" class="primary">Set CCT</button><label>Transition <input id="cct-seconds" type="number" min=".5" max="20" step=".5" value="2"></label><button id="transition-cct">Transition</button></div>
     </section>
 
-    <section data-panel="lights"><div class="section-head"><h2>Color / HSI</h2><span id="hsi-preview" class="preview-swatch" aria-hidden="true"></span></div>
+    <section data-panel="lights"><div class="section-head"><h2>Color / HSI</h2><span id="hsi-preview" class="preview-swatch" aria-hidden="true"></span></div><p id="hsi-note" class="cap-note"></p>
       <label>Hue <span class="field-pair"><input id="hue-range" class="hue-track" type="range" min="0" max="360" value="0" aria-label="Hue slider"><input id="hue" type="number" min="0" max="360" value="0"></span></label>
       <div class="grid two"><label>Saturation % <input id="saturation" type="number" min="0" max="100" value="100"></label>
       <label>Brightness % <input id="hsi-brightness" type="number" min="0" max="100" value="5"></label></div>
@@ -50,8 +52,8 @@
       <label>Named or hex color <span class="field-pair color-pair"><input id="color-picker" type="color" value="#ff6b35" aria-label="Pick a color"><input id="color" value="#ff6b35"></span></label><div class="button-row"><button id="set-color">Set color</button></div>
     </section>
 
-    <section data-panel="lights"><h2>Fan &amp; thermal state</h2><label>Mode <select id="fan-mode"><option>manual</option><option selected>smart</option><option>max</option><option>off</option><option>high</option><option>medium</option><option>low</option><option>silent</option></select></label>
-      <label>Manual RPM <input id="fan-rpm" type="number" min="0" max="65535" value="1500"></label><div class="button-row"><button id="set-fan" class="primary">Set fan</button><button id="fan-info">Read fan state</button></div>
+    <section data-panel="lights"><h2>Fan &amp; thermal state</h2><label>Mode <select id="fan-mode"><option value="smart" selected>smart</option><option value="manual">manual</option><option value="max">max</option><option value="high">high</option><option value="medium">medium</option><option value="low">low</option><option value="silent">silent</option><option value="off">off</option></select></label>
+      <p id="fan-note" class="cap-note"></p><label data-fan-rpm>Manual RPM <input id="fan-rpm" type="number" min="0" max="65535" value="1500"></label><div class="button-row"><button id="set-fan" class="primary">Set fan</button><button id="fan-info">Read fan state</button></div>
     </section>
 
     <section class="wide" data-panel="circadian"><div class="section-head"><h2>Circadian service</h2><span id="circadian-generated">Loading schedule</span></div>
@@ -101,16 +103,18 @@
       <div class="button-row"><button id="hold" class="primary">Hold</button><button id="resume">Resume</button><button id="override-status">Status</button></div></div>
     </section>
 
-    <section class="wide" data-panel="create"><h2>Native effects</h2><div class="grid compact">
+    <section class="wide" data-panel="create"><h2>Native effects</h2><p id="effect-note" class="cap-note"></p><div class="grid compact">
       <label>Effect <select id="effect"></select></label><label>Brightness % <input id="effect-brightness" type="number" min="0" max="100" value="5"></label>
-      <label>Frequency 1-10 <input id="effect-frequency" type="number" min="1" max="10" value="5"></label><label>Animation speed 0-10 <input id="effect-speed" type="number" min="0" max="10" value="0"></label>
-      <label>Kelvin <input id="effect-kelvin" type="number" min="2500" max="7500" step="100" value="3200"></label><label>G/M <input id="effect-gm" type="number" min="-100" max="100" step="10" value="0"></label>
-      <label>Palette 0-2 <input id="effect-palette" type="number" min="0" max="2" value="0"></label><label>Hue <input id="effect-hue" type="number" min="0" max="360" value="0"></label>
-      <label>Saturation % <input id="effect-saturation" type="number" min="0" max="100" value="100"></label><label class="switch"><input id="effect-hsi" type="checkbox"><span>Use 150c HSI variant</span></label>
-    </div><div class="button-row"><button id="set-effect" class="primary">Apply effect</button><button id="effect-animation">Update animation speed</button><button id="trigger-effect">Trigger</button><button id="stop-effect">Stop &amp; restore</button></div></section>
+      <label>Frequency 1-10 <input id="effect-frequency" type="number" min="1" max="10" value="5"></label>
+      <label data-effect-field="tint">Tint <select id="effect-tint"><option value="white">White (Kelvin, G/M)</option><option value="color">Colour (hue, saturation)</option></select></label>
+      <label data-effect-field="speed">Animation speed 0-10 <input id="effect-speed" type="number" min="0" max="10" value="0"></label>
+      <label data-effect-field="kelvin">Kelvin <input id="effect-kelvin" type="number" min="2500" max="7500" step="100" value="3200"></label><label data-effect-field="gm">G/M <input id="effect-gm" type="number" min="-100" max="100" step="10" value="0"></label>
+      <label data-effect-field="palette">Palette 0-2 <input id="effect-palette" type="number" min="0" max="2" value="0"></label><label data-effect-field="hue">Hue <input id="effect-hue" type="number" min="0" max="360" value="0"></label>
+      <label data-effect-field="saturation">Saturation % <input id="effect-saturation" type="number" min="0" max="100" value="100"></label>
+    </div><div class="button-row"><button id="set-effect" class="primary">Apply effect</button><button id="effect-animation" data-effect-field="speed">Update animation speed</button><button id="trigger-effect">Trigger</button><button id="stop-effect">Stop &amp; restore</button></div></section>
 
     <section class="wide" data-panel="create"><h2>Scenes, presets &amp; quickshots</h2><div class="grid compact"><label>Collection <select id="collection"><option>scenes</option><option>presets</option><option>quickshots</option></select></label><label>Name / ID <input id="saved-key"></label><label>Transition seconds (optional) <input id="saved-seconds" type="number" min=".5" max="20" step=".5"></label></div>
-      <div class="button-row"><button id="saved-recall" class="primary">Recall</button><button id="saved-list">List</button><button id="saved-show">Show</button><button id="saved-save">Save selected target</button><button id="saved-update">Update</button><button id="saved-delete" class="danger">Delete</button></div>
+      <div class="button-row"><button id="saved-recall" class="primary">Recall</button><button id="saved-list">List</button><button id="saved-show">Show</button><button id="saved-save">Save selected lights</button><button id="saved-update">Update</button><button id="saved-delete" class="danger">Delete</button></div>
     </section>
 
     <section class="wide" data-panel="create"><h2>Timeline &amp; media programs</h2>
