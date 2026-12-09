@@ -36,19 +36,30 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
-      - uses: rust-lang/crates-io-auth-action@v1
-        id: auth
-      - name: Publish crates in dependency order
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+      - name: Find crates not yet on crates.io
+        id: pending
         run: |
           version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "amaran-cli") | .version')
+          pending=""
           for crate in amaran-mesh amaran-circadian amaran-ble amaran-cli; do
             status=$(curl -s -o /dev/null -w '%{http_code}' -A 'amaran-cli release workflow' \
               "https://crates.io/api/v1/crates/$crate/$version")
             if [ "$status" = 200 ]; then
               echo "$crate $version is already on crates.io; skipping"
-              continue
+            else
+              pending="$pending $crate"
             fi
+          done
+          echo "crates=${pending# }" >> "$GITHUB_OUTPUT"
+      - uses: rust-lang/crates-io-auth-action@v1
+        if: steps.pending.outputs.crates != ''
+        id: auth
+      - name: Publish in dependency order
+        if: steps.pending.outputs.crates != ''
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          CRATES: ${{ steps.pending.outputs.crates }}
+        run: |
+          for crate in $CRATES; do
             cargo publish -p "$crate" --locked
           done
