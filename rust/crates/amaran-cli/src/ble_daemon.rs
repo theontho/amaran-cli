@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use amaran_ble::circadian::{CircadianContext, CircadianFactory, CircadianService};
-use amaran_ble::controller::Args;
+use amaran_ble::controller::{Args, VerifiedController};
 use amaran_ble::daemon::{DaemonExit, DaemonOptions, reset_message, shutdown_signal};
 use amaran_ble::{BleError, Result as BleResult};
 use amaran_circadian::{CurrentCctOptions, LiveDeps, ReqwestClient, calculate_current_cct};
@@ -84,6 +84,7 @@ fn systemd_log() -> Result<String, String> {
 
 /// The daemon's circadian service: the scheduler plus the dashboard status and settings.
 pub struct DaemonCircadian {
+    controller: VerifiedController,
     scheduler: CircadianScheduler,
     fixture_keys: Vec<String>,
     calc: Arc<LiveDeps<ReqwestClient>>,
@@ -97,6 +98,10 @@ pub struct DaemonCircadian {
 
 impl DaemonCircadian {
     pub fn new(context: CircadianContext) -> Self {
+        let controller = context.controller.clone();
+        if let Ok(Some(cfg)) = load_config_in(&context.config_dir) {
+            let _ = controller.set_manual_override_minutes(cfg.manual_override_minutes());
+        }
         let calc = Arc::new(live_deps());
         let scheduler = CircadianScheduler::new(SchedulerDeps {
             controller: Arc::new(context.controller),
@@ -108,6 +113,7 @@ impl DaemonCircadian {
             timers: Arc::new(TokioTimers),
         });
         Self {
+            controller,
             scheduler,
             fixture_keys: context.lights.into_iter().map(|light| light.key).collect(),
             calc,
@@ -181,6 +187,11 @@ impl CircadianService for DaemonCircadian {
         };
         update_circadian_dashboard_settings(&Value::Object(body), &mut deps)
             .map_err(BleError::msg)?;
+        if let Ok(Some(cfg)) = load_config_in(&self.config_dir) {
+            let _ = self
+                .controller
+                .set_manual_override_minutes(cfg.manual_override_minutes());
+        }
         // The daemon's cache wrapper refreshes the scheduler and re-reads the status.
         Ok(Value::Null)
     }
@@ -213,7 +224,7 @@ fn line_prefix() -> String {
 
 /// `serveBle(port, debug)`. Returns the process exit code: 0 after SIGINT/SIGTERM, 1 when the
 /// native Bluetooth stack is stuck so the service manager restarts the daemon (and the adapter).
-pub async fn serve(port: u16, debug: bool) -> anyhow::Result<i32> {
+pub async fn serve(port: u16, debug: bool, dashboard_dir: Option<PathBuf>) -> anyhow::Result<i32> {
     amaran_ble::console::set_line_prefix(line_prefix);
     let mesh = amaran_ble::daemon::mesh_directory(&crate::config::config_dir())
         .join(amaran_mesh::storage::MESH_FILE);
@@ -227,6 +238,7 @@ pub async fn serve(port: u16, debug: bool) -> anyhow::Result<i32> {
     let options = DaemonOptions {
         port,
         debug,
+        dashboard_dir,
         circadian: Some(circadian_factory()),
         ..DaemonOptions::default()
     };

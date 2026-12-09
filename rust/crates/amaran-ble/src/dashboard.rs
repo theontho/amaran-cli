@@ -1,6 +1,5 @@
-//! Dashboard settings/status persistence, lux estimates and the static web
-//! client (port of `dashboard.ts`). The HTML, CSS, JavaScript and favicon are
-//! byte-identical copies of the TypeScript template strings.
+//! Dashboard settings/status persistence, lux estimates and static web asset
+//! loading from disk (port of `dashboard.ts`).
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -17,10 +16,57 @@ use amaran_mesh::{FanState, FixtureState, Mode};
 use crate::error::{BleError, Result};
 use crate::library::validate_saved_state;
 
-pub const DASHBOARD_HTML: &str = include_str!("../assets/dashboard.html");
-pub const DASHBOARD_CSS: &str = include_str!("../assets/dashboard.css");
-pub const DASHBOARD_JS: &str = include_str!("../assets/dashboard.js");
-pub const DASHBOARD_FAVICON: &str = include_str!("../assets/favicon.svg");
+pub const DASHBOARD_DIR_ENV: &str = "AMARAN_DASHBOARD_DIR";
+
+/// Resolves the directory containing static dashboard web files (`dashboard.html`,
+/// `dashboard.css`, `dashboard.js`, `favicon.svg`).
+pub fn resolve_dashboard_dir(override_dir: Option<&Path>) -> Result<PathBuf> {
+    if let Some(dir) = override_dir {
+        return Ok(dir.to_path_buf());
+    }
+    if let Some(dir) = std::env::var_os(DASHBOARD_DIR_ENV).filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(dir));
+    }
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        candidates.push(exe_dir.join("dashboard"));
+        if let Some(prefix) = exe_dir.parent() {
+            candidates.push(prefix.join("share/amaran-cli/dashboard"));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("dashboard"));
+    }
+    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dashboard"));
+    for candidate in &candidates {
+        if candidate.join("dashboard.html").is_file() {
+            return Ok(candidate.clone());
+        }
+    }
+    Err(BleError::msg(format!(
+        "Dashboard files not found (checked {}; set --dashboard-dir or {DASHBOARD_DIR_ENV})",
+        candidates
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    )))
+}
+
+/// Reads a static dashboard asset directly from disk on each request so edits
+/// take effect on browser reload without recompiling.
+pub fn read_dashboard_asset(override_dir: Option<&Path>, name: &str) -> Result<String> {
+    let dir = resolve_dashboard_dir(override_dir)?;
+    let path = dir.join(name);
+    std::fs::read_to_string(&path).map_err(|error| {
+        BleError::msg(format!(
+            "Failed to read dashboard asset {}: {error}",
+            path.display()
+        ))
+    })
+}
 
 pub const SETTINGS_FILE: &str = "dashboard-settings.json";
 pub const STATUS_FILE: &str = "dashboard-status.json";

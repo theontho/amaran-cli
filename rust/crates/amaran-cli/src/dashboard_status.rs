@@ -193,6 +193,13 @@ pub async fn get_circadian_dashboard_status<D: CurrentCctDeps>(
             config.circadian_max_by_light.clone().unwrap_or_default(),
         )),
     );
+    settings_json.insert(
+        "manualOverrideMinutes".into(),
+        match config.manual_override_minutes() {
+            None => Value::Null,
+            Some(m) => num(m),
+        },
+    );
 
     let mut result = Map::new();
     result.insert("generatedAt".into(), json!(iso(now)));

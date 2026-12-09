@@ -60,6 +60,10 @@ fn in_order<T>(lights: &[MeshLight], mut states: States<T>) -> States<T> {
 
 const QUEUE_LIMIT: usize = 16;
 const QUEUE_EXPIRY_MS: i64 = 45_000;
+/// Sentinel timestamp / remaining ms representing a manual override with no expiry.
+pub const NO_EXPIRY: i64 = 9_007_199_254_740_991;
+pub const DEFAULT_MANUAL_OVERRIDE_MINUTES: f64 = 30.0;
+pub const MAX_OVERRIDE_MINUTES: f64 = 525_600.0;
 const TINT_EFFECTS: [Effect; 6] = [
     Effect::Paparazzi,
     Effect::Lightning,
@@ -308,6 +312,7 @@ struct Inner {
     epoch: AtomicU64,
     steady: Mutex<HashMap<String, FixtureState>>,
     overrides: Mutex<HashMap<String, i64>>,
+    default_manual_override_minutes: Mutex<Option<f64>>,
     automatic_off: Mutex<HashSet<String>>,
     reach: Mutex<Reachability>,
 }
@@ -420,6 +425,7 @@ impl VerifiedController {
                 epoch: AtomicU64::new(0),
                 steady: Mutex::new(HashMap::new()),
                 overrides: Mutex::new(HashMap::new()),
+                default_manual_override_minutes: Mutex::new(Some(DEFAULT_MANUAL_OVERRIDE_MINUTES)),
                 automatic_off: Mutex::new(HashSet::new()),
                 reach: Mutex::new(Reachability::default()),
             }),
@@ -473,17 +479,40 @@ impl VerifiedController {
             .unwrap_or(0)
     }
 
+    /// Default manual override hold in minutes (`None` = no expiry).
+    pub fn manual_override_minutes(&self) -> Option<f64> {
+        *self.inner.default_manual_override_minutes.lock().unwrap()
+    }
+
+    /// Sets the default manual override hold in minutes (`None` = no expiry).
+    pub fn set_manual_override_minutes(&self, minutes: Option<f64>) -> Result<()> {
+        if let Some(m) = minutes {
+            range(
+                Some(m),
+                "manual override minutes",
+                0.0,
+                MAX_OVERRIDE_MINUTES,
+            )?;
+        }
+        *self.inner.default_manual_override_minutes.lock().unwrap() = minutes;
+        Ok(())
+    }
+
+    fn hold_manual(&self, keys: &[String]) -> Result<()> {
+        self.hold(keys, self.manual_override_minutes(), false, true)
+    }
+
     fn hold(
         &self,
         keys: &[String],
-        minutes: f64,
+        minutes: Option<f64>,
         replace: bool,
         clear_automatic_off: bool,
     ) -> Result<()> {
-        let until = if minutes == 0.0 {
-            0
-        } else {
-            now_ms() + (minutes * 60_000.0) as i64
+        let until = match minutes {
+            None => NO_EXPIRY,
+            Some(0.0) => 0,
+            Some(m) => now_ms() + (m * 60_000.0) as i64,
         };
         for key in keys {
             if clear_automatic_off {
@@ -540,28 +569,38 @@ impl VerifiedController {
             })
     }
 
-    /// Remaining manual hold per fixture, in milliseconds.
+    /// Remaining manual hold per fixture, in milliseconds (`NO_EXPIRY` = no expiry).
     pub fn override_status(&self, keys: &[String]) -> Result<States<i64>> {
         self.lights(keys)?;
         let now = now_ms();
         Ok(keys
             .iter()
-            .map(|key| (key.clone(), (self.stored_override(key) - now).max(0)))
+            .map(|key| {
+                let stored = self.stored_override(key);
+                let remaining = if stored >= NO_EXPIRY {
+                    NO_EXPIRY
+                } else {
+                    (stored - now).max(0)
+                };
+                (key.clone(), remaining)
+            })
             .collect())
     }
 
-    /// Holds (or with 0 minutes, releases) automatic control.
+    /// Holds (with `Some(0.0)` releasing, `None` holding with no expiry) automatic control.
     pub async fn override_hold(
         &self,
         keys: Vec<String>,
-        minutes: f64,
+        minutes: Option<f64>,
         signal: Option<Signal>,
     ) -> Result<States<i64>> {
         if keys.is_empty() {
             return Err(BleError::msg("Override requires targets"));
         }
         self.lights(&keys)?;
-        range(Some(minutes), "override minutes", 0.0, 1440.0)?;
+        if let Some(m) = minutes {
+            range(Some(m), "override minutes", 0.0, MAX_OVERRIDE_MINUTES)?;
+        }
         self.serialize(signal, move |this| async move {
             this.hold(&keys, minutes, true, false)?;
             this.override_status(&keys)
@@ -579,9 +618,14 @@ impl VerifiedController {
             return Err(BleError::msg("Control reservation requires targets"));
         }
         self.lights(&keys)?;
-        range(Some(minutes), "control reservation minutes", 1.0, 1440.0)?;
+        range(
+            Some(minutes),
+            "control reservation minutes",
+            1.0,
+            MAX_OVERRIDE_MINUTES,
+        )?;
         self.serialize(signal, move |this| async move {
-            this.hold(&keys, minutes, false, true)
+            this.hold(&keys, Some(minutes), false, true)
         })
         .await
     }
@@ -1230,7 +1274,7 @@ impl VerifiedController {
                 return plain(previous);
             }
             let prepared = this.prepare(&light, &action, &body, &previous)?;
-            this.hold(std::slice::from_ref(&light.key), 30.0, false, true)?;
+            this.hold_manual(std::slice::from_ref(&light.key))?;
             if action == "effect-trigger" {
                 check(signal)?;
                 this.inner
@@ -1333,7 +1377,7 @@ impl VerifiedController {
                 ));
             }
             check(signal)?;
-            this.hold(&keys, 30.0, false, true)?;
+            this.hold_manual(&keys)?;
             let native = group_address.is_some() && identical;
             if let Some(address) = group_address
                 && !(0xc000..=0xfeff).contains(&address) {
@@ -1566,7 +1610,7 @@ impl VerifiedController {
             }
         }
         let keys: Vec<String> = states.keys().cloned().collect();
-        self.hold(&keys, 30.0, false, true)?;
+        self.hold_manual(&keys)?;
         let mut result = States::new();
         for (light, action, body, state) in actions {
             let stopped = state
@@ -1648,7 +1692,7 @@ impl VerifiedController {
                 starts.push((light, state));
             }
             let steps = (duration / 500.0).ceil() as u32;
-            this.hold(&keys, 30.0, false, true)?;
+            this.hold_manual(&keys)?;
             let start = monotonic_ms();
             let run = async {
                 let mut states = States::new();
@@ -1846,7 +1890,7 @@ impl VerifiedController {
             }
         }
         check(signal)?;
-        self.hold(&keys, 30.0, false, true)?;
+        self.hold_manual(&keys)?;
         for light in &lights {
             if let Some(fan) = &targets[&light.key].fan
                 && !stopped_fan(fan.mode, fan.rpm)
@@ -2125,14 +2169,34 @@ impl VerifiedController {
             let caps = capabilities(&light);
             let (min, max) = (f64::from(caps.cct_min), f64::from(caps.cct_max));
             if kelvin < min && !caps.hsi_support {
-                if !state.sleep {
-                    this.apply(&this.prepare(&light, "off", &Args::new(), &state)?, signal)
+                let mut latest = state;
+                let needs_min_cct = latest.mode != Mode::Cct || latest.cct != Some(caps.cct_min);
+                let zero_brightness = body.get("brightness").and_then(Value::as_f64) == Some(0.0);
+                if !latest.sleep {
+                    if needs_min_cct {
+                        let mut next = body.clone();
+                        next.insert("kelvin".into(), json!(min));
+                        latest = this
+                            .apply(&this.prepare(&light, "cct", &next, &latest)?, signal)
+                            .await?;
+                    }
+                    latest = this
+                        .apply(&this.prepare(&light, "off", &Args::new(), &latest)?, signal)
+                        .await?;
+                } else if needs_min_cct && (latest.intensity == 0 || zero_brightness) {
+                    let mut next = body.clone();
+                    next.insert("kelvin".into(), json!(min));
+                    next.insert("brightness".into(), json!(0));
+                    latest = this
+                        .apply(&this.prepare(&light, "cct", &next, &latest)?, signal)
+                        .await?;
+                    latest = this
+                        .apply(&this.prepare(&light, "off", &Args::new(), &latest)?, signal)
                         .await?;
                 }
                 this.set_automatic_off(&key, true)?;
-                let mut off = state;
-                off.sleep = true;
-                return Ok(AutomaticResult::applied(Strategy::Off, off));
+                latest.sleep = true;
+                return Ok(AutomaticResult::applied(Strategy::Off, latest));
             }
             let fan = this.read_fan(light.address, signal).await?;
             if fan.high_temperature {

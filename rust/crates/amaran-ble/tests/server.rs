@@ -210,6 +210,28 @@ async fn serves_the_dashboard_assets_with_security_headers() {
             .unwrap()
             .starts_with("text/css")
     );
+
+    // Static files are read live from disk without recompiling or restarting.
+    let custom = temp_dir();
+    std::fs::write(custom.path().join("dashboard.html"), "<!doctype html>v1").unwrap();
+    std::fs::write(custom.path().join("dashboard.js"), "console.log('v1');").unwrap();
+    let live_api = api_with(
+        config(),
+        ServerOptions {
+            dashboard_dir: Some(custom.path().to_path_buf()),
+            ..ServerOptions::default()
+        },
+    );
+    assert_eq!(live_api.get("/dashboard").await.text, "<!doctype html>v1");
+    assert_eq!(
+        live_api.get("/dashboard.js").await.text,
+        "console.log('v1');"
+    );
+    std::fs::write(custom.path().join("dashboard.js"), "console.log('v2');").unwrap();
+    assert_eq!(
+        live_api.get("/dashboard.js").await.text,
+        "console.log('v2');"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -508,6 +530,25 @@ async fn holds_overrides_and_reads_product_information() {
         .json();
     assert_eq!(auto["verified"], false);
     assert_eq!(auto["result"]["reason"], "manual-override");
+
+    let never = api
+        .post(
+            "/overrides",
+            json!({"targets": ["back"], "minutes": "never"}),
+        )
+        .await
+        .json();
+    assert_eq!(never["result"]["back"], "never");
+    let null_never = api
+        .post("/overrides", json!({"targets": ["desk"], "minutes": null}))
+        .await
+        .json();
+    assert_eq!(null_never["result"]["desk"], "never");
+    let cleared = api
+        .post("/overrides", json!({"targets": ["back"], "minutes": 0}))
+        .await
+        .json();
+    assert_eq!(cleared["result"]["back"], 0);
 }
 
 #[tokio::test(start_paused = true)]

@@ -30,10 +30,10 @@ use amaran_mesh::{FanMode, FixtureState};
 
 use crate::circadian::CircadianService;
 use crate::clock::{Signal, deadline, iso_now};
-use crate::controller::{Args, NativeAction, VerifiedController};
+use crate::controller::{Args, MAX_OVERRIDE_MINUTES, NO_EXPIRY, NativeAction, VerifiedController};
 use crate::dashboard::{
-    DASHBOARD_CSS, DASHBOARD_FAVICON, DASHBOARD_HTML, DASHBOARD_JS, DashboardStatus,
-    DashboardStore, JsNumber, LuxSettings, estimate_lux, simulated_cct_for_state,
+    DashboardStatus, DashboardStore, JsNumber, LuxSettings, estimate_lux, read_dashboard_asset,
+    simulated_cct_for_state,
 };
 use crate::desktop_library::plan_desktop_import;
 use crate::error::{BleError, Result};
@@ -57,6 +57,8 @@ pub struct ServerOptions {
     /// TypeScript daemon never enforced the key the CLI sends; leave unset
     /// for parity (and for the dashboard, which cannot send it).
     pub api_key: Option<String>,
+    /// Optional directory containing static dashboard files (overrides `AMARAN_DASHBOARD_DIR`).
+    pub dashboard_dir: Option<PathBuf>,
 }
 
 type SharedStatus = Shared<BoxFuture<'static, Result<DashboardStatus>>>;
@@ -654,7 +656,7 @@ async fn dispatch(
         return Ok(respond(
             StatusCode::OK,
             "text/html; charset=utf-8",
-            DASHBOARD_HTML.into(),
+            read_dashboard_asset(state.options.dashboard_dir.as_deref(), "dashboard.html")?,
             "no-store",
         ));
     }
@@ -662,7 +664,7 @@ async fn dispatch(
         return Ok(respond(
             StatusCode::OK,
             "text/css; charset=utf-8",
-            DASHBOARD_CSS.into(),
+            read_dashboard_asset(state.options.dashboard_dir.as_deref(), "dashboard.css")?,
             "no-store",
         ));
     }
@@ -670,7 +672,7 @@ async fn dispatch(
         return Ok(respond(
             StatusCode::OK,
             "text/javascript; charset=utf-8",
-            DASHBOARD_JS.into(),
+            read_dashboard_asset(state.options.dashboard_dir.as_deref(), "dashboard.js")?,
             "no-store",
         ));
     }
@@ -678,7 +680,7 @@ async fn dispatch(
         return Ok(respond(
             StatusCode::OK,
             "image/svg+xml; charset=utf-8",
-            DASHBOARD_FAVICON.into(),
+            read_dashboard_asset(state.options.dashboard_dir.as_deref(), "favicon.svg")?,
             "public, max-age=86400",
         ));
     }
@@ -842,17 +844,42 @@ async fn dispatch(
         let value = body.object(4096).await?;
         strict(&value, &["targets", "minutes"])?;
         let keys = state.keys(&targets_field(&value, "targets")?)?;
-        let minutes = optional_number(&value, "minutes", 0.0, 1440.0, false)?;
-        let result = match minutes {
+        let raw = match value.get("minutes") {
             None => controller.override_status(&keys)?,
-            Some(minutes) => {
+            Some(Value::Null) => {
+                state.programs.cancel_targets(&keys).await;
+                controller
+                    .override_hold(keys, None, Some(signal.clone()))
+                    .await?
+            }
+            Some(Value::String(s)) if s == "never" => {
+                state.programs.cancel_targets(&keys).await;
+                controller
+                    .override_hold(keys, None, Some(signal.clone()))
+                    .await?
+            }
+            Some(_) => {
+                let minutes = optional_number(&value, "minutes", 0.0, MAX_OVERRIDE_MINUTES, false)?;
                 state.programs.cancel_targets(&keys).await;
                 controller
                     .override_hold(keys, minutes, Some(signal.clone()))
                     .await?
             }
         };
-        return ok(result);
+        let serialized: IndexMap<String, Value> = raw
+            .into_iter()
+            .map(|(k, ms)| {
+                (
+                    k,
+                    if ms >= NO_EXPIRY {
+                        Value::String("never".into())
+                    } else {
+                        json!(ms)
+                    },
+                )
+            })
+            .collect();
+        return ok(serialized);
     }
     if route == "/transition" && post {
         let value = body.object(4096).await?;

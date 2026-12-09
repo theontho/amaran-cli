@@ -85,7 +85,42 @@ async fn simulates_sub_minimum_cct_with_hsi_and_switches_off_white_only_fixtures
         .await
         .unwrap();
     assert_eq!(result.strategy, Some(Strategy::Off));
-    assert!(result.state.unwrap().sleep);
+    let off_state = result.state.unwrap();
+    assert_eq!(
+        (
+            off_state.sleep,
+            off_state.mode,
+            off_state.cct,
+            off_state.intensity
+        ),
+        (true, Mode::Cct, Some(2700), 50)
+    );
+    let stored = link.fixtures.state(6);
+    assert_eq!(
+        (stored.sleep, stored.cct, stored.intensity),
+        (true, Some(2700), 50)
+    );
+
+    // Even if an automatic-off fixture was asleep at another CCT with 0% brightness, it updates to cct_min.
+    let mut sleeping = link.fixtures.state(6);
+    sleeping.cct = Some(4200);
+    sleeping.intensity = 0;
+    link.fixtures.set_state(6, &sleeping);
+    let result = control
+        .automatic_cct("desk", args(json!({"kelvin": 1500, "brightness": 0})), None)
+        .await
+        .unwrap();
+    assert_eq!(result.strategy, Some(Strategy::Off));
+    let off_state = result.state.unwrap();
+    assert_eq!(
+        (
+            off_state.sleep,
+            off_state.mode,
+            off_state.cct,
+            off_state.intensity
+        ),
+        (true, Mode::Cct, Some(2700), 0)
+    );
 
     let result = control
         .automatic_cct("back", args(json!({"kelvin": 2000, "brightness": 5})), None)
@@ -186,7 +221,7 @@ async fn persists_manual_overrides_and_checks_them_atomically_before_automatic_c
             .skipped
     );
     restarted
-        .override_hold(keys(&["back"]), 0.0, None)
+        .override_hold(keys(&["back"]), Some(0.0), None)
         .await
         .unwrap();
     awake(&link, 10);
@@ -201,13 +236,45 @@ async fn persists_manual_overrides_and_checks_them_atomically_before_automatic_c
         0
     );
     restarted
-        .override_hold(keys(&["back"]), 1.0, None)
+        .override_hold(keys(&["back"]), Some(1.0), None)
         .await
         .unwrap();
     assert!(restarted.override_status(&keys(&["back"])).unwrap()["back"] > 0);
     tokio::time::advance(Duration::from_secs(61)).await;
     assert_eq!(
         restarted.override_status(&keys(&["back"])).unwrap()["back"],
+        0
+    );
+
+    // Indefinite (no-expiry) override survives long time advances and daemon restarts.
+    restarted.set_manual_override_minutes(None).unwrap();
+    restarted
+        .execute("back", "brightness", args(json!({"value": 20})), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        restarted.override_status(&keys(&["back"])).unwrap()["back"],
+        amaran_ble::controller::NO_EXPIRY
+    );
+    tokio::time::advance(Duration::from_secs(86_400 * 30)).await;
+    assert_eq!(
+        restarted.override_status(&keys(&["back"])).unwrap()["back"],
+        amaran_ble::controller::NO_EXPIRY
+    );
+    let reloaded = controller(
+        &link,
+        Some(Arc::new(LocalLibrary::open(dir.path()).unwrap())),
+    );
+    assert_eq!(
+        reloaded.override_status(&keys(&["back"])).unwrap()["back"],
+        amaran_ble::controller::NO_EXPIRY
+    );
+    reloaded
+        .override_hold(keys(&["back"]), Some(0.0), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        reloaded.override_status(&keys(&["back"])).unwrap()["back"],
         0
     );
 }

@@ -28,6 +28,7 @@ const CircadianSettingsSchema = z
     intensityMin: z.number().min(0).max(100).optional(),
     intensityMax: z.number().min(0).max(100).optional(),
     circadianMaxByLight: z.record(z.string().trim().min(1), z.number().int().min(0).max(100)).optional(),
+    manualOverrideMinutes: z.number().min(0).max(525600).nullable().optional(),
   })
   .strict();
 
@@ -69,6 +70,9 @@ export async function updateCircadianDashboardSettings(value: unknown, deps: Cir
     'intensityMax',
   ] as const) {
     if (update[key] !== undefined) config[key] = update[key];
+  }
+  if (update.manualOverrideMinutes !== undefined) {
+    config.circadianManualOverrideMinutes = update.manualOverrideMinutes;
   }
   for (const key of ['latitude', 'longitude'] as const) {
     if (update[key] === null) delete config[key];

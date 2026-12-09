@@ -200,6 +200,10 @@ class FanThermalError extends Error {
   }
 }
 
+export const NO_EXPIRY = Number.MAX_SAFE_INTEGER;
+export const DEFAULT_MANUAL_OVERRIDE_MINUTES = 30;
+export const MAX_OVERRIDE_MINUTES = 525_600;
+
 export class VerifiedController {
   private queue: Promise<void> = Promise.resolve();
   private queued = 0;
@@ -207,6 +211,7 @@ export class VerifiedController {
   private connectionEpoch = 0;
   private readonly steadyStates = new Map<string, FixtureState>();
   private readonly manualOverrides = new Map<string, number>();
+  private defaultManualOverrideMinutes: number | null = DEFAULT_MANUAL_OVERRIDE_MINUTES;
   private readonly automaticOff = new Set<string>();
 
   constructor(
@@ -265,8 +270,20 @@ export class VerifiedController {
     if (!light) throw new Error(`Unknown fixture: ${key}`);
     return light;
   }
-  private hold(keys: string[], minutes = 30, replace = false, clearAutomaticOff = true): void {
-    const until = minutes === 0 ? 0 : Date.now() + minutes * 60_000;
+  getManualOverrideMinutes(): number | null {
+    return this.defaultManualOverrideMinutes;
+  }
+  setManualOverrideMinutes(minutes: number | null): void {
+    if (minutes !== null) numberInRange(minutes, 'manual override minutes', 0, MAX_OVERRIDE_MINUTES);
+    this.defaultManualOverrideMinutes = minutes;
+  }
+  private hold(
+    keys: string[],
+    minutes: number | null = this.defaultManualOverrideMinutes,
+    replace = false,
+    clearAutomaticOff = true
+  ): void {
+    const until = minutes === null ? NO_EXPIRY : minutes === 0 ? 0 : Date.now() + minutes * 60_000;
     for (const key of keys) {
       if (clearAutomaticOff) this.setAutomaticOff(key, false);
       const current = this.history?.getOverride?.(key) ?? this.manualOverrides.get(key) ?? 0;
@@ -286,16 +303,16 @@ export class VerifiedController {
   overrideStatus(keys: string[]): Record<string, number> {
     for (const key of keys) this.light(key);
     return Object.fromEntries(
-      keys.map((key) => [
-        key,
-        Math.max(0, (this.history?.getOverride?.(key) ?? this.manualOverrides.get(key) ?? 0) - Date.now()),
-      ])
+      keys.map((key) => {
+        const stored = this.history?.getOverride?.(key) ?? this.manualOverrides.get(key) ?? 0;
+        return [key, stored >= NO_EXPIRY ? NO_EXPIRY : Math.max(0, stored - Date.now())];
+      })
     );
   }
-  async override(keys: string[], minutes: number, signal?: AbortSignal): Promise<Record<string, number>> {
+  async override(keys: string[], minutes: number | null, signal?: AbortSignal): Promise<Record<string, number>> {
     if (!keys.length) throw new Error('Override requires targets');
     for (const key of keys) this.light(key);
-    numberInRange(minutes, 'override minutes', 0, 1440);
+    if (minutes !== null) numberInRange(minutes, 'override minutes', 0, MAX_OVERRIDE_MINUTES);
     return this.serialize(async () => {
       this.hold(keys, minutes, true, false);
       return this.overrideStatus(keys);
@@ -320,9 +337,22 @@ export class VerifiedController {
       if (state.sleep && !wasAutomaticOff) return { skipped: true as const, reason: 'light-off' };
       const caps = capabilities(light);
       if (kelvin < caps.cct_min && !caps.hsi_support) {
-        if (!state.sleep) await this.apply(this.prepare(light, 'off', {}, state), signal);
+        let latest = state;
+        const needsMinCct = latest.mode !== 'cct' || latest.cct !== caps.cct_min;
+        if (!latest.sleep) {
+          if (needsMinCct) {
+            latest = await this.apply(this.prepare(light, 'cct', { ...body, kelvin: caps.cct_min }, latest), signal);
+          }
+          latest = await this.apply(this.prepare(light, 'off', {}, latest), signal);
+        } else if (needsMinCct && (latest.intensity === 0 || body.brightness === 0)) {
+          latest = await this.apply(
+            this.prepare(light, 'cct', { ...body, kelvin: caps.cct_min, brightness: 0 }, latest),
+            signal
+          );
+          latest = await this.apply(this.prepare(light, 'off', {}, latest), signal);
+        }
         this.setAutomaticOff(key, true);
-        return { skipped: false as const, strategy: 'off' as const, state: { ...state, sleep: true } };
+        return { skipped: false as const, strategy: 'off' as const, state: { ...latest, sleep: true } };
       }
       const fan = await this.readFanWithReconnect(light.address, signal);
       if (fan.highTemperature) return { skipped: true as const, reason: 'thermal-protection' };

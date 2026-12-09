@@ -4,16 +4,14 @@ import { DEFAULT_MAX_LUX_BY_MODEL, type MaxLuxCalibration } from '../config.js';
 import type { CircadianDashboardStatus } from '../daylightSimulation/dashboardStatus.js';
 import { DeadlineError, deadline } from './async.js';
 import { BleUnavailableError } from './availability.js';
-import { capabilities, type VerifiedController, validateAction } from './controller.js';
 import {
-  DashboardStore,
-  dashboardCss,
-  dashboardFavicon,
-  dashboardHtml,
-  dashboardJs,
-  estimateLux,
-  simulatedCctForState,
-} from './dashboard.js';
+  capabilities,
+  MAX_OVERRIDE_MINUTES,
+  NO_EXPIRY,
+  type VerifiedController,
+  validateAction,
+} from './controller.js';
+import { DashboardStore, estimateLux, readDashboardAsset, simulatedCctForState } from './dashboard.js';
 import { planDesktopImport } from './desktopLibrary.js';
 import { type LibraryCollection, LocalLibrary } from './library.js';
 import { Programs } from './programs.js';
@@ -45,6 +43,7 @@ export function createBleServer(
     circadianStatus?: () => Promise<CircadianDashboardStatus>;
     updateCircadianSettings?: (value: Record<string, unknown>) => Promise<CircadianDashboardStatus>;
     monitor?: boolean;
+    dashboardDir?: string;
   } = {}
 ) {
   const dashboard =
@@ -161,19 +160,24 @@ export function createBleServer(
         request.method === 'GET' &&
         (route === '/dashboard' || (route === '/' && request.headers.accept?.includes('text/html')))
       ) {
-        send(200, 'text/html; charset=utf-8', dashboardHtml);
+        send(200, 'text/html; charset=utf-8', readDashboardAsset('dashboard.html', options.dashboardDir));
         return;
       }
       if (request.method === 'GET' && route === '/dashboard.css') {
-        send(200, 'text/css; charset=utf-8', dashboardCss);
+        send(200, 'text/css; charset=utf-8', readDashboardAsset('dashboard.css', options.dashboardDir));
         return;
       }
       if (request.method === 'GET' && route === '/dashboard.js') {
-        send(200, 'text/javascript; charset=utf-8', dashboardJs);
+        send(200, 'text/javascript; charset=utf-8', readDashboardAsset('dashboard.js', options.dashboardDir));
         return;
       }
       if (request.method === 'GET' && route === '/favicon.svg') {
-        send(200, 'image/svg+xml; charset=utf-8', dashboardFavicon, 'public, max-age=86400');
+        send(
+          200,
+          'image/svg+xml; charset=utf-8',
+          readDashboardAsset('favicon.svg', options.dashboardDir),
+          'public, max-age=86400'
+        );
         return;
       }
       if (route === '/dashboard/settings') {
@@ -341,16 +345,19 @@ export function createBleServer(
         const body = z
           .object({
             targets: z.union([z.literal('all'), z.array(z.string()).min(1)]),
-            minutes: z.number().min(0).max(1440).optional(),
+            minutes: z.union([z.number().min(0).max(MAX_OVERRIDE_MINUTES), z.literal('never'), z.null()]).optional(),
           })
           .strict()
           .parse(await bodyOf(request));
         const keys = fanTargets(body.targets);
         if (body.minutes !== undefined) await programs.cancelTargets(keys);
-        const result =
+        const raw =
           body.minutes === undefined
             ? controller.overrideStatus(keys)
-            : await controller.override(keys, body.minutes, cancellation.signal);
+            : await controller.override(keys, body.minutes === 'never' ? null : body.minutes, cancellation.signal);
+        const result = Object.fromEntries(
+          Object.entries(raw).map(([key, ms]) => [key, ms >= NO_EXPIRY ? 'never' : ms])
+        );
         reply(200, { ok: true, result });
         return;
       }

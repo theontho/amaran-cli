@@ -53,6 +53,7 @@
   },
   "files": [
     "dist",
+    "dashboard",
     "scripts",
     "README.md",
     "LICENSE",

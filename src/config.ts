@@ -72,6 +72,8 @@ export const ConfigSchema = z
     intensityMin: z.number().min(0).max(100).optional(),
     intensityMax: z.number().min(0).max(100).optional(),
     circadianMaxByLight: z.record(z.string().trim().min(1), z.number().int().min(0).max(100)).optional(),
+    // Manual override hold duration in minutes after manual fixture changes; null means no expiry (indefinite).
+    circadianManualOverrideMinutes: z.number().min(0).max(525600).nullable().optional(),
     // When set, the BLE daemon runs the circadian loop itself instead of an external launchd/systemd timer.
     circadianDaemon: z
       .object({

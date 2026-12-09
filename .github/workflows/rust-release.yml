@@ -60,6 +60,7 @@ jobs:
           name="amaran-cli-$TAG-${{ matrix.target }}"
           mkdir -p "dist/$name"
           cp "rust/target/${{ matrix.target }}/release/amaran-cli" "dist/$name/"
+          cp -R dashboard "dist/$name/"
           cp LICENSE rust/README.md "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")

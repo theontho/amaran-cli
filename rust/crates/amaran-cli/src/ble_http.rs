@@ -966,11 +966,11 @@ impl BleHttp {
         let body = json!({ "targets": targets, "action": action, "args": args, "seconds": js::num(seconds) });
         self.execute_command("/transition", &body).await
     }
-    pub async fn overrides(&self, targets: Value, minutes: Option<f64>) -> CmdResult {
+    pub async fn overrides(&self, targets: Value, minutes: Option<Value>) -> CmdResult {
         let mut body = Map::new();
         body.insert("targets".into(), targets);
         if let Some(minutes) = minutes {
-            body.insert("minutes".into(), js::num(minutes));
+            body.insert("minutes".into(), minutes);
         }
         self.library_request("/overrides", Method::POST, Some(Value::Object(body)))
             .await
