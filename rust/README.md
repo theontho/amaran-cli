@@ -29,15 +29,14 @@ tag=v1.15.0 target=aarch64-unknown-linux-gnu
 curl -LO https://github.com/theontho/amaran-cli/releases/download/$tag/amaran-cli-$tag-$target.tar.gz
 tar -xzf amaran-cli-$tag-$target.tar.gz
 sudo install amaran-cli-$tag-$target/amaran-cli /usr/local/bin/
-# the web dashboard is read from disk, next to the binary's prefix
-sudo mkdir -p /usr/local/share/amaran-cli
-sudo cp -R amaran-cli-$tag-$target/dashboard /usr/local/share/amaran-cli/
 ```
 
-`ble serve` looks for the dashboard in `dashboard/` next to the binary, then
-`../share/amaran-cli/dashboard`, the working directory and the source tree;
-`--dashboard-dir` or `AMARAN_DASHBOARD_DIR` overrides that. Edits to those
-files show up on the next browser reload.
+The binary has the web dashboard built in. To customise it, copy the archive's
+`dashboard/` folder to `/usr/local/share/amaran-cli/dashboard` (or next to the
+binary) and edit it there: `ble serve` reads `dashboard/` next to the binary,
+then `../share/amaran-cli/dashboard`, the working directory and the source
+tree, on each request, so edits show up on the next browser reload.
+`--dashboard-dir` or `AMARAN_DASHBOARD_DIR` names a folder explicitly.
 
 On macOS, a downloaded binary is quarantined; clear it with
 `xattr -d com.apple.quarantine amaran-cli` (or build from source).

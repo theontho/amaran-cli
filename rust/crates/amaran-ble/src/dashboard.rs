@@ -55,17 +55,67 @@ pub fn resolve_dashboard_dir(override_dir: Option<&Path>) -> Result<PathBuf> {
     )))
 }
 
-/// Reads a static dashboard asset directly from disk on each request so edits
-/// take effect on browser reload without recompiling.
+/// The dashboard compiled into the binary, so a lone binary (or one installed
+/// without the `dashboard/` folder) still serves the web UI.
+pub fn embedded_dashboard_asset(name: &str) -> Option<&'static str> {
+    match name {
+        "dashboard.html" => Some(include_str!("../../../../dashboard/dashboard.html")),
+        "dashboard.css" => Some(include_str!("../../../../dashboard/dashboard.css")),
+        "dashboard.js" => Some(include_str!("../../../../dashboard/dashboard.js")),
+        "favicon.svg" => Some(include_str!("../../../../dashboard/favicon.svg")),
+        _ => None,
+    }
+}
+
+/// Reads a static dashboard asset from disk on each request, so edits take
+/// effect on browser reload without recompiling. An explicit directory
+/// (`--dashboard-dir` or the environment variable) must hold the file; without
+/// one, a missing folder or file falls back to the embedded copy.
 pub fn read_dashboard_asset(override_dir: Option<&Path>, name: &str) -> Result<String> {
-    let dir = resolve_dashboard_dir(override_dir)?;
+    let explicit = override_dir.is_some()
+        || std::env::var_os(DASHBOARD_DIR_ENV).is_some_and(|value| !value.is_empty());
+    let dir = match resolve_dashboard_dir(override_dir) {
+        Ok(dir) => dir,
+        Err(error) => {
+            return embedded_dashboard_asset(name)
+                .map(str::to_owned)
+                .ok_or(error);
+        }
+    };
     let path = dir.join(name);
-    std::fs::read_to_string(&path).map_err(|error| {
-        BleError::msg(format!(
+    std::fs::read_to_string(&path).or_else(|error| {
+        if !explicit && let Some(embedded) = embedded_dashboard_asset(name) {
+            return Ok(embedded.to_owned());
+        }
+        Err(BleError::msg(format!(
             "Failed to read dashboard asset {}: {error}",
             path.display()
-        ))
+        )))
     })
+}
+
+#[cfg(test)]
+mod embedded_tests {
+    use super::embedded_dashboard_asset;
+
+    #[test]
+    fn embedded_dashboard_matches_the_shared_folder() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dashboard");
+        for name in [
+            "dashboard.html",
+            "dashboard.css",
+            "dashboard.js",
+            "favicon.svg",
+        ] {
+            let on_disk = std::fs::read_to_string(dir.join(name)).unwrap();
+            assert_eq!(
+                embedded_dashboard_asset(name),
+                Some(on_disk.as_str()),
+                "{name}"
+            );
+        }
+        assert_eq!(embedded_dashboard_asset("other.txt"), None);
+    }
 }
 
 pub const SETTINGS_FILE: &str = "dashboard-settings.json";
