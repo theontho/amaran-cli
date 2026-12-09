@@ -185,13 +185,16 @@ impl CircadianService for DaemonCircadian {
             is_systemd_timer_active: &systemd_timer_active,
             fixture_keys: Some(self.fixture_keys.clone()),
         };
-        update_circadian_dashboard_settings(&Value::Object(body), &mut deps)
-            .map_err(BleError::msg)?;
+        // Sync the runtime default from whatever was saved, even when a later
+        // service update (e.g. daemon-reload) fails; that error is still returned.
+        let result = update_circadian_dashboard_settings(&Value::Object(body), &mut deps)
+            .map_err(BleError::msg);
         if let Ok(Some(cfg)) = load_config_in(&self.config_dir) {
             let _ = self
                 .controller
                 .set_manual_override_minutes(cfg.manual_override_minutes());
         }
+        result?;
         // The daemon's cache wrapper refreshes the scheduler and re-reads the status.
         Ok(Value::Null)
     }

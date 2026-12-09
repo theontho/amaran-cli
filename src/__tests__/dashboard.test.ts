@@ -6,15 +6,18 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   brightnessForLux,
   DashboardStore,
-  dashboardCss,
-  dashboardFavicon,
-  dashboardHtml,
-  dashboardJs,
   estimateLux,
   fullOutputLux,
   readDashboardAsset,
   simulatedCctForState,
 } from '../ble/dashboard.js';
+
+// Read once per test run through the request-time reader the servers use.
+const dashboardHtml = readDashboardAsset('dashboard.html');
+const dashboardCss = readDashboardAsset('dashboard.css');
+const dashboardJs = readDashboardAsset('dashboard.js');
+const dashboardFavicon = readDashboardAsset('favicon.svg');
+
 import { DEFAULT_MAX_LUX_BY_MODEL } from '../config.js';
 import { getCircadianDashboardStatus } from '../daylightSimulation/dashboardStatus.js';
 

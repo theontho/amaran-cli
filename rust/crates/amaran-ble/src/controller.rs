@@ -2173,16 +2173,35 @@ impl VerifiedController {
                 let needs_min_cct = latest.mode != Mode::Cct || latest.cct != Some(caps.cct_min);
                 let zero_brightness = body.get("brightness").and_then(Value::as_f64) == Some(0.0);
                 if !latest.sleep {
+                    // Park at the minimum CCT before switching off, never raising the
+                    // output: a protected fixture skips the thermal and cooling checks on
+                    // this path. Power-off is attempted even if that write fails, and the
+                    // write's error is reported afterwards.
+                    let mut cct_error = None;
                     if needs_min_cct {
+                        let current = f64::from(latest.intensity) / 10.0;
+                        let brightness = body
+                            .get("brightness")
+                            .and_then(Value::as_f64)
+                            .map_or(current, |requested| requested.min(current));
                         let mut next = body.clone();
                         next.insert("kelvin".into(), json!(min));
-                        latest = this
-                            .apply(&this.prepare(&light, "cct", &next, &latest)?, signal)
-                            .await?;
+                        next.insert("brightness".into(), json!(brightness));
+                        match this.prepare(&light, "cct", &next, &latest) {
+                            Ok(prepared) => match this.apply(&prepared, signal).await {
+                                Ok(state) => latest = state,
+                                Err(error) => cct_error = Some(error),
+                            },
+                            Err(error) => cct_error = Some(error),
+                        }
                     }
                     latest = this
                         .apply(&this.prepare(&light, "off", &Args::new(), &latest)?, signal)
                         .await?;
+                    if let Some(error) = cct_error {
+                        this.set_automatic_off(&key, true)?;
+                        return Err(error);
+                    }
                 } else if needs_min_cct && (latest.intensity == 0 || zero_brightness) {
                     let mut next = body.clone();
                     next.insert("kelvin".into(), json!(min));

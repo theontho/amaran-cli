@@ -340,10 +340,27 @@ export class VerifiedController {
         let latest = state;
         const needsMinCct = latest.mode !== 'cct' || latest.cct !== caps.cct_min;
         if (!latest.sleep) {
+          // Park at the minimum CCT before switching off, never raising the output: a protected
+          // fixture skips the thermal and cooling checks on this path. Power-off is attempted
+          // even if that write fails, and the write's error is reported afterwards.
+          let cctError: unknown;
           if (needsMinCct) {
-            latest = await this.apply(this.prepare(light, 'cct', { ...body, kelvin: caps.cct_min }, latest), signal);
+            const current = latest.intensity / 10;
+            const brightness = typeof body.brightness === 'number' ? Math.min(current, body.brightness) : current;
+            try {
+              latest = await this.apply(
+                this.prepare(light, 'cct', { ...body, kelvin: caps.cct_min, brightness }, latest),
+                signal
+              );
+            } catch (error) {
+              cctError = error;
+            }
           }
           latest = await this.apply(this.prepare(light, 'off', {}, latest), signal);
+          if (cctError !== undefined) {
+            this.setAutomaticOff(key, true);
+            throw cctError instanceof Error ? cctError : new Error(String(cctError));
+          }
         } else if (needsMinCct && (latest.intensity === 0 || body.brightness === 0)) {
           latest = await this.apply(
             this.prepare(light, 'cct', { ...body, kelvin: caps.cct_min, brightness: 0 }, latest),

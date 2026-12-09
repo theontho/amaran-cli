@@ -167,8 +167,3 @@ export function readDashboardAsset(name: DashboardAsset, overrideDir?: string): 
   }
   return readFileSync(file, 'utf8');
 }
-
-export const dashboardHtml = readDashboardAsset('dashboard.html');
-export const dashboardFavicon = readDashboardAsset('favicon.svg');
-export const dashboardCss = readDashboardAsset('dashboard.css');
-export const dashboardJs = readDashboardAsset('dashboard.js');

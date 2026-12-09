@@ -36,7 +36,7 @@
     </section>
 
     <section data-panel="lights"><h2>White light</h2>
-      <label>Kelvin <span class="field-pair"><input id="kelvin-range" class="kelvin-track" type="range" min="2500" max="7500" step="100" value="3200" aria-label="Kelvin slider"><input id="kelvin" type="number" min="2500" max="7500" step="100" value="3200"></span></label>
+      <label for="kelvin">Kelvin <span class="field-pair"><input id="kelvin-range" class="kelvin-track" type="range" min="2500" max="7500" step="100" value="3200" aria-label="Kelvin slider"><input id="kelvin" type="number" min="2500" max="7500" step="100" value="3200"></span></label>
       <div class="chips" aria-label="Kelvin presets"><button type="button" data-kelvin="2700">2700K</button><button type="button" data-kelvin="3200">3200K</button><button type="button" data-kelvin="4300">4300K</button><button type="button" data-kelvin="5600">5600K</button><button type="button" data-kelvin="6500">6500K</button></div>
       <p id="cct-note" class="cap-note"></p>
       <div class="grid two"><label data-cap-gm title="-100 magenta, +100 green">G/M tint <input id="gm" type="number" min="-100" max="100" step="10" value="0"></label>
@@ -45,11 +45,11 @@
     </section>
 
     <section data-panel="lights"><div class="section-head"><h2>Color / HSI</h2><span id="hsi-preview" class="preview-swatch" aria-hidden="true"></span></div><p id="hsi-note" class="cap-note"></p>
-      <label>Hue <span class="field-pair"><input id="hue-range" class="hue-track" type="range" min="0" max="360" value="0" aria-label="Hue slider"><input id="hue" type="number" min="0" max="360" value="0"></span></label>
+      <label for="hue">Hue <span class="field-pair"><input id="hue-range" class="hue-track" type="range" min="0" max="360" value="0" aria-label="Hue slider"><input id="hue" type="number" min="0" max="360" value="0"></span></label>
       <div class="grid two"><label>Saturation % <input id="saturation" type="number" min="0" max="100" value="100"></label>
       <label>Brightness % <input id="hsi-brightness" type="number" min="0" max="100" value="5"></label></div>
       <div class="button-row"><button id="set-hsi" class="primary">Set HSI</button><button id="transition-hsi">Transition</button></div>
-      <label>Named or hex color <span class="field-pair color-pair"><input id="color-picker" type="color" value="#ff6b35" aria-label="Pick a color"><input id="color" value="#ff6b35"></span></label><div class="button-row"><button id="set-color">Set color</button></div>
+      <label for="color">Named or hex color <span class="field-pair color-pair"><input id="color-picker" type="color" value="#ff6b35" aria-label="Pick a color"><input id="color" value="#ff6b35"></span></label><div class="button-row"><button id="set-color">Set color</button></div>
     </section>
 
     <section data-panel="lights"><h2>Fan &amp; thermal state</h2><label>Mode <select id="fan-mode"><option value="smart" selected>smart</option><option value="manual">manual</option><option value="max">max</option><option value="high">high</option><option value="medium">medium</option><option value="low">low</option><option value="silent">silent</option><option value="off">off</option></select></label>
