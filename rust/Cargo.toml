@@ -8,6 +8,16 @@ edition = "2024"
 license = "MIT"
 repository = "https://github.com/theontho/amaran-cli"
 rust-version = "1.89"
+homepage = "https://github.com/theontho/amaran-cli"
+keywords = ["amaran", "aputure", "bluetooth-mesh", "lighting", "circadian"]
+categories = ["command-line-utilities", "hardware-support"]
+
+# Internal crates: a path for the workspace, a version for crates.io.
+# Keep these versions in step with workspace.package.version.
+[workspace.dependencies]
+amaran-mesh = { path = "crates/amaran-mesh", version = "=1.15.0" }
+amaran-ble = { path = "crates/amaran-ble", version = "=1.15.0" }
+amaran-circadian = { path = "crates/amaran-circadian", version = "=1.15.0" }
 
 [profile.release]
 lto = "thin"

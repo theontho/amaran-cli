@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Bluetooth mesh transport, verified controller and HTTP daemon for Aputure Amaran lights"
 
 [features]
@@ -14,7 +17,7 @@ default = ["btleplug"]
 btleplug = ["dep:btleplug"]
 
 [dependencies]
-amaran-mesh = { path = "../amaran-mesh" }
+amaran-mesh.workspace = true
 async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
 btleplug = { version = "0.13", optional = true }

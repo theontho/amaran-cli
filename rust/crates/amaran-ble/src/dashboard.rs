@@ -59,10 +59,10 @@ pub fn resolve_dashboard_dir(override_dir: Option<&Path>) -> Result<PathBuf> {
 /// without the `dashboard/` folder) still serves the web UI.
 pub fn embedded_dashboard_asset(name: &str) -> Option<&'static str> {
     match name {
-        "dashboard.html" => Some(include_str!("../../../../dashboard/dashboard.html")),
-        "dashboard.css" => Some(include_str!("../../../../dashboard/dashboard.css")),
-        "dashboard.js" => Some(include_str!("../../../../dashboard/dashboard.js")),
-        "favicon.svg" => Some(include_str!("../../../../dashboard/favicon.svg")),
+        "dashboard.html" => Some(include_str!("../dashboard/dashboard.html")),
+        "dashboard.css" => Some(include_str!("../dashboard/dashboard.css")),
+        "dashboard.js" => Some(include_str!("../dashboard/dashboard.js")),
+        "favicon.svg" => Some(include_str!("../dashboard/favicon.svg")),
         _ => None,
     }
 }

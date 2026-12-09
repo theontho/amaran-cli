@@ -41,6 +41,12 @@ tree, on each request, so edits show up on the next browser reload.
 On macOS, a downloaded binary is quarantined; clear it with
 `xattr -d com.apple.quarantine amaran-cli` (or build from source).
 
+Or install it from [crates.io](https://crates.io/crates/amaran-cli):
+
+```sh
+cargo install amaran-cli
+```
+
 To build from source:
 
 ```sh

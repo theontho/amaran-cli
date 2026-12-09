@@ -1,0 +1,54 @@
+name: Publish to crates.io
+
+# Publishes the Rust crates (amaran-mesh, amaran-circadian, amaran-ble and the
+# amaran-cli binary) when a release is published, next to the npm publish and
+# the prebuilt binaries.
+#
+# Authentication uses crates.io trusted publishing (OIDC), so no token is
+# stored: each crate's settings on crates.io must trust this repository and
+# workflow file. A version already on crates.io is skipped, so a rerun after a
+# partial failure (or a version first published by hand) is safe.
+on:
+  release:
+    types: [published]
+  # Publish the current main (for example after a failed release run).
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    # A manual run publishes only main; releases publish their tag.
+    if: github.event_name == 'release' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install D-Bus headers (BlueZ backend)
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+      - uses: dtolnay/rust-toolchain@1.100
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      - name: Publish crates in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "amaran-cli") | .version')
+          for crate in amaran-mesh amaran-circadian amaran-ble amaran-cli; do
+            status=$(curl -s -o /dev/null -w '%{http_code}' -A 'amaran-cli release workflow' \
+              "https://crates.io/api/v1/crates/$crate/$version")
+            if [ "$status" = 200 ]; then
+              echo "$crate $version is already on crates.io; skipping"
+              continue
+            fi
+            cargo publish -p "$crate" --locked
+          done
