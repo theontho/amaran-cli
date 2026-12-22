@@ -262,6 +262,44 @@ async fn rejects_cross_origin_browser_requests_and_unknown_routes() {
         .await;
     assert_eq!(same.status, StatusCode::OK);
     assert_eq!(same.json()["result"]["title"], "Studio lights");
+    let https_without_proto = api
+        .call(
+            "POST",
+            "/dashboard/settings",
+            Some(json!({"title": "Studio lights"})),
+            &[
+                ("origin", "https://127.0.0.1:2708"),
+                ("sec-fetch-site", "same-origin"),
+            ],
+        )
+        .await;
+    assert_eq!(https_without_proto.status, StatusCode::FORBIDDEN);
+    let https_forwarded = api
+        .call(
+            "POST",
+            "/dashboard/settings",
+            Some(json!({"title": "Studio lights"})),
+            &[
+                ("origin", "https://127.0.0.1:2708"),
+                ("x-forwarded-proto", "https"),
+                ("sec-fetch-site", "same-origin"),
+            ],
+        )
+        .await;
+    assert_eq!(https_forwarded.status, StatusCode::OK);
+    let https_foreign = api
+        .call(
+            "POST",
+            "/dashboard/settings",
+            Some(json!({"title": "Studio lights"})),
+            &[
+                ("origin", "https://example.com"),
+                ("x-forwarded-proto", "https"),
+                ("sec-fetch-site", "same-origin"),
+            ],
+        )
+        .await;
+    assert_eq!(https_foreign.status, StatusCode::FORBIDDEN);
     let missing = api.get("/nope").await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
     assert_eq!(

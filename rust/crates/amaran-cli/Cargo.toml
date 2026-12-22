@@ -11,7 +11,7 @@ categories.workspace = true
 description = "CLI and BLE mesh daemon for Aputure Amaran lights (Rust port)"
 
 build = "build.rs"
-include = ["src/**/*", "tests/**/*", "assets/**/*", "build.rs", "Cargo.toml"]
+include = ["src/**/*", "tests/**/*", "assets/**/*", "build.rs", "Info.plist", "Cargo.toml"]
 readme = "../../README.md"
 
 [lib]

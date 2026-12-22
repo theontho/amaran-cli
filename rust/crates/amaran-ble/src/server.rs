@@ -632,10 +632,19 @@ async fn dispatch(
     let fetch_site = headers
         .get("sec-fetch-site")
         .and_then(|value| value.to_str().ok());
-    let expected_origin = header_text(header::HOST).map(|host| format!("http://{host}"));
-    if origin.is_some_and(|origin| expected_origin.as_deref() != Some(origin))
-        || fetch_site.is_some_and(|site| site != "same-origin" && site != "none")
-    {
+    let forwarded_https = headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|proto| proto.eq_ignore_ascii_case("https"));
+    let origin_allowed = match (origin, header_text(header::HOST)) {
+        (None, _) => true,
+        (Some(origin), Some(host)) => {
+            origin == format!("http://{host}")
+                || (forwarded_https && origin == format!("https://{host}"))
+        }
+        (Some(_), None) => false,
+    };
+    if !origin_allowed || fetch_site.is_some_and(|site| site != "same-origin" && site != "none") {
         return Ok(reply(
             StatusCode::FORBIDDEN,
             json!({ "ok": false, "error": "Browser-origin requests are not permitted" }),

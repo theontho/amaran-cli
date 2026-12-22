@@ -487,6 +487,7 @@ pub async fn run(command: BleCommand) -> Result<()> {
                 exe.to_string_lossy().into_owned(),
                 "ble".to_string(),
                 "serve".to_string(),
+                "--service-mode".to_string(),
             ];
             amaran_ble::service::manage_service(action, &program, &crate::config::config_dir())
                 .await?;
