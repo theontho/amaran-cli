@@ -8,7 +8,7 @@
 //! unknown routes.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -41,6 +41,10 @@ use crate::library::{Collection, LocalLibrary, NativeStatus};
 use crate::programs::{Programs, TargetResolver};
 
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+const DASHBOARD_READBACK_TIMEOUT_MS: u64 = 2000;
+/// Maximum age of a live status snapshot served when a `/dashboard/status` poll
+/// hits the 2 s HTTP wait while the BLE queue is busy (e.g. during a circadian tick).
+const DASHBOARD_FRESH_STATUS_MS: u64 = 15_000;
 
 pub use crate::controller::PersistMesh;
 
@@ -70,6 +74,8 @@ struct AppState {
     dashboard: Arc<DashboardStore>,
     options: ServerOptions,
     status_refresh: Mutex<Option<SharedStatus>>,
+    last_live_refresh: Mutex<Option<tokio::time::Instant>>,
+    refresh_generation: AtomicU64,
     monitoring: AtomicBool,
     monitor_stop: Notify,
 }
@@ -129,6 +135,8 @@ impl BleServer {
                 dashboard,
                 options,
                 status_refresh: Mutex::new(None),
+                last_live_refresh: Mutex::new(None),
+                refresh_generation: AtomicU64::new(0),
                 monitoring: AtomicBool::new(false),
                 monitor_stop: Notify::new(),
             }),
@@ -209,6 +217,7 @@ fn refresh_status(state: &Arc<AppState>) -> SharedStatus {
 }
 
 async fn refresh_once(state: &AppState) -> Result<DashboardStatus> {
+    let generation = state.refresh_generation.load(Ordering::SeqCst);
     let signal = Signal::timeout(8000);
     let controller = &state.controller;
     let keys = controller.light_keys();
@@ -235,7 +244,7 @@ async fn refresh_once(state: &AppState) -> Result<DashboardStatus> {
         });
         estimated_lux.insert(light.key.clone(), lux.map(JsNumber));
     }
-    state.dashboard.save_status(DashboardStatus {
+    let saved = state.dashboard.save_status(DashboardStatus {
         version: 1,
         updated_at: iso_now(),
         connected: controller.link().ready(),
@@ -243,7 +252,11 @@ async fn refresh_once(state: &AppState) -> Result<DashboardStatus> {
         fans,
         simulated_cct,
         estimated_lux,
-    })
+    })?;
+    if saved.connected && state.refresh_generation.load(Ordering::SeqCst) == generation {
+        *state.last_live_refresh.lock().unwrap() = Some(tokio::time::Instant::now());
+    }
+    Ok(saved)
 }
 
 fn respond(status: StatusCode, content_type: &str, body: String, cache: &str) -> Response {
@@ -423,6 +436,26 @@ fn fan_mode_field(body: &Args) -> Result<Option<Value>> {
 }
 
 impl AppState {
+    fn invalidate_live_refresh(&self) {
+        self.refresh_generation.fetch_add(1, Ordering::SeqCst);
+        *self.last_live_refresh.lock().unwrap() = None;
+    }
+
+    fn fresh_live_status(&self) -> Option<DashboardStatus> {
+        if !self.controller.link().ready() {
+            return None;
+        }
+        let fresh = self
+            .last_live_refresh
+            .lock()
+            .unwrap()
+            .is_some_and(|at| at.elapsed() <= Duration::from_millis(DASHBOARD_FRESH_STATUS_MS));
+        if !fresh {
+            return None;
+        }
+        self.dashboard.status().filter(|status| status.connected)
+    }
+
     fn keys(&self, targets: &Targets) -> Result<Vec<String>> {
         resolve_targets(&self.controller, &self.library, targets)
     }
@@ -660,6 +693,9 @@ async fn dispatch(
     let get = method == Method::GET;
     let post = method == Method::POST;
     let delete = method == Method::DELETE;
+    if (post || delete) && !route.starts_with("/dashboard/") {
+        state.invalidate_live_refresh();
+    }
     let accepts_html =
         header_text(header::ACCEPT).is_some_and(|accept| accept.contains("text/html"));
     if get && (route == "/dashboard" || (route == "/" && accepts_html)) {
@@ -733,8 +769,17 @@ async fn dispatch(
     }
     if route == "/dashboard/status" && get {
         let refresh = refresh_status(state);
-        let result = deadline(refresh, 2000, "Dashboard readback").await?;
-        return verified(result);
+        match deadline(refresh, DASHBOARD_READBACK_TIMEOUT_MS, "Dashboard readback").await {
+            Ok(result) => return verified(result),
+            Err(error) => {
+                if matches!(&error, BleError::Deadline { label } if label == "Dashboard readback")
+                    && let Some(cached) = state.fresh_live_status()
+                {
+                    return verified(cached);
+                }
+                return Err(error);
+            }
+        }
     }
     if get && (route == "/" || route == "/lights" || route == "/health") {
         return Ok(reply(StatusCode::OK, state.health()));

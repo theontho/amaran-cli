@@ -742,6 +742,52 @@ async fn coalesces_blocked_dashboard_polls_while_serving_the_page_and_health() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn serves_fresh_live_status_when_dashboard_readback_waits_on_busy_queue() {
+    let api = api();
+    let initial = api.get("/dashboard/status").await;
+    assert_eq!(initial.status, StatusCode::OK);
+    assert_eq!(initial.json()["verified"], true);
+
+    // Block subsequent reads (simulating a busy BLE queue during circadian writes).
+    let (open, gate) = tokio::sync::watch::channel(false);
+    *api.link.read_gate.lock().unwrap() = Some(gate);
+
+    // Within the freshness window while the proxy is connected, the poll falls
+    // back to the recently observed live snapshot instead of returning a false 503.
+    let busy = api.get("/dashboard/status").await;
+    assert_eq!(busy.status, StatusCode::OK);
+    assert_eq!(busy.json()["verified"], true);
+    assert_eq!(busy.json()["result"]["connected"], true);
+
+    // If the proxy actually disconnects, fallback is disabled and 503 is returned.
+    api.link.ready.store(false, Ordering::SeqCst);
+    let offline = api.get("/dashboard/status").await;
+    assert_eq!(offline.status, StatusCode::SERVICE_UNAVAILABLE);
+    api.link.ready.store(true, Ordering::SeqCst);
+
+    // Once the freshness window expires, a stuck readback still reports 503.
+    tokio::time::advance(Duration::from_secs(16)).await;
+    let stale = api.get("/dashboard/status").await;
+    assert_eq!(stale.status, StatusCode::SERVICE_UNAVAILABLE);
+
+    // Unblock, refresh cleanly, then verify a hardware mutation invalidates fallback.
+    open.send_replace(true);
+    *api.link.read_gate.lock().unwrap() = None;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(api.get("/dashboard/status").await.status, StatusCode::OK);
+    assert_eq!(
+        api.post("/lights/desk/cct", json!({"kelvin": 5600}))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let (_open2, gate2) = tokio::sync::watch::channel(false);
+    *api.link.read_gate.lock().unwrap() = Some(gate2);
+    let after_mutation = api.get("/dashboard/status").await;
+    assert_eq!(after_mutation.status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test(start_paused = true)]
 async fn monitor_reconnects_and_refreshes_the_dashboard_without_control_commands() {
     let config = config();
     let link = FakeLink::new(&config);
