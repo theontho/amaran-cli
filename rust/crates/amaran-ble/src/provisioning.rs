@@ -15,9 +15,17 @@ use crate::link::UnprovisionedDevice;
 /// It never pairs, resets or provisions anything.
 pub async fn discover_unprovisioned(adapter: &dyn BleAdapter) -> Result<Vec<UnprovisionedDevice>> {
     if !adapter.powered_on().await {
-        return Err(BleError::msg(
-            "Bluetooth must be powered on before discovery",
-        ));
+        deadline(
+            adapter.wait_powered_on(),
+            10_000,
+            crate::transport::ADAPTER_LABEL,
+        )
+        .await
+        .map_err(|error| {
+            BleError::msg(format!(
+                "Bluetooth must be powered on before discovery: {error}"
+            ))
+        })?;
     }
     let mut devices: IndexMap<String, UnprovisionedDevice> = IndexMap::new();
     let scanned = async {

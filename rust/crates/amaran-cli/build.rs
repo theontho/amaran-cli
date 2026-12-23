@@ -16,11 +16,15 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         let info_plist = Path::new(&manifest).join("Info.plist");
         println!("cargo:rerun-if-changed={}", info_plist.display());
-        println!("cargo:rustc-link-arg-bin=amaran-cli=-Wl,-sectcreate");
-        println!("cargo:rustc-link-arg-bin=amaran-cli=-Wl,__TEXT");
-        println!("cargo:rustc-link-arg-bin=amaran-cli=-Wl,__info_plist");
+        println!("cargo:rustc-link-arg-bin=amaran-cli=-Xlinker");
+        println!("cargo:rustc-link-arg-bin=amaran-cli=-sectcreate");
+        println!("cargo:rustc-link-arg-bin=amaran-cli=-Xlinker");
+        println!("cargo:rustc-link-arg-bin=amaran-cli=__TEXT");
+        println!("cargo:rustc-link-arg-bin=amaran-cli=-Xlinker");
+        println!("cargo:rustc-link-arg-bin=amaran-cli=__info_plist");
+        println!("cargo:rustc-link-arg-bin=amaran-cli=-Xlinker");
         println!(
-            "cargo:rustc-link-arg-bin=amaran-cli=-Wl,{}",
+            "cargo:rustc-link-arg-bin=amaran-cli={}",
             info_plist.display()
         );
     }

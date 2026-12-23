@@ -52,6 +52,90 @@ pub fn rotate_service_logs(fds: &[i32], max_bytes: u64, candidates: &[PathBuf]) 
     rotated
 }
 
+/// Log files the BLE daemon LaunchAgent is known to append to.
+pub fn ble_service_log_candidates(home: &Path) -> Vec<PathBuf> {
+    let logs = home.join("Library").join("Logs").join("amaran-cli");
+    vec![logs.join("ble.log"), logs.join("ble-error.log")]
+}
+
+/// Rotates oversized BLE service logs in-place for a long-running daemon: renames `<log>` to
+/// `<log>.1`, opens a fresh `<log>` for append, and redirects the open descriptor via `dup2` so
+/// subsequent output lands in the new file without restarting the process.
+///
+/// Never fails: log housekeeping must not interrupt lighting control.
+#[cfg(unix)]
+pub fn rotate_and_reopen_service_logs(
+    fds: &[i32],
+    max_bytes: u64,
+    candidates: &[PathBuf],
+) -> Vec<PathBuf> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut matched: Vec<(i32, PathBuf)> = Vec::new();
+    let mut to_rotate: Vec<PathBuf> = Vec::new();
+    for &fd in fds {
+        let Some(file) = log_path_for_descriptor(fd, candidates) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::metadata(&file) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() <= max_bytes {
+            continue;
+        }
+        if !to_rotate.contains(&file) {
+            to_rotate.push(file.clone());
+        }
+        matched.push((fd, file));
+    }
+
+    let mut rotated: Vec<PathBuf> = Vec::new();
+    for file in to_rotate {
+        let mut target = file.clone().into_os_string();
+        target.push(".1");
+        if std::fs::rename(&file, PathBuf::from(target)).is_err() {
+            continue;
+        }
+        let Ok(fresh) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&file)
+        else {
+            continue;
+        };
+        let mut redirected = false;
+        for (fd, path) in &matched {
+            if path == &file {
+                // SAFETY: fresh is an open file descriptor and fd is a valid target descriptor.
+                if unsafe { libc::dup2(fresh.as_raw_fd(), *fd) } >= 0 {
+                    redirected = true;
+                }
+            }
+        }
+        if redirected {
+            rotated.push(file);
+        }
+    }
+    rotated
+}
+
+#[cfg(not(unix))]
+pub fn rotate_and_reopen_service_logs(
+    _fds: &[i32],
+    _max_bytes: u64,
+    _candidates: &[PathBuf],
+) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// Rotates and reopens the BLE LaunchAgent logs on stdout/stderr when they pass 5 MB.
+pub fn rotate_default_ble_service_logs() -> Vec<PathBuf> {
+    let candidates = ble_service_log_candidates(&crate::config::home_dir());
+    rotate_and_reopen_service_logs(&[1, 2], SERVICE_LOG_MAX_BYTES, &candidates)
+}
+
 /// `rotateServiceLogs()` with the defaults: stdout and stderr, 5 MB, the known log paths.
 pub fn rotate_default_service_logs() -> Vec<PathBuf> {
     let candidates =

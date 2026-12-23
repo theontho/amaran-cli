@@ -300,6 +300,18 @@ async fn rejects_cross_origin_browser_requests_and_unknown_routes() {
         )
         .await;
     assert_eq!(https_foreign.status, StatusCode::FORBIDDEN);
+    let http_with_https_proto = api
+        .call(
+            "POST",
+            "/dashboard/settings",
+            Some(json!({"title": "Studio lights"})),
+            &[
+                ("origin", "http://127.0.0.1:2708"),
+                ("x-forwarded-proto", "https"),
+            ],
+        )
+        .await;
+    assert_eq!(http_with_https_proto.status, StatusCode::FORBIDDEN);
     let missing = api.get("/nope").await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
     assert_eq!(

@@ -75,6 +75,9 @@ impl BtleplugAdapter {
         // CoreBluetooth mid-init or spawn duplicate adapter threads on retry.
         let pending = {
             let mut slot = self.init.lock().unwrap();
+            if let Some(adapter) = self.adapter.get() {
+                return Ok(adapter);
+            }
             if let Some(pending) = slot.as_ref() {
                 pending.clone()
             } else {
@@ -110,8 +113,11 @@ impl BtleplugAdapter {
             }
         };
         let adapter = pending.await?;
-        let _ = self.adapter.set(adapter);
-        *self.init.lock().unwrap() = None;
+        {
+            let mut slot = self.init.lock().unwrap();
+            let _ = self.adapter.set(adapter);
+            *slot = None;
+        }
         Ok(self.adapter.get().unwrap())
     }
 }

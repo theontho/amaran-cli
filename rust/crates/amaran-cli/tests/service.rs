@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 use amaran_cli::config::Config;
 use amaran_cli::dashboard_settings::{SettingsDeps, update_circadian_dashboard_settings};
 use amaran_cli::service::{self, Platform, Runner, ServiceEnv, exec_start_program, plist_program};
-use amaran_cli::service_log::{rotate_service_logs, service_log_candidates};
+use amaran_cli::service_log::{
+    ble_service_log_candidates, rotate_and_reopen_service_logs, rotate_service_logs,
+    service_log_candidates,
+};
 use common::Cli;
 use serde_json::{Value, json};
 
@@ -410,6 +413,35 @@ mod rotation {
         );
         assert!(!log.exists());
     }
+
+    #[test]
+    fn rotates_and_reopens_ble_logs_in_place_for_a_running_daemon() {
+        let dir = temp();
+        let (file, mut handle) = append(dir.path(), "ble.log", 20);
+        let fd = handle.as_raw_fd();
+        assert_eq!(
+            rotate_and_reopen_service_logs(&[fd], 10, std::slice::from_ref(&file)),
+            vec![file.clone()]
+        );
+        handle.write_all(b"fresh-line").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("ble.log.1")).unwrap(),
+            "x".repeat(20)
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "fresh-line");
+    }
+}
+
+#[test]
+fn lists_the_ble_launchd_service_log_paths() {
+    assert_eq!(
+        ble_service_log_candidates(Path::new("/home/u")),
+        [
+            "/home/u/Library/Logs/amaran-cli/ble.log",
+            "/home/u/Library/Logs/amaran-cli/ble-error.log",
+        ]
+        .map(PathBuf::from)
+    );
 }
 
 #[test]
