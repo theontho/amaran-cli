@@ -295,7 +295,7 @@ fn weather_for_time(data: &Value, date_ms: i64, tz: &TimeZone) -> WeatherData {
             s.extend(&chars[2..]);
             s
         } else {
-            padded.clone()
+            padded
         }
     };
     WeatherData {

@@ -179,7 +179,7 @@ pub fn update_circadian_dashboard_settings(
     if has("latitude") != has("longitude") {
         return Err("Latitude and longitude must both be set or both be automatic".into());
     }
-    let daemon = current.circadian_daemon.clone();
+    let daemon = current.circadian_daemon;
     if let Some(daemon) = &daemon {
         // The BLE daemon runs the loop: keep its on/off and interval in the config, which it re-reads every run.
         let mut runner = serde_json::to_value(daemon)

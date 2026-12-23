@@ -61,7 +61,7 @@ fn aes_cmac_ccm_and_nonce_match_typescript() {
             hex(&crypto::decrypt(&k, &nonce, &cipher, mic).unwrap()),
             s(&v["plain"])
         );
-        let mut tampered = cipher.clone();
+        let mut tampered = cipher;
         *tampered.last_mut().unwrap() ^= 1;
         assert!(matches!(
             crypto::decrypt(&k, &nonce, &tampered, mic),
@@ -317,7 +317,7 @@ fn rejects_bad_network_pdus_and_iv() {
             .to_string(),
         "Invalid mesh network PDU"
     );
-    let mut other = pdu.clone();
+    let mut other = pdu;
     other[0] ^= 1;
     assert_eq!(
         mesh.read_network(&other, 1, false).unwrap_err().to_string(),
