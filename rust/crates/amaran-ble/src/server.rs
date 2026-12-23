@@ -8,7 +8,7 @@
 //! unknown routes.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -67,6 +67,26 @@ pub struct ServerOptions {
 
 type SharedStatus = Shared<BoxFuture<'static, Result<DashboardStatus>>>;
 
+#[derive(Default)]
+struct LiveRefreshState {
+    generation: u64,
+    in_flight_mutations: usize,
+    last_live_at: Option<tokio::time::Instant>,
+}
+
+struct MutationGuard {
+    state: Arc<AppState>,
+}
+
+impl Drop for MutationGuard {
+    fn drop(&mut self) {
+        let mut live = self.state.live_refresh.lock().unwrap();
+        live.generation = live.generation.wrapping_add(1);
+        live.in_flight_mutations = live.in_flight_mutations.saturating_sub(1);
+        live.last_live_at = None;
+    }
+}
+
 struct AppState {
     controller: VerifiedController,
     library: Arc<LocalLibrary>,
@@ -74,8 +94,7 @@ struct AppState {
     dashboard: Arc<DashboardStore>,
     options: ServerOptions,
     status_refresh: Mutex<Option<SharedStatus>>,
-    last_live_refresh: Mutex<Option<tokio::time::Instant>>,
-    refresh_generation: AtomicU64,
+    live_refresh: Mutex<LiveRefreshState>,
     monitoring: AtomicBool,
     monitor_stop: Notify,
 }
@@ -135,8 +154,7 @@ impl BleServer {
                 dashboard,
                 options,
                 status_refresh: Mutex::new(None),
-                last_live_refresh: Mutex::new(None),
-                refresh_generation: AtomicU64::new(0),
+                live_refresh: Mutex::new(LiveRefreshState::default()),
                 monitoring: AtomicBool::new(false),
                 monitor_stop: Notify::new(),
             }),
@@ -217,7 +235,7 @@ fn refresh_status(state: &Arc<AppState>) -> SharedStatus {
 }
 
 async fn refresh_once(state: &AppState) -> Result<DashboardStatus> {
-    let generation = state.refresh_generation.load(Ordering::SeqCst);
+    let generation = state.live_refresh.lock().unwrap().generation;
     let signal = Signal::timeout(8000);
     let controller = &state.controller;
     let keys = controller.light_keys();
@@ -253,8 +271,11 @@ async fn refresh_once(state: &AppState) -> Result<DashboardStatus> {
         simulated_cct,
         estimated_lux,
     })?;
-    if saved.connected && state.refresh_generation.load(Ordering::SeqCst) == generation {
-        *state.last_live_refresh.lock().unwrap() = Some(tokio::time::Instant::now());
+    if saved.connected {
+        let mut live = state.live_refresh.lock().unwrap();
+        if live.in_flight_mutations == 0 && live.generation == generation {
+            live.last_live_at = Some(tokio::time::Instant::now());
+        }
     }
     Ok(saved)
 }
@@ -436,20 +457,27 @@ fn fan_mode_field(body: &Args) -> Result<Option<Value>> {
 }
 
 impl AppState {
-    fn invalidate_live_refresh(&self) {
-        self.refresh_generation.fetch_add(1, Ordering::SeqCst);
-        *self.last_live_refresh.lock().unwrap() = None;
+    fn begin_mutation(self: &Arc<Self>) -> MutationGuard {
+        let mut live = self.live_refresh.lock().unwrap();
+        live.generation = live.generation.wrapping_add(1);
+        live.in_flight_mutations += 1;
+        live.last_live_at = None;
+        MutationGuard {
+            state: self.clone(),
+        }
     }
 
     fn fresh_live_status(&self) -> Option<DashboardStatus> {
         if !self.controller.link().ready() {
             return None;
         }
-        let fresh = self
-            .last_live_refresh
-            .lock()
-            .unwrap()
-            .is_some_and(|at| at.elapsed() <= Duration::from_millis(DASHBOARD_FRESH_STATUS_MS));
+        let fresh = {
+            let live = self.live_refresh.lock().unwrap();
+            live.in_flight_mutations == 0
+                && live.last_live_at.is_some_and(|at| {
+                    at.elapsed() <= Duration::from_millis(DASHBOARD_FRESH_STATUS_MS)
+                })
+        };
         if !fresh {
             return None;
         }
@@ -693,9 +721,8 @@ async fn dispatch(
     let get = method == Method::GET;
     let post = method == Method::POST;
     let delete = method == Method::DELETE;
-    if (post || delete) && !route.starts_with("/dashboard/") {
-        state.invalidate_live_refresh();
-    }
+    let _mutation_guard =
+        ((post || delete) && !route.starts_with("/dashboard/")).then(|| state.begin_mutation());
     let accepts_html =
         header_text(header::ACCEPT).is_some_and(|accept| accept.contains("text/html"));
     if get && (route == "/dashboard" || (route == "/" && accepts_html)) {

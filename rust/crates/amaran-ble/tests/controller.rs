@@ -1193,7 +1193,7 @@ async fn proxy_write_timeouts_reconnect_even_after_another_fixture_answered() {
         .unwrap();
     // Two consecutive GATT write timeouts on telemetry mean the proxy link
     // itself is wedged, so the controller reconnects instead of blaming desk.
-    link.write_timeouts.store(2, Ordering::SeqCst);
+    link.read_write_timeouts.store(2, Ordering::SeqCst);
     control
         .execute("desk", "state", Args::new(), None)
         .await
@@ -1201,12 +1201,13 @@ async fn proxy_write_timeouts_reconnect_even_after_another_fixture_answered() {
     assert_eq!(link.disconnects.load(Ordering::SeqCst), 1);
     assert_eq!(link.connects.load(Ordering::SeqCst), 1);
 
-    // Same for a command write timeout after another fixture proves the new proxy.
+    // Same for apply(): let the pre-command state read succeed, then fail the
+    // actual command send twice with BLE write timeouts.
     control
         .execute("back", "state", Args::new(), None)
         .await
         .unwrap();
-    link.write_timeouts.store(2, Ordering::SeqCst);
+    link.send_write_timeouts.store(2, Ordering::SeqCst);
     control
         .execute("desk", "on", Args::new(), None)
         .await
