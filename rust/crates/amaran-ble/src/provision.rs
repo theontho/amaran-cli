@@ -1118,7 +1118,7 @@ mod tests {
         assert_eq!(group_targets(&plan), vec![model(NATIVE_GROUP_MODEL)]);
 
         // Another model's memberships do not crowd out the native group model.
-        let mut mixed = plan.clone();
+        let mut mixed = plan;
         mixed.models[0].subscribable = true;
         mixed.models[0].groups = vec![0xc000];
         assert_eq!(

@@ -467,7 +467,39 @@ pub struct DashboardStatus {
     pub estimated_lux: IndexMap<String, Option<JsNumber>>,
 }
 
+fn same_fixture_state(a: &FixtureState, b: &FixtureState) -> bool {
+    a.sleep == b.sleep
+        && a.intensity == b.intensity
+        && a.mode == b.mode
+        && a.cct == b.cct
+        && a.gm == b.gm
+        && a.hue == b.hue
+        && a.sat == b.sat
+        && a.effect == b.effect
+        && a.frequency == b.frequency
+        && a.speed == b.speed
+        && a.trigger == b.trigger
+        && a.palette == b.palette
+        && a.fan == b.fan
+}
+
 impl DashboardStatus {
+    /// Whether `other` has identical lighting, fan, lux, and connectivity state
+    /// (ignoring `updated_at` and per-fixture `observed_at` timestamps).
+    pub fn same_snapshot(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.connected == other.connected
+            && self.fans == other.fans
+            && self.simulated_cct == other.simulated_cct
+            && self.estimated_lux == other.estimated_lux
+            && self.lighting.len() == other.lighting.len()
+            && self
+                .lighting
+                .iter()
+                .zip(other.lighting.iter())
+                .all(|((ak, av), (bk, bv))| ak == bk && same_fixture_state(av, bv))
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.version != 1 {
             return Err(BleError::msg("version: Invalid literal value, expected 1"));
@@ -496,6 +528,7 @@ impl DashboardStatus {
 struct StoreState {
     settings: DashboardSettings,
     status: Option<DashboardStatus>,
+    persisted_status: Option<DashboardStatus>,
 }
 
 /// Dashboard settings and last status, persisted beside the mesh state.
@@ -536,8 +569,13 @@ impl DashboardStore {
         {
             atomic_json(file, &settings)?;
         }
+        let persisted_status = status.clone();
         Ok(Self {
-            state: Mutex::new(StoreState { settings, status }),
+            state: Mutex::new(StoreState {
+                settings,
+                status,
+                persisted_status,
+            }),
             settings_file,
             status_file,
         })
@@ -588,10 +626,16 @@ impl DashboardStore {
 
     pub fn save_status(&self, status: DashboardStatus) -> Result<DashboardStatus> {
         status.validate()?;
-        if let Some(file) = &self.status_file {
+        let mut state = self.state.lock().unwrap();
+        let changed = !state
+            .persisted_status
+            .as_ref()
+            .is_some_and(|previous| previous.same_snapshot(&status));
+        if changed && let Some(file) = &self.status_file {
             atomic_json(file, &status)?;
+            state.persisted_status = Some(status.clone());
         }
-        self.state.lock().unwrap().status = Some(status.clone());
+        state.status = Some(status.clone());
         Ok(status)
     }
 }

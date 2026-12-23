@@ -49,12 +49,35 @@ fn persists_validated_settings_and_a_timestamped_status_cache() {
         .unwrap();
     assert_eq!(settings.title, "Studio");
     assert_eq!(settings.fixture_order, ["back", "desk"]);
+    let fixture = |intensity: u32, observed_at: &str| {
+        let mut lighting = IndexMap::new();
+        lighting.insert(
+            "desk".into(),
+            FixtureState {
+                sleep: false,
+                intensity,
+                mode: Mode::Cct,
+                cct: Some(4500),
+                gm: None,
+                hue: None,
+                sat: None,
+                effect: None,
+                frequency: None,
+                speed: None,
+                trigger: None,
+                palette: None,
+                observed_at: observed_at.into(),
+                fan: None,
+            },
+        );
+        lighting
+    };
     store
         .save_status(DashboardStatus {
             version: 1,
             updated_at: "2026-01-01T12:00:00.000Z".into(),
             connected: true,
-            lighting: IndexMap::new(),
+            lighting: fixture(500, "2026-01-01T12:00:00.000Z"),
             fans: IndexMap::new(),
             simulated_cct: IndexMap::new(),
             estimated_lux: IndexMap::new(),
@@ -78,6 +101,52 @@ fn persists_validated_settings_and_a_timestamped_status_cache() {
     )
     .unwrap();
     assert_eq!(cached["connected"], true);
+
+    // Repeating an identical fixture snapshot (only newer updated_at / observed_at)
+    // updates memory without rewriting and fsyncing dashboard-status.json on disk.
+    store
+        .save_status(DashboardStatus {
+            version: 1,
+            updated_at: "2026-01-01T12:00:10.000Z".into(),
+            connected: true,
+            lighting: fixture(500, "2026-01-01T12:00:10.000Z"),
+            fans: IndexMap::new(),
+            simulated_cct: IndexMap::new(),
+            estimated_lux: IndexMap::new(),
+        })
+        .unwrap();
+    assert_eq!(
+        store.status().unwrap().updated_at,
+        "2026-01-01T12:00:10.000Z"
+    );
+    let still_cached: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join("dashboard-status.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(still_cached["updatedAt"], "2026-01-01T12:00:00.000Z");
+    assert_eq!(
+        still_cached["lighting"]["desk"]["observedAt"],
+        "2026-01-01T12:00:00.000Z"
+    );
+
+    // Once a fixture field (e.g. intensity) changes, dashboard-status.json is persisted again.
+    store
+        .save_status(DashboardStatus {
+            version: 1,
+            updated_at: "2026-01-01T12:00:20.000Z".into(),
+            connected: true,
+            lighting: fixture(700, "2026-01-01T12:00:20.000Z"),
+            fans: IndexMap::new(),
+            simulated_cct: IndexMap::new(),
+            estimated_lux: IndexMap::new(),
+        })
+        .unwrap();
+    let updated: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join("dashboard-status.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(updated["lighting"]["desk"]["intensity"], 700);
+    assert_eq!(updated["updatedAt"], "2026-01-01T12:00:20.000Z");
 }
 
 #[test]
