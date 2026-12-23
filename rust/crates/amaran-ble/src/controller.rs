@@ -744,6 +744,15 @@ impl VerifiedController {
             .is_some_and(|(until, _)| now < *until)
     }
 
+    fn was_silent(&self, address: u16) -> bool {
+        self.inner
+            .reach
+            .lock()
+            .unwrap()
+            .silent
+            .contains_key(&address)
+    }
+
     fn may_reconnect_for(&self, address: u16) -> bool {
         self.inner
             .reach
@@ -828,6 +837,142 @@ impl VerifiedController {
         let link = self.inner.link.clone();
         self.telemetry(address, signal, || async {
             Ok(describe_fan(&link.read_fan(address).await?))
+        })
+        .await
+    }
+
+    async fn probe_once<T, F, Fut>(
+        &self,
+        address: u16,
+        timeout_ms: u64,
+        signal: Option<&Signal>,
+        read: F,
+    ) -> Result<T>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        check(signal)?;
+        let link = &self.inner.link;
+        if !link.ready() {
+            link.connect().await.map_err(|error| match error {
+                BleError::Unavailable { .. } => error,
+                other => BleError::unavailable(other.to_string(), 0),
+            })?;
+            self.inner.reach.lock().unwrap().connected();
+        }
+        check(signal)?;
+        match crate::clock::deadline(read(), timeout_ms, "Fixture readback").await {
+            Ok(value) => {
+                self.heard(address);
+                Ok(value)
+            }
+            Err(error) => {
+                if !signal.is_some_and(Signal::is_aborted)
+                    && !error.is_unavailable()
+                    && !is_proxy_write_timeout(&error)
+                {
+                    self.missed(address);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Best-effort readback for the live dashboard: reads reachable fixtures
+    /// first, skips silent fixtures that are cooling down once at least one
+    /// fixture answered, and succeeds as long as at least one fixture responds.
+    pub async fn dashboard_snapshot(
+        &self,
+        keys: Option<Vec<String>>,
+        signal: Option<Signal>,
+    ) -> Result<(States<FixtureState>, States<FanState>)> {
+        let keys = keys.unwrap_or_else(|| self.light_keys());
+        if keys.is_empty() || !unique(&keys) {
+            return Err(BleError::msg("Snapshot requires unique, nonempty targets"));
+        }
+        let lights = self.lights(&keys)?;
+        let task_signal = signal.clone();
+        self.serialize(signal, move |this| async move {
+            let signal = task_signal.as_ref();
+            let mut lighting = States::new();
+            let mut fans = States::new();
+            let mut last_error: Option<BleError> = None;
+            let mut reprobed_silent = false;
+            let ordered = this.by_reach(&lights);
+            for light in &ordered {
+                let was_silent = this.was_silent(light.address);
+                // Once at least one fixture answered, skip fixtures already in
+                // silent cooldown and re-probe at most one expired-silent
+                // fixture per poll so routine dashboard polls stay fast.
+                if !lighting.is_empty() {
+                    if this.cooling(light.address) {
+                        continue;
+                    }
+                    if was_silent {
+                        if reprobed_silent {
+                            continue;
+                        }
+                        reprobed_silent = true;
+                    }
+                }
+                let timeout_ms = if !lighting.is_empty() && was_silent {
+                    1200
+                } else {
+                    2500
+                };
+                let link = this.inner.link.clone();
+                let addr = light.address;
+                match this
+                    .probe_once(addr, timeout_ms, signal, || link.read_state(addr))
+                    .await
+                {
+                    Ok(mut state) => {
+                        if !capabilities(light).gm_support {
+                            state.gm = None;
+                        }
+                        lighting.insert(light.key.clone(), state);
+                        let link_fan = this.inner.link.clone();
+                        if let Ok(fan) = this
+                            .probe_once(addr, 2500, signal, || async {
+                                Ok(describe_fan(&link_fan.read_fan(addr).await?))
+                            })
+                            .await
+                        {
+                            fans.insert(light.key.clone(), fan);
+                        }
+                    }
+                    Err(error) => {
+                        if is_proxy_write_timeout(&error) {
+                            this.inner.link.disconnect().await;
+                            if !lighting.is_empty() {
+                                break;
+                            }
+                            return Err(error);
+                        }
+                        if signal.is_some_and(Signal::is_aborted)
+                            || error.is_unavailable()
+                            || !this.inner.link.ready()
+                        {
+                            if !lighting.is_empty() {
+                                break;
+                            }
+                            return Err(error);
+                        }
+                        last_error = Some(error);
+                    }
+                }
+            }
+            if lighting.is_empty() {
+                if this.inner.link.ready()
+                    && ordered.iter().any(|l| this.may_reconnect_for(l.address))
+                {
+                    this.inner.reach.lock().unwrap().forced(monotonic_ms());
+                    this.inner.link.disconnect().await;
+                }
+                return Err(last_error.unwrap_or_else(|| BleError::msg("No fixtures responded")));
+            }
+            Ok((in_order(&lights, lighting), in_order(&lights, fans)))
         })
         .await
     }

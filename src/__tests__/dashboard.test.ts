@@ -865,6 +865,32 @@ describe('DashboardStore', () => {
     expect(overrideCalls.at(-1)).toEqual({ targets: ['ray'], minutes: 'never' });
     expect(rayFollow.checked).toBe(false);
     expect(rayFollowLabel.textContent).toContain('paused (no expiry)');
+
+    // Partial readback (1 of 2 lights answering) keeps the answering light controllable
+    // and marks only the silent light offline.
+    new Script('refreshStatus()').runInContext(context);
+    await vi.waitFor(() => expect(pendingStatusPolls).toHaveLength(1));
+    nextPoll()({
+      version: 1,
+      updatedAt: '2026-12-09T01:05:00.000Z',
+      connected: true,
+      lighting: {
+        ray: { sleep: false, intensity: 400, mode: 'cct', cct: 4000, gm: 0, observedAt: '2026-12-09T01:05:00.000Z' },
+      },
+      fans: {},
+      simulatedCct: { ray: null, desk: null },
+      estimatedLux: { ray: 2600, desk: null },
+    });
+    await vi.waitFor(() => expect(new Script('statusRefreshing').runInContext(context)).toBe(false));
+    expect(mustQuery(rayCard, '[data-card-power]').disabled).toBe(false);
+    expect(mustQuery(rayCard, '[data-card-brightness]').disabled).toBe(false);
+    expect(mustQuery(rayCard, '[data-card-kelvin]').disabled).toBe(false);
+    const deskCard = root.children[1];
+    expect(mustQuery(deskCard, '[data-card-summary]').textContent).toBe('Offline — no response');
+    expect(mustQuery(deskCard, '[data-card-power]').disabled).toBe(true);
+    expect(mustQuery(deskCard, '[data-card-brightness]').disabled).toBe(true);
+    expect(mustQuery(deskCard, '[data-card-kelvin]').disabled).toBe(true);
+    expect(new Script('$("connection").textContent').runInContext(context)).toBe('Connected (1/2 lights)');
   });
 });
 

@@ -59,7 +59,7 @@ function createFixtureCard(light){
     brightnessOutput.value=brightnessInput.value+'%';
     kelvinOutput.value=kelvinText;
     luxOutput.textContent=luxLabel(state?.sleep?0:estimated);
-    const live=statusLive&&status?.connected;
+    const live=statusLive&&status?.connected&&Boolean(state);
     luxInput.disabled=!live||full===null;
     luxInput.max=String(Math.max(1,Math.round(full??1)));
     const luxDragging=sliderChannel(light.key,'brightness').luxDragging;
@@ -171,12 +171,13 @@ function createFixtureCard(light){
     const temperature=simulated?'Simulated '+simulated+'K':state?.mode==='cct'?kelvin+'K':'HSI';
     const sliderMin=light.capabilities.hsi_support?1000:light.capabilities.cct_min,sliderMax=light.capabilities.hsi_support?20000:light.capabilities.cct_max;
     const details=state?state.mode==='cct'?(state.gm!==undefined?'G/M '+state.gm:'CCT'):state.mode==='hsi'?'H '+state.hue+'° S '+state.sat+'%':state.effect+' · F'+state.frequency:'No live readback';
+    const fixtureLive=Boolean(statusLive&&status?.connected&&state);
     nameEl.textContent=fixtureName(light.key);
     metaEl.textContent=light.model+' · '+light.key;
     powerBtn.textContent=state?.sleep?'Turn on':'Turn off';card.setAttribute?.('data-state',state?(state.sleep?'off':'on'):'unknown');paintSwatch(card,state,kelvin,brightness);
-    summaryEl.className=state?.sleep?'off':'on';
-    summaryEl.textContent=(state?.sleep?'OFF':'ON')+' · '+brightness+'% · '+temperature+' · '+details;
-    fanEl.textContent=' · Fan '+(fan?.modeName??'unknown')+' · '+(fan?.speed??'—')+' RPM · '+(fan?.temperature??'—')+'°';
+    summaryEl.className=!state||state.sleep?'off':'on';
+    summaryEl.textContent=state?(state.sleep?'OFF':'ON')+' · '+brightness+'% · '+temperature+' · '+details:(statusLive&&status?.connected?'Offline — no response':'No live readback');
+    fanEl.textContent=fan?' · Fan '+(fan.modeName??'unknown')+' · '+(fan.speed??'—')+' RPM · '+(fan.temperature??'—')+'°':(state?' · Fan unknown':'');
     kelvinInput.min=String(sliderMin);
     kelvinInput.max=String(sliderMax);
     kelvinInput.step=String(light.capabilities.cct_step);
@@ -184,10 +185,9 @@ function createFixtureCard(light){
     const editingKelvin=isChannelActive(light.key,'kelvin');
     if(!editingBrightness)brightnessInput.value=String(brightness);
     if(!editingKelvin)kelvinInput.value=String(kelvin);
-    const live=statusLive&&status?.connected;
-    powerBtn.disabled=!live||ctx.powerBusy;
-    brightnessInput.disabled=!live;
-    kelvinInput.disabled=!live;
+    powerBtn.disabled=!fixtureLive||ctx.powerBusy;
+    brightnessInput.disabled=!fixtureLive;
+    kelvinInput.disabled=!fixtureLive;
     updateControls(editingBrightness?'lux-preserve':'sync');
     if(!editingBrightness&&!editingKelvin){
       const lux=status?.estimatedLux?.[light.key]??cardLux(light,state,kelvin,brightness,simulated!==undefined);
@@ -233,9 +233,9 @@ function renderCircadianMaxControls(){
     if(document.activeElement!==input&&!input.disabled)input.value=String(circadian.settings.circadianMaxByLight?.[light.key]??100);
   }
 }
-function renderConnection(){const live=statusLive&&status?.connected;const state=health?.connection?.state;$('connection').textContent=live?'Connected':state==='connecting'?'Reconnecting':state==='recovering'?'Recovering Bluetooth':'Offline — waiting for lights';$('connection-dot').style.background=live?'#79f2a7':'#ffbb55';$('updated').textContent=status?(live?'Updated ':'Last known ')+new Date(status.updatedAt).toLocaleTimeString():'No fixture readback yet';for(const card of $('fixture-cards').children){const value=card.querySelector('p.on,p.off');if(value&&!live)value.textContent=status?'Last known: '+value.textContent.replace(/^Last known: /,''):'Unavailable — no readback';for(const control of card.querySelectorAll('button,input'))if(!live&&!control.hasAttribute('data-card-circadian-max'))control.disabled=true}if(!live&&$('circadian-applied').textContent.startsWith('Applied '))$('circadian-applied').textContent='Last known · '+$('circadian-applied').textContent;renderCircadianMaxControls()}
+function renderConnection(){const live=statusLive&&status?.connected;const state=health?.connection?.state;const total=health?.lights?.length||0;const answered=Object.keys(status?.lighting||{}).length;$('connection').textContent=live?(total&&answered<total?'Connected ('+answered+'/'+total+' lights)':'Connected'):state==='connecting'?'Reconnecting':state==='recovering'?'Recovering Bluetooth':'Offline — waiting for lights';$('connection-dot').style.background=live?'#79f2a7':'#ffbb55';$('updated').textContent=status?(live?'Updated ':'Last known ')+new Date(status.updatedAt).toLocaleTimeString():'No fixture readback yet';for(const card of $('fixture-cards').children){const key=card.getAttribute?.('data-card-key');const cardLive=Boolean(live&&key&&status?.lighting?.[key]);const value=card.querySelector('p.on,p.off');if(value&&!live)value.textContent=status?'Last known: '+value.textContent.replace(/^Last known: /,''):'Unavailable — no readback';for(const control of card.querySelectorAll('button,input'))if(!cardLive&&!control.hasAttribute('data-card-circadian-max'))control.disabled=true}if(!live&&$('circadian-applied').textContent.startsWith('Applied '))$('circadian-applied').textContent='Last known · '+$('circadian-applied').textContent;renderCircadianMaxControls()}
 function mergePolledStatus(next,pollStartRevisions){if(!status)return next;const merged={...next,lighting:{...next.lighting},fans:{...next.fans},simulatedCct:{...next.simulatedCct},estimatedLux:{...next.estimatedLux}};for(const light of health?.lights||[]){const key=light.key;if((lightRevision[key]||0)!==(pollStartRevisions[key]||0)||isLightEditing(key)){if(status.lighting?.[key]!==undefined)merged.lighting[key]=status.lighting[key];if(status.simulatedCct?.[key]!==undefined)merged.simulatedCct[key]=status.simulatedCct[key];if(status.estimatedLux?.[key]!==undefined)merged.estimatedLux[key]=status.estimatedLux[key]}}return merged}
-async function refreshStatus(){if(statusRefreshing)return;statusRefreshing=true;const pollStartRevisions={...lightRevision};try{const next=await api('/dashboard/status',{timeoutMs:3000});status=mergePolledStatus(next,pollStartRevisions);statusLive=status.connected;renderStatus();void refreshOverrides()}catch(error){if(!hasActiveSliders())statusLive=false;log('Status refresh failed',{error:error.message})}finally{statusRefreshing=false;renderConnection()}}
+async function refreshStatus(){if(statusRefreshing)return;statusRefreshing=true;const pollStartRevisions={...lightRevision};try{const next=await api('/dashboard/status',{timeoutMs:8000});status=mergePolledStatus(next,pollStartRevisions);statusLive=status.connected;renderStatus();void refreshOverrides()}catch(error){if(!hasActiveSliders())statusLive=false;log('Status refresh failed',{error:error.message})}finally{statusRefreshing=false;renderConnection()}}
 async function refreshCircadian(){if(circadianRefreshing)return;circadianRefreshing=true;try{circadian=await api('/dashboard/circadian',{timeoutMs:8000});renderCircadian();for(const key of cardNodes.keys())syncCardCircadian(key);renderConnection()}catch(error){$('circadian-active').textContent='Unavailable';statusClass($('circadian-active'),'bad');$('circadian-bounds').textContent=error.message;log('Circadian refresh failed',{error:error.message})}finally{circadianRefreshing=false}}
 const circadianSettingIds=['enabled','curve','weather','interval','cct-min','cct-max','extend-below','extend-above','intensity-min','intensity-max','latitude','longitude','override-minutes','override-never'];for(const id of circadianSettingIds)$('circadian-setting-'+id).onchange=()=>{if(id==='override-never')$('circadian-setting-override-minutes').disabled=$('circadian-setting-override-never').checked;circadianSettingsDirty=true;$('circadian-settings-state').textContent='Unsaved changes'};
 $('circadian-save-settings').onclick=async()=>{try{const nullableNumber=id=>$(id).value===''?null:+$(id).value;const body={enabled:$('circadian-setting-enabled').checked,curve:$('circadian-setting-curve').value,weather:$('circadian-setting-weather').checked,intervalSeconds:+$('circadian-setting-interval').value,cctMin:+$('circadian-setting-cct-min').value,cctMax:+$('circadian-setting-cct-max').value,extendCctBelowNative:$('circadian-setting-extend-below').checked,extendCctAboveNative:$('circadian-setting-extend-above').checked,intensityMin:+$('circadian-setting-intensity-min').value,intensityMax:+$('circadian-setting-intensity-max').value,latitude:nullableNumber('circadian-setting-latitude'),longitude:nullableNumber('circadian-setting-longitude'),manualOverrideMinutes:$('circadian-setting-override-never').checked?null:+$('circadian-setting-override-minutes').value};circadian=await api('/dashboard/circadian/settings',{method:'POST',body:JSON.stringify(body)});circadianSettingsDirty=false;$('circadian-settings-state').textContent='Saved';renderCircadian();log('Saved circadian settings',body)}catch(error){$('circadian-settings-state').textContent='Save failed';log('ERROR: Save circadian settings',{error:error.message})}};

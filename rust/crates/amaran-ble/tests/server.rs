@@ -797,6 +797,26 @@ async fn serves_fresh_live_status_when_dashboard_readback_waits_on_busy_queue() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn dashboard_status_stays_live_when_only_some_lights_respond() {
+    let api = api();
+    // Simulate desk switched off at the wall while back stays powered on.
+    api.link.silent.lock().unwrap().insert(6);
+    let status = api.get("/dashboard/status").await;
+    assert_eq!(status.status, StatusCode::OK);
+    let body = status.json();
+    assert_eq!(body["verified"], true);
+    assert_eq!(body["result"]["connected"], true);
+    assert!(body["result"]["lighting"].get("desk").is_none());
+    assert_eq!(body["result"]["lighting"]["back"]["sleep"], true);
+    assert!(body["result"]["fans"].get("back").is_some());
+
+    // Controlling the powered-on light works while the silent one remains offline.
+    let on = api.post("/lights/back/on", json!({})).await;
+    assert_eq!(on.status, StatusCode::OK);
+    assert_eq!(on.json()["result"]["sleep"], false);
+}
+
+#[tokio::test(start_paused = true)]
 async fn monitor_reconnects_and_refreshes_the_dashboard_without_control_commands() {
     let config = config();
     let link = FakeLink::new(&config);

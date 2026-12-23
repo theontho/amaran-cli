@@ -250,13 +250,12 @@ fn refresh_status(state: &Arc<AppState>) -> SharedStatus {
 async fn refresh_once(state: &AppState) -> Result<DashboardStatus> {
     let generation = state.live_refresh.lock().unwrap().generation;
     let observed_at = tokio::time::Instant::now();
-    let signal = Signal::timeout(8000);
+    let signal = Signal::timeout(15_000);
     let controller = &state.controller;
     let keys = controller.light_keys();
-    let lighting = controller
-        .snapshot(Some(keys.clone()), false, Some(signal.clone()))
+    let (lighting, fans) = controller
+        .dashboard_snapshot(Some(keys), Some(signal))
         .await?;
-    let fans = controller.fans(keys, None, Some(signal), None).await?;
     let config = controller.config();
     let mut simulated_cct = IndexMap::new();
     let mut estimated_lux = IndexMap::new();
