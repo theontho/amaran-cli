@@ -94,7 +94,7 @@ struct AppState {
     dashboard: Arc<DashboardStore>,
     options: ServerOptions,
     status_refresh: Mutex<Option<SharedStatus>>,
-    live_refresh: Mutex<LiveRefreshState>,
+    live_refresh: Arc<Mutex<LiveRefreshState>>,
     monitoring: AtomicBool,
     monitor_stop: Notify,
 }
@@ -145,7 +145,20 @@ impl BleServer {
             let (controller, library) = (controller.clone(), library.clone());
             Arc::new(move |targets: &Targets| resolve_targets(&controller, &library, targets))
         };
-        let programs = Arc::new(Programs::new(controller.clone(), resolver));
+        let live_refresh = Arc::new(Mutex::new(LiveRefreshState::default()));
+        let on_program_mutation = {
+            let live_refresh = live_refresh.clone();
+            Arc::new(move || {
+                let mut live = live_refresh.lock().unwrap();
+                live.generation = live.generation.wrapping_add(1);
+                live.last_live_at = None;
+            })
+        };
+        let programs = Arc::new(Programs::with_mutation_hook(
+            controller.clone(),
+            resolver,
+            Some(on_program_mutation),
+        ));
         Ok(Self {
             state: Arc::new(AppState {
                 controller,
@@ -154,7 +167,7 @@ impl BleServer {
                 dashboard,
                 options,
                 status_refresh: Mutex::new(None),
-                live_refresh: Mutex::new(LiveRefreshState::default()),
+                live_refresh,
                 monitoring: AtomicBool::new(false),
                 monitor_stop: Notify::new(),
             }),
@@ -236,6 +249,7 @@ fn refresh_status(state: &Arc<AppState>) -> SharedStatus {
 
 async fn refresh_once(state: &AppState) -> Result<DashboardStatus> {
     let generation = state.live_refresh.lock().unwrap().generation;
+    let observed_at = tokio::time::Instant::now();
     let signal = Signal::timeout(8000);
     let controller = &state.controller;
     let keys = controller.light_keys();
@@ -274,7 +288,7 @@ async fn refresh_once(state: &AppState) -> Result<DashboardStatus> {
     if saved.connected {
         let mut live = state.live_refresh.lock().unwrap();
         if live.in_flight_mutations == 0 && live.generation == generation {
-            live.last_live_at = Some(tokio::time::Instant::now());
+            live.last_live_at = Some(observed_at);
         }
     }
     Ok(saved)
@@ -722,7 +736,8 @@ async fn dispatch(
     let post = method == Method::POST;
     let delete = method == Method::DELETE;
     let _mutation_guard =
-        ((post || delete) && !route.starts_with("/dashboard/")).then(|| state.begin_mutation());
+        ((post || delete) && !route.starts_with("/dashboard/") && route != "/overrides")
+            .then(|| state.begin_mutation());
     let accepts_html =
         header_text(header::ACCEPT).is_some_and(|accept| accept.contains("text/html"));
     if get && (route == "/dashboard" || (route == "/" && accepts_html)) {
@@ -929,12 +944,14 @@ async fn dispatch(
         let raw = match value.get("minutes") {
             None => controller.override_status(&keys)?,
             Some(Value::Null) => {
+                let _mutation_guard = state.begin_mutation();
                 state.programs.cancel_targets(&keys).await;
                 controller
                     .override_hold(keys, None, Some(signal.clone()))
                     .await?
             }
             Some(Value::String(s)) if s == "never" => {
+                let _mutation_guard = state.begin_mutation();
                 state.programs.cancel_targets(&keys).await;
                 controller
                     .override_hold(keys, None, Some(signal.clone()))
@@ -942,6 +959,7 @@ async fn dispatch(
             }
             Some(_) => {
                 let minutes = optional_number(&value, "minutes", 0.0, MAX_OVERRIDE_MINUTES, false)?;
+                let _mutation_guard = state.begin_mutation();
                 state.programs.cancel_targets(&keys).await;
                 controller
                     .override_hold(keys, minutes, Some(signal.clone()))

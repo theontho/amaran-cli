@@ -748,6 +748,15 @@ async fn serves_fresh_live_status_when_dashboard_readback_waits_on_busy_queue() 
     assert_eq!(initial.status, StatusCode::OK);
     assert_eq!(initial.json()["verified"], true);
 
+    // Read-only POST /overrides (sent by the dashboard after every poll) must
+    // not invalidate live-status freshness.
+    assert_eq!(
+        api.post("/overrides", json!({"targets": "all"}))
+            .await
+            .status,
+        StatusCode::OK
+    );
+
     // Block subsequent reads (simulating a busy BLE queue during circadian writes).
     let (open, gate) = tokio::sync::watch::channel(false);
     *api.link.read_gate.lock().unwrap() = Some(gate);
