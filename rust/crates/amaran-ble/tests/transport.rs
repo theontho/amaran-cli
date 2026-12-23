@@ -347,3 +347,65 @@ async fn discovers_unprovisioned_devices_without_connecting() {
     assert_eq!(devices[0].rssi, None, "127 means unknown RSSI");
     assert!(!rig.link.ready());
 }
+
+#[tokio::test(start_paused = true)]
+async fn unprovisioned_discovery_initializes_an_uninitialized_adapter() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct LazyBle {
+        ready: AtomicBool,
+        inner: Arc<FakeBle>,
+    }
+
+    #[async_trait::async_trait]
+    impl amaran_ble::backend::BleAdapter for LazyBle {
+        async fn wait_powered_on(&self) -> amaran_ble::Result<()> {
+            self.ready.store(true, Ordering::SeqCst);
+            self.inner.wait_powered_on().await
+        }
+        async fn powered_on(&self) -> bool {
+            self.ready.load(Ordering::SeqCst) && self.inner.powered_on().await
+        }
+        async fn start_scan(
+            &self,
+            service: u16,
+        ) -> amaran_ble::Result<
+            tokio::sync::mpsc::UnboundedReceiver<amaran_ble::backend::Advertisement>,
+        > {
+            self.inner.start_scan(service).await
+        }
+        async fn stop_scan(&self) -> amaran_ble::Result<()> {
+            self.inner.stop_scan().await
+        }
+        async fn peripheral(
+            &self,
+            id: &str,
+        ) -> amaran_ble::Result<Arc<dyn amaran_ble::backend::BlePeripheral>> {
+            self.inner.peripheral(id).await
+        }
+    }
+
+    let inner = FakeBle::new();
+    let mut data = vec![0xcd; 16];
+    data.extend([0x00, 0x00]);
+    inner
+        .unprovisioned
+        .lock()
+        .unwrap()
+        .push(amaran_ble::backend::Advertisement {
+            id: "lazy-light".into(),
+            rssi: Some(-55),
+            local_name: Some("Amaran".into()),
+            service_data: vec![(amaran_ble::backend::MESH_PROVISIONING_SERVICE, data)],
+        });
+    let adapter = LazyBle {
+        ready: AtomicBool::new(false),
+        inner,
+    };
+    let devices = amaran_ble::provisioning::discover_unprovisioned(&adapter)
+        .await
+        .unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].uuid, "cd".repeat(16));
+    assert!(adapter.ready.load(Ordering::SeqCst));
+}

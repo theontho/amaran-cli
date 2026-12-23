@@ -20,7 +20,9 @@ use btleplug::api::{
     ScanFilter, WriteType,
 };
 use btleplug::platform::{Adapter, Manager, Peripheral, PeripheralId};
+use futures::FutureExt;
 use futures::StreamExt;
+use futures::future::{BoxFuture, Shared};
 use tokio::sync::{OnceCell, mpsc, watch};
 
 use crate::backend::{
@@ -34,6 +36,11 @@ use crate::error::{BleError, Result};
 const SCAN_PEERS: usize = 64;
 
 fn ble(error: btleplug::Error) -> BleError {
+    if matches!(error, btleplug::Error::PermissionDenied) && cfg!(target_os = "macos") {
+        return BleError::msg(
+            "Bluetooth permission denied (grant Bluetooth access in macOS System Settings > Privacy & Security > Bluetooth)",
+        );
+    }
     BleError::msg(error.to_string())
 }
 
@@ -43,10 +50,13 @@ struct ScanState {
     peers: HashMap<String, Peripheral>,
 }
 
+type AdapterInit = Shared<BoxFuture<'static, Result<Adapter>>>;
+
 /// The production Bluetooth stack.
 #[derive(Default)]
 pub struct BtleplugAdapter {
     adapter: OnceCell<Adapter>,
+    init: Arc<Mutex<Option<AdapterInit>>>,
     scan: Arc<Mutex<ScanState>>,
     scans: AtomicU64,
 }
@@ -57,18 +67,58 @@ impl BtleplugAdapter {
     }
 
     async fn adapter(&self) -> Result<&Adapter> {
-        self.adapter
-            .get_or_try_init(|| async {
-                let manager = Manager::new().await.map_err(ble)?;
-                manager
-                    .adapters()
-                    .await
-                    .map_err(ble)?
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| BleError::msg("Bluetooth is unsupported: no adapter found"))
-            })
-            .await
+        if let Some(adapter) = self.adapter.get() {
+            return Ok(adapter);
+        }
+        // Run adapter creation on a detached task so a caller timeout (e.g.
+        // while macOS waits on the Bluetooth permission dialog) does not drop
+        // CoreBluetooth mid-init or spawn duplicate adapter threads on retry.
+        let pending = {
+            let mut slot = self.init.lock().unwrap();
+            if let Some(adapter) = self.adapter.get() {
+                return Ok(adapter);
+            }
+            if let Some(pending) = slot.as_ref() {
+                pending.clone()
+            } else {
+                let slot_ref = self.init.clone();
+                let handle = tokio::spawn(async move {
+                    let result = async {
+                        let manager = Manager::new().await.map_err(ble)?;
+                        manager
+                            .adapters()
+                            .await
+                            .map_err(ble)?
+                            .into_iter()
+                            .next()
+                            .ok_or_else(|| {
+                                BleError::msg("Bluetooth is unsupported: no adapter found")
+                            })
+                    }
+                    .await;
+                    if result.is_err() {
+                        *slot_ref.lock().unwrap() = None;
+                    }
+                    result
+                });
+                let pending = async move {
+                    handle
+                        .await
+                        .unwrap_or_else(|error| Err(BleError::msg(error.to_string())))
+                }
+                .boxed()
+                .shared();
+                *slot = Some(pending.clone());
+                pending
+            }
+        };
+        let adapter = pending.await?;
+        {
+            let mut slot = self.init.lock().unwrap();
+            let _ = self.adapter.set(adapter);
+            *slot = None;
+        }
+        Ok(self.adapter.get().unwrap())
     }
 }
 
@@ -108,9 +158,11 @@ impl BleAdapter for BtleplugAdapter {
     }
 
     async fn powered_on(&self) -> bool {
-        match self.adapter().await {
-            Ok(adapter) => matches!(adapter.adapter_state().await, Ok(CentralState::PoweredOn)),
-            Err(_) => false,
+        // Do not initialize the adapter here: callers run `wait_powered_on`
+        // under a deadline, whereas `powered_on` is an un-bounded fast check.
+        match self.adapter.get() {
+            Some(adapter) => matches!(adapter.adapter_state().await, Ok(CentralState::PoweredOn)),
+            None => false,
         }
     }
 

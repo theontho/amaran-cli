@@ -13,6 +13,21 @@ fn main() {
         .and_then(|text| npm_version(&text))
         .unwrap_or_else(|| std::env::var("CARGO_PKG_VERSION").unwrap_or_default());
     println!("cargo:rustc-env=AMARAN_CLI_VERSION={version}");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        let info_plist = Path::new(&manifest).join("Info.plist");
+        println!("cargo:rerun-if-changed={}", info_plist.display());
+        println!("cargo:rustc-link-arg-bin=amaran-cli=-Xlinker");
+        println!("cargo:rustc-link-arg-bin=amaran-cli=-sectcreate");
+        println!("cargo:rustc-link-arg-bin=amaran-cli=-Xlinker");
+        println!("cargo:rustc-link-arg-bin=amaran-cli=__TEXT");
+        println!("cargo:rustc-link-arg-bin=amaran-cli=-Xlinker");
+        println!("cargo:rustc-link-arg-bin=amaran-cli=__info_plist");
+        println!("cargo:rustc-link-arg-bin=amaran-cli=-Xlinker");
+        println!(
+            "cargo:rustc-link-arg-bin=amaran-cli={}",
+            info_plist.display()
+        );
+    }
 }
 
 /// The top-level `"version"` string of a package.json, found without a JSON parser so the

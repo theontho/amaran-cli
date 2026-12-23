@@ -38,7 +38,7 @@ use crate::clock::{Signal, deadline, now_ms, sleep};
 use crate::error::{BleError, Result};
 use crate::link::{Accept, MeshLink, UnprovisionedDevice};
 
-const ADAPTER_LABEL: &str = "Bluetooth adapter initialization (check macOS Privacy & Security > Bluetooth permission for Node)";
+pub(crate) const ADAPTER_LABEL: &str = "Bluetooth adapter initialization (check macOS Privacy & Security > Bluetooth permission for amaran-cli)";
 /// Deadline labels that count as native stack failures of an advertised proxy.
 const NATIVE_LABELS: [&str; 4] = [
     "BLE connect",

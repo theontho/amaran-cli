@@ -238,6 +238,19 @@ pub async fn serve(port: u16, debug: bool, dashboard_dir: Option<PathBuf>) -> an
             mesh.display()
         );
     }
+    if crate::console::timestamps_enabled() {
+        crate::service_log::rotate_default_ble_service_logs();
+    }
+    let log_rotator = crate::console::timestamps_enabled().then(|| {
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                crate::service_log::rotate_default_ble_service_logs();
+            }
+        })
+    });
     let options = DaemonOptions {
         port,
         debug,
@@ -250,6 +263,9 @@ pub async fn serve(port: u16, debug: bool, dashboard_dir: Option<PathBuf>) -> an
     })
     .await
     .map_err(|error| anyhow::anyhow!("{error}"))?;
+    if let Some(task) = log_rotator {
+        task.abort();
+    }
     Ok(match exit {
         DaemonExit::Stopped => 0,
         DaemonExit::ResetRequired(error) => {

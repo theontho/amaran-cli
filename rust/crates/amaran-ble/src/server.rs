@@ -632,7 +632,17 @@ async fn dispatch(
     let fetch_site = headers
         .get("sec-fetch-site")
         .and_then(|value| value.to_str().ok());
-    let expected_origin = header_text(header::HOST).map(|host| format!("http://{host}"));
+    let scheme = if headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|proto| proto.split(',').next())
+        .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"))
+    {
+        "https"
+    } else {
+        "http"
+    };
+    let expected_origin = header_text(header::HOST).map(|host| format!("{scheme}://{host}"));
     if origin.is_some_and(|origin| expected_origin.as_deref() != Some(origin))
         || fetch_site.is_some_and(|site| site != "same-origin" && site != "none")
     {
