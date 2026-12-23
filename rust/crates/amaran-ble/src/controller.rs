@@ -287,6 +287,10 @@ pub enum NativeResult {
     Group(LightingGroup),
 }
 
+fn is_proxy_write_timeout(error: &BleError) -> bool {
+    matches!(error, BleError::Deadline { label } if label == "BLE write")
+}
+
 fn thermal(light: &MeshLight) -> BleError {
     BleError::Thermal(format!(
         "{}: Thermal protection is active; allow the fixture to cool. No fan or light restart was attempted.",
@@ -784,20 +788,26 @@ impl VerifiedController {
                     if signal.is_some_and(Signal::is_aborted) {
                         return Err(error);
                     }
+                    let proxy_write_timeout = is_proxy_write_timeout(&error);
                     if attempt + 1 == attempts {
-                        self.missed(address);
+                        if !proxy_write_timeout {
+                            self.missed(address);
+                        }
                         return Err(error);
                     }
                     if attempt == 0 && link.ready() {
                         eprintln!("BLE telemetry read failed; retrying current proxy: {error}");
                         sleep(200, None).await?;
-                    } else if link.ready() && !self.may_reconnect_for(address) {
+                    } else if link.ready()
+                        && !proxy_write_timeout
+                        && !self.may_reconnect_for(address)
+                    {
                         // The proxy relays for other fixtures; this one is silent.
                         self.missed(address);
                         return Err(error);
                     } else {
                         eprintln!("BLE telemetry retry failed; reconnecting: {error}");
-                        if link.ready() {
+                        if link.ready() && !proxy_write_timeout {
                             self.inner.reach.lock().unwrap().forced(monotonic_ms());
                         }
                         link.disconnect().await;
@@ -860,18 +870,20 @@ impl VerifiedController {
                         attempt + 1
                     );
                     let mismatch = error.to_string().starts_with("Fixture readback mismatch");
+                    let proxy_write_timeout = is_proxy_write_timeout(&error);
                     last_error = error;
                     if attempt < 2 {
                         if attempt > 0
                             && link.ready()
                             && !mismatch
+                            && !proxy_write_timeout
                             && !self.may_reconnect_for(item.light.address)
                         {
                             // The proxy relays for other fixtures; this one is silent.
                             break;
                         }
                         if attempt > 0 || !link.ready() {
-                            if link.ready() {
+                            if link.ready() && !proxy_write_timeout {
                                 self.inner.reach.lock().unwrap().forced(monotonic_ms());
                             }
                             link.disconnect().await;
@@ -884,6 +896,7 @@ impl VerifiedController {
         if !last_error
             .to_string()
             .starts_with("Fixture readback mismatch")
+            && !is_proxy_write_timeout(&last_error)
         {
             self.missed(item.light.address);
         }

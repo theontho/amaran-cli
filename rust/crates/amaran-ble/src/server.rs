@@ -41,6 +41,10 @@ use crate::library::{Collection, LocalLibrary, NativeStatus};
 use crate::programs::{Programs, TargetResolver};
 
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+const DASHBOARD_READBACK_TIMEOUT_MS: u64 = 2000;
+/// Maximum age of a live status snapshot served when a `/dashboard/status` poll
+/// hits the 2 s HTTP wait while the BLE queue is busy (e.g. during a circadian tick).
+const DASHBOARD_FRESH_STATUS_MS: u64 = 15_000;
 
 pub use crate::controller::PersistMesh;
 
@@ -63,6 +67,26 @@ pub struct ServerOptions {
 
 type SharedStatus = Shared<BoxFuture<'static, Result<DashboardStatus>>>;
 
+#[derive(Default)]
+struct LiveRefreshState {
+    generation: u64,
+    in_flight_mutations: usize,
+    last_live_at: Option<tokio::time::Instant>,
+}
+
+struct MutationGuard {
+    state: Arc<AppState>,
+}
+
+impl Drop for MutationGuard {
+    fn drop(&mut self) {
+        let mut live = self.state.live_refresh.lock().unwrap();
+        live.generation = live.generation.wrapping_add(1);
+        live.in_flight_mutations = live.in_flight_mutations.saturating_sub(1);
+        live.last_live_at = None;
+    }
+}
+
 struct AppState {
     controller: VerifiedController,
     library: Arc<LocalLibrary>,
@@ -70,6 +94,7 @@ struct AppState {
     dashboard: Arc<DashboardStore>,
     options: ServerOptions,
     status_refresh: Mutex<Option<SharedStatus>>,
+    live_refresh: Arc<Mutex<LiveRefreshState>>,
     monitoring: AtomicBool,
     monitor_stop: Notify,
 }
@@ -120,7 +145,20 @@ impl BleServer {
             let (controller, library) = (controller.clone(), library.clone());
             Arc::new(move |targets: &Targets| resolve_targets(&controller, &library, targets))
         };
-        let programs = Arc::new(Programs::new(controller.clone(), resolver));
+        let live_refresh = Arc::new(Mutex::new(LiveRefreshState::default()));
+        let on_program_mutation = {
+            let live_refresh = live_refresh.clone();
+            Arc::new(move || {
+                let mut live = live_refresh.lock().unwrap();
+                live.generation = live.generation.wrapping_add(1);
+                live.last_live_at = None;
+            })
+        };
+        let programs = Arc::new(Programs::with_mutation_hook(
+            controller.clone(),
+            resolver,
+            Some(on_program_mutation),
+        ));
         Ok(Self {
             state: Arc::new(AppState {
                 controller,
@@ -129,6 +167,7 @@ impl BleServer {
                 dashboard,
                 options,
                 status_refresh: Mutex::new(None),
+                live_refresh,
                 monitoring: AtomicBool::new(false),
                 monitor_stop: Notify::new(),
             }),
@@ -209,6 +248,8 @@ fn refresh_status(state: &Arc<AppState>) -> SharedStatus {
 }
 
 async fn refresh_once(state: &AppState) -> Result<DashboardStatus> {
+    let generation = state.live_refresh.lock().unwrap().generation;
+    let observed_at = tokio::time::Instant::now();
     let signal = Signal::timeout(8000);
     let controller = &state.controller;
     let keys = controller.light_keys();
@@ -235,7 +276,7 @@ async fn refresh_once(state: &AppState) -> Result<DashboardStatus> {
         });
         estimated_lux.insert(light.key.clone(), lux.map(JsNumber));
     }
-    state.dashboard.save_status(DashboardStatus {
+    let saved = state.dashboard.save_status(DashboardStatus {
         version: 1,
         updated_at: iso_now(),
         connected: controller.link().ready(),
@@ -243,7 +284,14 @@ async fn refresh_once(state: &AppState) -> Result<DashboardStatus> {
         fans,
         simulated_cct,
         estimated_lux,
-    })
+    })?;
+    if saved.connected {
+        let mut live = state.live_refresh.lock().unwrap();
+        if live.in_flight_mutations == 0 && live.generation == generation {
+            live.last_live_at = Some(observed_at);
+        }
+    }
+    Ok(saved)
 }
 
 fn respond(status: StatusCode, content_type: &str, body: String, cache: &str) -> Response {
@@ -423,6 +471,33 @@ fn fan_mode_field(body: &Args) -> Result<Option<Value>> {
 }
 
 impl AppState {
+    fn begin_mutation(self: &Arc<Self>) -> MutationGuard {
+        let mut live = self.live_refresh.lock().unwrap();
+        live.generation = live.generation.wrapping_add(1);
+        live.in_flight_mutations += 1;
+        live.last_live_at = None;
+        MutationGuard {
+            state: self.clone(),
+        }
+    }
+
+    fn fresh_live_status(&self) -> Option<DashboardStatus> {
+        if !self.controller.link().ready() {
+            return None;
+        }
+        let fresh = {
+            let live = self.live_refresh.lock().unwrap();
+            live.in_flight_mutations == 0
+                && live.last_live_at.is_some_and(|at| {
+                    at.elapsed() <= Duration::from_millis(DASHBOARD_FRESH_STATUS_MS)
+                })
+        };
+        if !fresh {
+            return None;
+        }
+        self.dashboard.status().filter(|status| status.connected)
+    }
+
     fn keys(&self, targets: &Targets) -> Result<Vec<String>> {
         resolve_targets(&self.controller, &self.library, targets)
     }
@@ -660,6 +735,9 @@ async fn dispatch(
     let get = method == Method::GET;
     let post = method == Method::POST;
     let delete = method == Method::DELETE;
+    let _mutation_guard =
+        ((post || delete) && !route.starts_with("/dashboard/") && route != "/overrides")
+            .then(|| state.begin_mutation());
     let accepts_html =
         header_text(header::ACCEPT).is_some_and(|accept| accept.contains("text/html"));
     if get && (route == "/dashboard" || (route == "/" && accepts_html)) {
@@ -733,8 +811,17 @@ async fn dispatch(
     }
     if route == "/dashboard/status" && get {
         let refresh = refresh_status(state);
-        let result = deadline(refresh, 2000, "Dashboard readback").await?;
-        return verified(result);
+        match deadline(refresh, DASHBOARD_READBACK_TIMEOUT_MS, "Dashboard readback").await {
+            Ok(result) => return verified(result),
+            Err(error) => {
+                if matches!(&error, BleError::Deadline { label } if label == "Dashboard readback")
+                    && let Some(cached) = state.fresh_live_status()
+                {
+                    return verified(cached);
+                }
+                return Err(error);
+            }
+        }
     }
     if get && (route == "/" || route == "/lights" || route == "/health") {
         return Ok(reply(StatusCode::OK, state.health()));
@@ -857,12 +944,14 @@ async fn dispatch(
         let raw = match value.get("minutes") {
             None => controller.override_status(&keys)?,
             Some(Value::Null) => {
+                let _mutation_guard = state.begin_mutation();
                 state.programs.cancel_targets(&keys).await;
                 controller
                     .override_hold(keys, None, Some(signal.clone()))
                     .await?
             }
             Some(Value::String(s)) if s == "never" => {
+                let _mutation_guard = state.begin_mutation();
                 state.programs.cancel_targets(&keys).await;
                 controller
                     .override_hold(keys, None, Some(signal.clone()))
@@ -870,6 +959,7 @@ async fn dispatch(
             }
             Some(_) => {
                 let minutes = optional_number(&value, "minutes", 0.0, MAX_OVERRIDE_MINUTES, false)?;
+                let _mutation_guard = state.begin_mutation();
                 state.programs.cancel_targets(&keys).await;
                 controller
                     .override_hold(keys, minutes, Some(signal.clone()))

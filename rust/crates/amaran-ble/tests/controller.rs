@@ -1183,6 +1183,40 @@ async fn a_silent_fixture_does_not_tear_down_a_proxy_that_relays_for_others() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn proxy_write_timeouts_reconnect_even_after_another_fixture_answered() {
+    let link = FakeLink::new(&config());
+    let control = controller(&link, None);
+    // The back light proves the current proxy connection.
+    control
+        .execute("back", "state", Args::new(), None)
+        .await
+        .unwrap();
+    // Two consecutive GATT write timeouts on telemetry mean the proxy link
+    // itself is wedged, so the controller reconnects instead of blaming desk.
+    link.read_write_timeouts.store(2, Ordering::SeqCst);
+    control
+        .execute("desk", "state", Args::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(link.disconnects.load(Ordering::SeqCst), 1);
+    assert_eq!(link.connects.load(Ordering::SeqCst), 1);
+
+    // Same for apply(): let the pre-command state read succeed, then fail the
+    // actual command send twice with BLE write timeouts.
+    control
+        .execute("back", "state", Args::new(), None)
+        .await
+        .unwrap();
+    link.send_write_timeouts.store(2, Ordering::SeqCst);
+    control
+        .execute("desk", "on", Args::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(link.disconnects.load(Ordering::SeqCst), 2);
+    assert_eq!(link.connects.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(start_paused = true)]
 async fn snapshots_read_fixtures_that_answered_first_and_keep_the_requested_order() {
     let link = FakeLink::new(&config());
     let control = controller(&link, None);

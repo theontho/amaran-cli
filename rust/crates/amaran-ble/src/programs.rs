@@ -62,6 +62,8 @@ pub struct ProgramStatus {
     pub last_sample: Option<MediaSample>,
 }
 
+pub type MutationHook = Arc<dyn Fn() + Send + Sync>;
+
 struct Job {
     status: Mutex<ProgramStatus>,
     program: Program,
@@ -71,9 +73,15 @@ struct Job {
     done: watch::Receiver<bool>,
     latest: Mutex<Option<MediaSample>>,
     wake: Notify,
+    on_mutation: Option<MutationHook>,
 }
 
 impl Job {
+    fn notify_mutation(&self) {
+        if let Some(hook) = &self.on_mutation {
+            hook();
+        }
+    }
     fn status(&self) -> ProgramStatus {
         self.status.lock().unwrap().clone()
     }
@@ -98,17 +106,27 @@ pub struct Programs {
     targets: TargetResolver,
     registry: Mutex<Registry>,
     starts: tokio::sync::Mutex<()>,
+    on_mutation: Option<MutationHook>,
 }
 
 const DURATION_END: &str = "Media duration completed";
 
 impl Programs {
     pub fn new(controller: VerifiedController, targets: TargetResolver) -> Self {
+        Self::with_mutation_hook(controller, targets, None)
+    }
+
+    pub fn with_mutation_hook(
+        controller: VerifiedController,
+        targets: TargetResolver,
+        on_mutation: Option<MutationHook>,
+    ) -> Self {
         Self {
             controller,
             targets,
             registry: Mutex::new(Registry::default()),
             starts: tokio::sync::Mutex::new(()),
+            on_mutation,
         }
     }
 
@@ -219,6 +237,7 @@ impl Programs {
             done: done_rx,
             latest: Mutex::new(None),
             wake: Notify::new(),
+            on_mutation: self.on_mutation.clone(),
         });
         let status = job.status();
         registry.jobs.insert(status.id.clone(), job.clone());
@@ -319,10 +338,13 @@ async fn command(
 ) -> Result<()> {
     job.cancel.check()?;
     job.changed.store(true, Ordering::SeqCst);
+    job.notify_mutation();
     let targets = job.status().targets;
-    controller
+    let result = controller
         .batch(targets, action, args, false, Some(job.cancel.clone()), None)
-        .await?;
+        .await;
+    job.notify_mutation();
+    result?;
     job.status.lock().unwrap().frames += 1;
     Ok(())
 }
@@ -410,7 +432,10 @@ async fn run(controller: &VerifiedController, job: &Arc<Job>) {
         job.set_state(ProgramState::Restoring);
         let restored = async {
             if job.changed.load(Ordering::SeqCst) {
-                controller.restore(before, None).await?;
+                job.notify_mutation();
+                let result = controller.restore(before, None).await;
+                job.notify_mutation();
+                result?;
             }
             if held {
                 for (key, until) in &prior {

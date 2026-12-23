@@ -314,6 +314,10 @@ pub struct FakeLink {
     pub fan_reads: AtomicUsize,
     /// Fail this many upcoming state reads.
     pub fail_state_reads: AtomicUsize,
+    /// Fail this many upcoming state reads with `BLE write timed out`.
+    pub read_write_timeouts: AtomicUsize,
+    /// Fail this many upcoming sends with `BLE write timed out`.
+    pub send_write_timeouts: AtomicUsize,
     /// Fail this many upcoming fan reads.
     pub fail_fan_reads: AtomicUsize,
     /// Errors returned by upcoming connects (front first).
@@ -350,6 +354,8 @@ impl FakeLink {
             state_reads: AtomicUsize::new(0),
             fan_reads: AtomicUsize::new(0),
             fail_state_reads: AtomicUsize::new(0),
+            read_write_timeouts: AtomicUsize::new(0),
+            send_write_timeouts: AtomicUsize::new(0),
             fail_fan_reads: AtomicUsize::new(0),
             connect_errors: Mutex::new(VecDeque::new()),
             status: Mutex::new(None),
@@ -411,6 +417,9 @@ impl MeshLink for FakeLink {
     }
     async fn send(&self, address: u16, payload: &[u8]) -> Result<()> {
         self.sends.lock().unwrap().push((address, payload.to_vec()));
+        if Self::take(&self.send_write_timeouts) {
+            return Err(BleError::deadline("BLE write"));
+        }
         if Self::take(&self.drop_sends) {
             return Ok(());
         }
@@ -424,6 +433,9 @@ impl MeshLink for FakeLink {
     async fn read_state(&self, address: u16) -> Result<FixtureState> {
         self.state_reads.fetch_add(1, Ordering::SeqCst);
         self.read_order.lock().unwrap().push(address);
+        if Self::take(&self.read_write_timeouts) {
+            return Err(BleError::deadline("BLE write"));
+        }
         let gate = self.read_gate.lock().unwrap().clone();
         if let Some(mut gate) = gate {
             let _ = gate.wait_for(|open| *open).await;
