@@ -213,6 +213,7 @@ export class VerifiedController {
   private readonly manualOverrides = new Map<string, number>();
   private defaultManualOverrideMinutes: number | null = DEFAULT_MANUAL_OVERRIDE_MINUTES;
   private readonly automaticOff = new Set<string>();
+  private readonly disconnected = new Set<string>();
 
   constructor(
     readonly config: MeshConfig,
@@ -269,6 +270,68 @@ export class VerifiedController {
     const light = this.config.lights.find((entry) => entry.key === key);
     if (!light) throw new Error(`Unknown fixture: ${key}`);
     return light;
+  }
+  isDisconnected(key: string): boolean {
+    return this.history?.isDisconnected?.(key) ?? this.disconnected.has(key);
+  }
+  private setDisconnected(key: string, disconnected: boolean): void {
+    if (disconnected) this.disconnected.add(key);
+    else this.disconnected.delete(key);
+    this.history?.setDisconnected?.(key, disconnected);
+  }
+  connectedLightKeys(): string[] {
+    return this.config.lights.filter((light) => !this.isDisconnected(light.key)).map((light) => light.key);
+  }
+  disconnectedLightKeys(): string[] {
+    return this.config.lights.filter((light) => this.isDisconnected(light.key)).map((light) => light.key);
+  }
+  private ensureConnected(light: MeshLight): void {
+    if (this.isDisconnected(light.key)) {
+      throw new Error(`${light.name} (${light.key}) is marked disconnected (away); reconnect it first`);
+    }
+  }
+  private connectedLights(keys: string[]): MeshLight[] {
+    return keys.map((key) => {
+      const light = this.light(key);
+      this.ensureConnected(light);
+      return light;
+    });
+  }
+  private clearReach(address: number): void {
+    this.silent.delete(address);
+    this.heardAt.delete(address);
+  }
+  disconnectLight(key: string): { key: string; name: string; disconnected: true } {
+    const light = this.light(key);
+    this.clearReach(light.address);
+    this.setDisconnected(light.key, true);
+    return { key: light.key, name: light.name, disconnected: true };
+  }
+  async reconnectLight(
+    key: string,
+    force = false,
+    signal?: AbortSignal
+  ): Promise<{ key: string; name: string; disconnected: false; verified: boolean; state?: FixtureState }> {
+    const light = this.light(key);
+    this.clearReach(light.address);
+    if (force) {
+      this.setDisconnected(light.key, false);
+      return { key: light.key, name: light.name, disconnected: false, verified: false };
+    }
+    return this.serialize(async () => {
+      let state: FixtureState;
+      try {
+        state = await this.readWithReconnect(light.address, signal);
+      } catch (error) {
+        if (error instanceof BleUnavailableError) throw error;
+        throw new Error(
+          `Could not reach ${light.name} (${light.key}) over BLE (${(error as Error).message}); make sure it is powered on and in range, or reconnect with --force`,
+          { cause: error }
+        );
+      }
+      this.setDisconnected(light.key, false);
+      return { key: light.key, name: light.name, disconnected: false, verified: true, state };
+    }, signal);
   }
   getManualOverrideMinutes(): number | null {
     return this.defaultManualOverrideMinutes;
@@ -330,6 +393,7 @@ export class VerifiedController {
     const light = this.light(key);
     const kelvin = numberInRange(body.kelvin, 'simulated CCT', SIMULATED_CCT_MIN, SIMULATED_CCT_MAX);
     if (body.brightness !== undefined) numberInRange(body.brightness, 'brightness', 0, 100);
+    if (this.isDisconnected(light.key)) return { skipped: true as const, reason: 'disconnected' };
     return this.serialize(async () => {
       if (this.overrideStatus([key])[key] > 0) return { skipped: true as const, reason: 'manual-override' };
       const state = await this.readWithReconnect(light.address, signal);
@@ -391,6 +455,7 @@ export class VerifiedController {
   }
   async productInfo(key: string): Promise<ProductInfo> {
     const light = this.light(key);
+    this.ensureConnected(light);
     if (!this.link.readProductInfo) throw new Error('Product information readback is unavailable');
     const read = this.link.readProductInfo.bind(this.link);
     return this.serialize(() => this.telemetryWithReconnect(light.address, () => read(light.address)));
@@ -439,6 +504,7 @@ export class VerifiedController {
     signal?: AbortSignal
   ): Promise<CommandState> {
     const light = this.light(key);
+    this.ensureConnected(light);
     validateAction(light, action, body);
     return this.serialize(async () => {
       const previous = await this.readWithReconnect(light.address, signal);
@@ -478,7 +544,7 @@ export class VerifiedController {
   ): Promise<BatchResult> {
     if (!keys.length || new Set(keys).size !== keys.length)
       throw new Error('Batch requires unique, nonempty fixture targets');
-    const lights = keys.map((key) => this.light(key));
+    const lights = this.connectedLights(keys);
     for (const light of lights) validateAction(light, action, body);
     if (action === 'state') throw new Error('Use a snapshot for grouped state reads');
     if (action === 'effect-stop') {
@@ -486,7 +552,7 @@ export class VerifiedController {
       const states = await this.stopEffects(keys, signal);
       return { delivery: 'batched-unicast', states };
     }
-    if (broadcast && lights.length !== this.config.lights.length)
+    if (broadcast && lights.length !== this.connectedLightKeys().length)
       throw new Error('Broadcast addresses the whole mesh, not a subset group');
     return this.serialize(async () => {
       const prepared: Prepared[] = [];
@@ -544,13 +610,13 @@ export class VerifiedController {
   }
 
   async snapshot(
-    keys = this.config.lights.map((light) => light.key),
+    keys = this.connectedLightKeys(),
     includeFans = true,
     signal?: AbortSignal
   ): Promise<Record<string, FixtureState>> {
     if (!keys.length || new Set(keys).size !== keys.length)
       throw new Error('Snapshot requires unique, nonempty targets');
-    const lights = keys.map((key) => this.light(key));
+    const lights = this.connectedLights(keys);
     return this.serialize(async () => {
       const result: Record<string, FixtureState> = {};
       for (const light of this.byReach(lights)) {
@@ -570,7 +636,7 @@ export class VerifiedController {
 
   async stopEffects(keys: string[], signal?: AbortSignal): Promise<Record<string, FixtureState>> {
     if (!keys.length || new Set(keys).size !== keys.length) throw new Error('Effect stop requires unique targets');
-    const lights = keys.map((key) => this.light(key));
+    const lights = this.connectedLights(keys);
     return this.serialize(async () => {
       const states: Record<string, FixtureState> = {};
       const restore: Record<string, FixtureState> = {};
@@ -598,6 +664,7 @@ export class VerifiedController {
     if (!entries.length) throw new Error('Saved lighting state is empty');
     const actions = entries.map(([key, state]) => {
       const light = this.light(key);
+      this.ensureConnected(light);
       if (state.fan) {
         FanSettingSchema.parse(state.fan);
         validateFanRpm(state.fan.mode, state.fan.rpm);
@@ -678,7 +745,7 @@ export class VerifiedController {
     const target = Math.round(numberInRange(brightness, 'brightness', 0, 100)) * 10;
     const duration = numberInRange(seconds, 'fade duration in seconds', 0.5, 20) * 1000;
     if (!keys.length || new Set(keys).size !== keys.length) throw new Error('Fade requires unique, nonempty targets');
-    const lights = keys.map((key) => this.light(key));
+    const lights = this.connectedLights(keys);
     return this.serialize(async () => {
       const starts = [];
       for (const light of lights) {
@@ -724,7 +791,7 @@ export class VerifiedController {
   ): Promise<BatchResult> {
     if (!['cct', 'hsi', 'brightness'].includes(action)) throw new Error('Transitions support cct, hsi or brightness');
     if (!keys.length || new Set(keys).size !== keys.length) throw new Error('Transition requires unique targets');
-    const lights = keys.map((key) => this.light(key));
+    const lights = this.connectedLights(keys);
     for (const light of lights) validateAction(light, action, body);
     return this.serialize(async () => {
       const starts: Record<string, FixtureState> = {};
@@ -744,7 +811,7 @@ export class VerifiedController {
     seconds: number,
     signal?: AbortSignal
   ): Promise<BatchResult> {
-    const lights = Object.keys(targets).map((key) => this.light(key));
+    const lights = this.connectedLights(Object.keys(targets));
     if (!lights.length) throw new Error('Scene transition requires targets');
     return this.serialize(async () => {
       const starts: Record<string, FixtureState> = {};
@@ -831,7 +898,7 @@ export class VerifiedController {
   async fans(keys: string[], mode?: unknown, signal?: AbortSignal, rpm?: unknown): Promise<Record<string, FanState>> {
     if (!keys.length || new Set(keys).size !== keys.length)
       throw new Error('Fan control requires unique, nonempty targets');
-    const lights = keys.map((key) => this.light(key));
+    const lights = this.connectedLights(keys);
     const desired = mode === undefined ? undefined : parseFanMode(mode);
     if (desired === undefined && rpm !== undefined) throw new Error('RPM requires manual fan mode');
     const speed = desired === undefined ? undefined : validateFanRpm(desired, rpm);

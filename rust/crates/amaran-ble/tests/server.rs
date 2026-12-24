@@ -935,7 +935,9 @@ async fn optional_api_key_protects_the_api_but_not_the_dashboard_page() {
             ..ServerOptions::default()
         },
     );
-    assert_eq!(api.get("/health").await.status, StatusCode::UNAUTHORIZED);
+    let unauth = api.get("/health").await;
+    assert_eq!(unauth.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(unauth.json()["authRequired"], true);
     assert_eq!(
         api.call("GET", "/health", None, &[("authorization", "Bearer wrong")])
             .await
@@ -955,6 +957,71 @@ async fn optional_api_key_protects_the_api_but_not_the_dashboard_page() {
     );
     assert_eq!(api.get("/dashboard").await.status, StatusCode::OK);
     assert_eq!(api.get("/favicon.svg").await.status, StatusCode::OK);
+
+    // Dashboard session cookie flow via /dashboard/auth
+    let auth_status = api.get("/dashboard/auth").await;
+    assert_eq!(auth_status.status, StatusCode::OK);
+    assert_eq!(auth_status.json()["result"]["authRequired"], true);
+    assert_eq!(auth_status.json()["result"]["authenticated"], false);
+
+    assert_eq!(
+        api.post("/dashboard/auth", json!({ "apiKey": "wrong" }))
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    let login = api
+        .post("/dashboard/auth", json!({ "apiKey": "secret" }))
+        .await;
+    assert_eq!(login.status, StatusCode::OK);
+    let set_cookie = login
+        .headers
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .unwrap();
+    let cookie_pair = set_cookie.split(';').next().unwrap();
+    assert_eq!(
+        api.call("GET", "/health", None, &[("cookie", cookie_pair)])
+            .await
+            .status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn sse_events_endpoint_streams_initial_and_live_updates() {
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+
+    let api = api();
+    assert_eq!(api.get("/health").await.json()["features"]["events"], true);
+    let req = axum::http::Request::builder()
+        .method("GET")
+        .uri("/events")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let mut response = api.server.router().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+    let first = response.body_mut().frame().await.unwrap().unwrap();
+    let text = String::from_utf8(first.into_data().unwrap().to_vec()).unwrap();
+    assert!(text.contains(": connected") || text.contains("event: status"));
+
+    // Triggering a mutation emits a changed event on the stream.
+    let _ = api.post("/lights/desk/on", json!({})).await;
+    let second = tokio::time::timeout(Duration::from_secs(2), response.body_mut().frame())
+        .await
+        .expect("expected SSE frame")
+        .unwrap()
+        .unwrap();
+    let second_text = String::from_utf8(second.into_data().unwrap().to_vec()).unwrap();
+    assert!(second_text.contains("event: changed"));
+    api.server.stop_monitoring();
 }
 
 #[tokio::test(start_paused = true)]
@@ -1233,4 +1300,146 @@ async fn desktop_import_plans_then_applies_only_when_asked() {
         invalid.json()["error"],
         "Unrecognized key(s) in object: 'dry'"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn disconnects_and_reconnects_fixtures_via_http_api() {
+    let api = api();
+
+    let initial_health = api.get("/health").await.json();
+    assert_eq!(initial_health["features"]["deviceDisconnect"], true);
+    assert_eq!(initial_health["lights"][0]["disconnected"], false);
+
+    // Disconnect desk: /health reflects it, explicit command fails, bulk "all" & dashboard status skip it.
+    let disc = api.post("/lights/desk/disconnect", json!({})).await;
+    assert_eq!(disc.status, StatusCode::OK);
+    assert_eq!(disc.json()["result"]["disconnected"], true);
+
+    let health = api.get("/health").await.json();
+    assert_eq!(health["lights"][0]["disconnected"], true);
+    assert_eq!(health["lights"][1]["disconnected"], false);
+
+    let blocked = api.post("/lights/desk/on", json!({})).await;
+    assert_eq!(blocked.status, StatusCode::BAD_REQUEST);
+    assert!(
+        blocked.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("marked disconnected")
+    );
+
+    let auto = api
+        .post("/lights/desk/auto-cct", json!({"kelvin": 4500}))
+        .await
+        .json();
+    assert_eq!(auto["ok"], true);
+    assert_eq!(auto["verified"], false);
+    assert_eq!(auto["result"]["skipped"], true);
+    assert_eq!(auto["result"]["reason"], "disconnected");
+
+    let all_batch = api
+        .post(
+            "/batch",
+            json!({"targets": "all", "action": "on", "args": {}}),
+        )
+        .await
+        .json();
+    assert_eq!(all_batch["ok"], true);
+    assert!(all_batch["result"]["states"].get("desk").is_none());
+    assert_eq!(all_batch["result"]["states"]["back"]["sleep"], false);
+
+    let dash_status = api.get("/dashboard/status").await.json();
+    assert_eq!(dash_status["ok"], true);
+    assert!(dash_status["result"]["lighting"].get("desk").is_none());
+    assert!(dash_status["result"]["lighting"].get("back").is_some());
+
+    // Disconnect the last remaining light too: /dashboard/status succeeds with empty maps, no BLE traffic.
+    api.post("/lights/back/disconnect", json!({})).await;
+    let reads_before = api.link.state_reads.load(Ordering::SeqCst);
+    let empty_status = api.get("/dashboard/status").await.json();
+    assert_eq!(empty_status["ok"], true);
+    assert_eq!(empty_status["result"]["lighting"], json!({}));
+    assert_eq!(api.link.state_reads.load(Ordering::SeqCst), reads_before);
+    // /overrides with targets: "all" still works when all lights are disconnected.
+    let overrides = api.post("/overrides", json!({"targets": "all"})).await;
+    assert_eq!(overrides.status, StatusCode::OK);
+    // Bulk "all" control fails clearly when all fixtures are away.
+    let all_away = api
+        .post(
+            "/batch",
+            json!({"targets": "all", "action": "on", "args": {}}),
+        )
+        .await;
+    assert_eq!(all_away.status, StatusCode::BAD_REQUEST);
+    assert!(
+        all_away.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("All fixtures are marked disconnected")
+    );
+
+    // Live reconnect failure leaves desk disconnected; force reconnect clears it without BLE.
+    api.link.fail_state_reads.store(3, Ordering::SeqCst);
+    let failed_reconnect = api.post("/lights/desk/reconnect", json!({})).await;
+    assert_eq!(failed_reconnect.status, StatusCode::BAD_REQUEST);
+    assert!(
+        failed_reconnect.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("--force")
+    );
+
+    let forced = api
+        .post("/lights/desk/reconnect", json!({"force": true}))
+        .await
+        .json();
+    assert_eq!(forced["ok"], true);
+    assert_eq!(forced["verified"], false);
+    assert_eq!(forced["result"]["disconnected"], false);
+
+    // Verified live reconnect succeeds for back.
+    api.link.fail_state_reads.store(0, Ordering::SeqCst);
+    let verified = api.post("/lights/back/reconnect", json!({})).await.json();
+    assert_eq!(verified["ok"], true);
+    assert_eq!(verified["verified"], true);
+    assert_eq!(verified["result"]["disconnected"], false);
+    assert!(verified["result"]["state"].is_object());
+}
+
+#[tokio::test(start_paused = true)]
+async fn serves_bundled_atkinson_hyperlegible_fonts_and_persists_font_setting() {
+    let api = api();
+
+    let defaults = api.get("/dashboard/settings").await.json();
+    assert_eq!(defaults["result"]["font"], "system");
+
+    let updated = api
+        .post(
+            "/dashboard/settings",
+            json!({"font": "atkinson-hyperlegible"}),
+        )
+        .await;
+    assert_eq!(updated.status, StatusCode::OK);
+    assert_eq!(updated.json()["result"]["font"], "atkinson-hyperlegible");
+
+    let bad = api
+        .post("/dashboard/settings", json!({"font": "comic-sans"}))
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+
+    for path in [
+        "/fonts/atkinson-hyperlegible-next-latin-400.woff2",
+        "/fonts/atkinson-hyperlegible-next-latin-700.woff2",
+    ] {
+        let response = api
+            .router
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_eq!(response.headers()["content-type"], "font/woff2");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..4], b"wOF2", "{path} should be valid WOFF2");
+    }
 }

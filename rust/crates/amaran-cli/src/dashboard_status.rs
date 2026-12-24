@@ -5,13 +5,15 @@
 //! "daemon"`), otherwise the installed launchd agent or systemd timer (`runner: "service"`),
 //! whose last target is read from its log.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use amaran_circadian::constants::{DEFAULT_CURVE, cct_defaults};
+use amaran_circadian::constants::{DEFAULT_CURVE, SPECIAL_TIMES, cct_defaults};
 use amaran_circadian::js;
 use amaran_circadian::{
-    CloudCoverInput, CurrentCctDeps, CurrentCctOptions, WeatherMode, calculate_current_cct,
+    CloudCoverInput, CurrentCctDeps, CurrentCctOptions, MakeScheduleOptions, WeatherMode,
+    calculate_current_cct, format_location, make_schedule,
 };
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
@@ -529,6 +531,285 @@ fn read_file_tail(file: &Path, maximum: u64) -> String {
         Ok(String::from_utf8_lossy(&buffer).into_owned())
     };
     read().unwrap_or_default()
+}
+
+fn title_case_event(key: &str) -> String {
+    let mut out = String::new();
+    for (idx, ch) in key.chars().enumerate() {
+        if idx == 0 {
+            for upper in ch.to_uppercase() {
+                out.push(upper);
+            }
+        } else if ch.is_uppercase() {
+            out.push(' ');
+            out.push(ch);
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn event_code_and_category(key: &str) -> (&'static str, &'static str) {
+    match key {
+        "nightEnd" => ("NE", "night"),
+        "nauticalDawn" => ("DN", "twilight"),
+        "dawn" => ("DA", "twilight"),
+        "sunrise" => ("SR", "sunrise"),
+        "sunriseEnd" => ("SE", "sunrise"),
+        "goldenHourEnd" => ("GE", "sunrise"),
+        "solarNoon" => ("SN", "noon"),
+        "goldenHour" => ("GH", "sunset"),
+        "sunsetStart" => ("SB", "sunset"),
+        "sunset" => ("SS", "sunset"),
+        "dusk" => ("DU", "twilight"),
+        "nauticalDusk" => ("ND", "twilight"),
+        "night" => ("NI", "night"),
+        "nadir" => ("NA", "night"),
+        _ => ("", "other"),
+    }
+}
+
+/// Computes the multi-curve circadian schedule table and astronomical sun events for the Web UI.
+pub async fn get_circadian_schedule_table<D: CurrentCctDeps>(
+    deps: &StatusDeps<'_>,
+    calc: &D,
+    query: &BTreeMap<String, String>,
+) -> Result<Value, String> {
+    let config = (deps.load_config)()?.unwrap_or_default();
+    let settings = settings_from_config(Some(&config));
+    let active_curve = config
+        .default_curve
+        .clone()
+        .unwrap_or_else(|| DEFAULT_CURVE.as_str().to_owned());
+
+    let interval_minutes: f64 = match query.get("interval").filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let parsed: f64 = raw
+                .parse()
+                .map_err(|_| "interval must be a number between 1 and 180".to_owned())?;
+            if !(1.0..=180.0).contains(&parsed) {
+                return Err("interval must be between 1 and 180 minutes".to_owned());
+            }
+            parsed
+        }
+        None => 30.0,
+    };
+
+    let date_param = query
+        .get("date")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(ref d) = date_param
+        && d.parse::<jiff::civil::Date>().is_err()
+    {
+        return Err("date must use YYYY-MM-DD format".to_owned());
+    }
+
+    let curves_param = query
+        .get("curves")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("all")
+        .to_owned();
+
+    // Resolve weather mode: explicit cloudCover/precipitation -> simulated; weather=0 -> clear; else live when configured.
+    let explicit_cloud = query
+        .get("cloudCover")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let explicit_precip = query
+        .get("precipitation")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let weather_flag = query.get("weather").map(|s| s.trim().to_ascii_lowercase());
+
+    let mut cloud_cover: Option<CloudCoverInput> = None;
+    let mut precipitation: Option<String> = None;
+    let mut weather_mode = "clear";
+    let mut effective_cloud: Option<f64> = None;
+    let mut effective_precip: Option<String> = None;
+
+    if explicit_cloud.is_some() || explicit_precip.is_some() {
+        weather_mode = "simulated";
+        if let Some(raw) = explicit_cloud {
+            let parsed: f64 = raw.trim_end_matches('%').parse().map_err(|_| {
+                "cloudCover must be a number between 0 and 1 (or 0-100%)".to_owned()
+            })?;
+            let normalized = if raw.ends_with('%') || parsed > 1.0 {
+                (parsed / 100.0).clamp(0.0, 1.0)
+            } else {
+                parsed.clamp(0.0, 1.0)
+            };
+            cloud_cover = Some(CloudCoverInput::Number(normalized));
+            effective_cloud = Some(normalized);
+        }
+        if let Some(raw) = explicit_precip {
+            let norm = raw.to_ascii_lowercase();
+            if !matches!(norm.as_str(), "none" | "drizzle" | "rain" | "snow") {
+                return Err("precipitation must be none, drizzle, rain, or snow".to_owned());
+            }
+            precipitation = Some(norm.clone());
+            effective_precip = Some(norm);
+        }
+    } else {
+        let want_live = match weather_flag.as_deref() {
+            Some("0" | "false") => false,
+            Some("1" | "true") => true,
+            _ => config.weather == Some(true),
+        };
+        if want_live
+            && let Ok(current) = calculate_current_cct(
+                &CurrentCctOptions {
+                    time: Some(deps.now),
+                    curve: Some(active_curve.clone()),
+                    weather: Some(true),
+                    ..CurrentCctOptions::default()
+                },
+                &settings,
+                calc,
+            )
+            .await
+            && let Some(opts) = current.weather_options
+        {
+            weather_mode = "live";
+            if let Some(c) = opts.cloud_cover {
+                cloud_cover = Some(CloudCoverInput::Number(c));
+                effective_cloud = Some(c);
+            }
+            if let Some(p) = opts.precipitation {
+                precipitation = Some(p.as_str().to_owned());
+                effective_precip = Some(p.as_str().to_owned());
+            }
+        }
+    }
+
+    // Build uncapped schedule (intensityMax = 100) so we can display both natural and capped intensities.
+    let mut uncapped_settings = settings.clone();
+    uncapped_settings.intensity_max = Some(100.0);
+
+    let schedule = make_schedule(
+        &MakeScheduleOptions {
+            date: date_param.clone(),
+            interval_minutes: Some(interval_minutes),
+            curves: Some(curves_param),
+            include_special_times: Some(true),
+            cloud_cover,
+            precipitation,
+            ..MakeScheduleOptions::default()
+        },
+        &uncapped_settings,
+        calc,
+        &deps.tz,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let intensity_min = config
+        .intensity_min
+        .unwrap_or(cct_defaults::INTENSITY_MIN_PCT);
+    let intensity_limit = config
+        .intensity_max
+        .unwrap_or(cct_defaults::INTENSITY_MAX_PCT);
+
+    let mut sun_times: Vec<(i64, Value)> = SPECIAL_TIMES
+        .iter()
+        .map(|(k, _)| *k)
+        .chain(std::iter::once("nadir"))
+        .filter_map(|key| {
+            let ts = schedule.times.get(key)?;
+            let (code, category) = event_code_and_category(key);
+            Some((
+                ts.as_millisecond(),
+                json!({
+                    "key": key,
+                    "code": code,
+                    "label": title_case_event(key),
+                    "category": category,
+                    "time": iso(ts),
+                }),
+            ))
+        })
+        .collect();
+    sun_times.sort_by_key(|(ms, _)| *ms);
+    let sun_times_json: Vec<Value> = sun_times.into_iter().map(|(_, v)| v).collect();
+
+    let curves_json: Vec<Value> = schedule
+        .curves
+        .iter()
+        .map(|c| {
+            json!({
+                "id": c.as_str(),
+                "shortName": c.short_name(),
+                "label": c.full_name(),
+            })
+        })
+        .collect();
+
+    let rows_json: Vec<Value> = schedule
+        .points
+        .iter()
+        .map(|point| {
+            let mut values = Map::new();
+            for curve in &schedule.curves {
+                if let Some(val) = point.values.get(curve) {
+                    let natural_pct = (val.intensity / 10.0 * 10.0).round() / 10.0;
+                    let applied_pct =
+                        (natural_pct.clamp(intensity_min, intensity_limit) * 10.0).round() / 10.0;
+                    let mut entry = json!({
+                        "cct": val.cct.round() as i64,
+                        "intensity": num(natural_pct),
+                        "appliedIntensity": num(applied_pct),
+                    });
+                    if let Some(lux) = val.light_output {
+                        entry["lightOutput"] = num(lux.round());
+                    }
+                    values.insert(curve.as_str().to_owned(), entry);
+                }
+            }
+            let event_key = point.event_name;
+            let (event_code, event_category) =
+                event_key.map(event_code_and_category).unwrap_or(("", ""));
+            let mut row = json!({
+                "time": iso(point.time),
+                "isSpecial": point.is_special,
+                "values": Value::Object(values),
+            });
+            if let Some(k) = event_key {
+                row["eventKey"] = json!(k);
+                row["eventCode"] = json!(event_code);
+                row["eventLabel"] = json!(title_case_event(k));
+                row["eventCategory"] = json!(event_category);
+            }
+            row
+        })
+        .collect();
+
+    let date_label =
+        date_param.unwrap_or_else(|| schedule.date.to_zoned(deps.tz.clone()).date().to_string());
+
+    Ok(json!({
+        "date": date_label,
+        "timeZone": deps.tz.iana_name().unwrap_or("UTC"),
+        "location": {
+            "label": format_location(schedule.lat, schedule.lon, &schedule.source, false),
+            "source": schedule.source,
+        },
+        "intervalMinutes": num(interval_minutes),
+        "activeCurve": active_curve,
+        "intensityMin": num(intensity_min),
+        "intensityLimit": num(intensity_limit),
+        "weather": {
+            "active": weather_mode != "clear",
+            "mode": weather_mode,
+            "cloudCover": effective_cloud,
+            "precipitation": effective_precip,
+        },
+        "sunTimes": sun_times_json,
+        "curves": curves_json,
+        "rows": rows_json,
+    }))
 }
 
 #[cfg(test)]

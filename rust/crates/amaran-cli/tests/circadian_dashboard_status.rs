@@ -194,3 +194,77 @@ async fn reports_a_stale_daemon_run_as_unhealthy_and_a_configured_but_unschedule
     assert!(status["service"].get("lastRunAt").is_none());
     assert_eq!(status["settings"]["enabled"], false);
 }
+
+#[tokio::test]
+async fn builds_multi_curve_circadian_schedule_table_with_sun_times_and_weather() {
+    use amaran_cli::dashboard_status::get_circadian_schedule_table;
+    use std::collections::BTreeMap;
+
+    let load = || {
+        Ok(Some(config(json!({
+            "latitude": 37.7852,
+            "longitude": -122.3874,
+            "defaultCurve": "cie-daylight",
+            "intensityMin": 5,
+            "intensityMax": 25,
+        }))))
+    };
+    let deps = StatusDeps {
+        home: "/nonexistent".into(),
+        now: "2026-06-21T18:00:00.000Z".parse().unwrap(),
+        tz: TimeZone::get("America/Los_Angeles").unwrap(),
+        platform: Platform::Launchd,
+        load_config: &load,
+        is_service_loaded: &|| false,
+        is_systemd_timer_active: &|| false,
+        read_systemd_log: &|| Ok(String::new()),
+        daemon_circadian: None,
+    };
+    let query = BTreeMap::from([
+        ("date".into(), "2026-06-21".into()),
+        ("interval".into(), "60".into()),
+        ("curves".into(), "hann,cie-daylight".into()),
+        ("cloudCover".into(), "0.5".into()),
+        ("precipitation".into(), "rain".into()),
+    ]);
+
+    let table = get_circadian_schedule_table(&deps, &Offline, &query)
+        .await
+        .unwrap();
+
+    assert_eq!(table["date"], "2026-06-21");
+    assert_eq!(table["intervalMinutes"], 60);
+    assert_eq!(table["activeCurve"], "cie-daylight");
+    assert_eq!(table["intensityLimit"], 25);
+    assert_eq!(table["weather"]["mode"], "simulated");
+    assert_eq!(table["weather"]["cloudCover"], 0.5);
+    assert_eq!(table["weather"]["precipitation"], "rain");
+    let curves: Vec<&str> = table["curves"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(curves, vec!["hann", "cie-daylight"]);
+    let sun_codes: Vec<&str> = table["sunTimes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["code"].as_str().unwrap())
+        .collect();
+    assert!(sun_codes.contains(&"SR"));
+    assert!(sun_codes.contains(&"SN"));
+    assert!(sun_codes.contains(&"SS"));
+    let noon = table["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["eventCode"] == "SN")
+        .expect("solar noon row");
+    assert!(
+        noon["values"]["cie-daylight"]["appliedIntensity"]
+            .as_f64()
+            .unwrap()
+            <= 25.0
+    );
+}

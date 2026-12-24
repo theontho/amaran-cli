@@ -3,10 +3,10 @@ name: Rust CI
 on:
   push:
     branches: [ "main" ]
-    paths: [ "rust/**", "package.json", ".github/workflows/rust.yml" ]
+    paths: [ "rust/**", "dashboard/**", "package.json", ".github/workflows/rust.yml" ]
   pull_request:
     branches: [ "main" ]
-    paths: [ "rust/**", "package.json", ".github/workflows/rust.yml" ]
+    paths: [ "rust/**", "dashboard/**", "package.json", ".github/workflows/rust.yml" ]
   workflow_dispatch:
 
 permissions:

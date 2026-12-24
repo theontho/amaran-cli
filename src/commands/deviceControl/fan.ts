@@ -15,7 +15,6 @@ export function registerFan(program: Command, deps: CommandDeps) {
       .command('mode <device> <mode>')
       .description('manual=0, smart=1, max=2, off=3, high=4, medium=5, low=6, silent=7; requires advertised support')
       .option('--rpm <rpm>', 'Required for manual mode: integer 0-65535; zero requires LEDs off')
-      .option('--json', 'Output keyed BLE fan states as JSON')
   ).action(
     deps.asyncCommand(async (device: string, value: string, options: CommandOptions) => {
       const mode = parseFanMode(value);
@@ -28,7 +27,6 @@ export function registerFan(program: Command, deps: CommandDeps) {
     fan
       .command('info [device]')
       .description('Read fan mode, reported RPM, temperature and protection status; defaults to all')
-      .option('--json', 'Output keyed BLE fan states as JSON')
   ).action(
     deps.asyncCommand(async (device: string | undefined, options: CommandOptions) => {
       await fanAction(deps, options, device);
@@ -38,7 +36,6 @@ export function registerFan(program: Command, deps: CommandDeps) {
     fan
       .command('speed <device> <speed>')
       .description('Select manual mode with the requested RPM (0-65535); requires advertised manual support')
-      .option('--json', 'Output keyed BLE fan states as JSON')
   ).action(
     deps.asyncCommand(async (device: string, value: string, options: CommandOptions) => {
       const rpm = validateFanRpm('manual', value.trim() ? Number(value) : NaN);

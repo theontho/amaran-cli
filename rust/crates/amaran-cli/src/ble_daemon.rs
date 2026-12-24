@@ -19,7 +19,9 @@ use crate::circadian_scheduler::{
 };
 use crate::config::{Config, home_dir, load_config_in, save_config_in};
 use crate::dashboard_settings::{SettingsDeps, update_circadian_dashboard_settings};
-use crate::dashboard_status::{StatusDeps, get_circadian_dashboard_status};
+use crate::dashboard_status::{
+    StatusDeps, get_circadian_dashboard_status, get_circadian_schedule_table,
+};
 use crate::service::{
     LAUNCHD_LABEL, Platform, Runner, SYSTEMD_SERVICE, SYSTEMD_TIMER, SystemRunner,
 };
@@ -149,6 +151,29 @@ impl CircadianService for DaemonCircadian {
             .map_err(BleError::msg)
     }
 
+    async fn schedule_table(
+        &self,
+        query: &std::collections::BTreeMap<String, String>,
+    ) -> BleResult<Value> {
+        let scheduler = self.scheduler.clone();
+        let daemon_state = move || scheduler.state();
+        let load = loader(self.config_dir.clone());
+        let deps = StatusDeps {
+            home: home_dir(),
+            now: Timestamp::now(),
+            tz: local_tz(),
+            platform: Platform::current(),
+            load_config: &load,
+            is_service_loaded: &launchd_loaded,
+            is_systemd_timer_active: &systemd_timer_active,
+            read_systemd_log: &systemd_log,
+            daemon_circadian: Some(&daemon_state),
+        };
+        get_circadian_schedule_table(&deps, self.calc.as_ref(), query)
+            .await
+            .map_err(BleError::msg)
+    }
+
     async fn update_settings(&self, body: Args) -> BleResult<Value> {
         let _settings = self
             .settings_lock
@@ -251,9 +276,20 @@ pub async fn serve(port: u16, debug: bool, dashboard_dir: Option<PathBuf>) -> an
             }
         })
     });
+    let api_key = std::env::var("AMARAN_BLE_API_KEY")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            crate::config::load_config()
+                .ok()
+                .flatten()
+                .and_then(|cfg| cfg.ble_api_key)
+                .filter(|value| !value.is_empty())
+        });
     let options = DaemonOptions {
         port,
         debug,
+        api_key,
         dashboard_dir,
         circadian: Some(circadian_factory()),
         ..DaemonOptions::default()

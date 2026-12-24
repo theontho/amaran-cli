@@ -236,6 +236,18 @@ async fn run_command(command: Command) -> Result<()> {
         Command::Ble { command } => ble::run(command).await,
         Command::Cct(args) => device::cct(args).await,
         Command::Color(args) => device::color(args).await,
+        Command::Completions { shell } => {
+            use std::io::Write as _;
+            let mut cmd = crate::cli::command();
+            let mut buf = Vec::new();
+            clap_complete::generate(shell, &mut cmd, "amaran-cli", &mut buf);
+            if let Err(err) = std::io::stdout().write_all(&buf)
+                && err.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return Err(err.into());
+            }
+            Ok(())
+        }
         Command::Config(args) => config::run(args),
         Command::Desktop { command } => desktop::run(command).await,
         Command::Effect { command } => effect::run(command).await,

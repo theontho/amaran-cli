@@ -1,34 +1,16 @@
-# Amaran WebSocket API - Missing Functionality
+# Amaran Desktop WebSocket API — Remaining Gaps
 
-This document outlines the missing functionality in our WebSocket API implementation compared to the official OpenAPI spec. https://tools.sidus.link/openapi/docs/protocol 
+This document tracks remaining gaps in the **Amaran Desktop WebSocket backend** (`--backend desktop`) compared to the official OpenAPI spec (https://tools.sidus.link/openapi/docs/protocol).
 
-Written by AI
+> **Note:** The default **direct Bluetooth Mesh daemon** (`--backend ble`) already implements verified state readback, bounded retries, command batching, real-time SSE (`/events`), per-fixture presets/scenes/quickshots, and native effects.
 
-## Implementation Notes
+## Desktop WebSocket Backend Notes
 
-4. **Error Handling**:
-   - [/] Implement proper error codes and messages (Partially complete)
-   - [ ] Add retry logic for failed commands
-   - [x] Add timeout handling for commands (Implemented in `disconnect` and utility functions)
+1. **Error Handling**:
+   - [x] Timeout handling for commands
+   - [/] Error code mapping and user-facing messages
+   - [ ] Automatic retry logic for transient Desktop WebSocket failures
 
-## Known Limitations
-
-1. The current implementation assumes all lights support all commands. Some commands may not be available on all devices.
-2. Error handling could be more robust, especially for network-related issues.
-3. Some commands may require additional parameters that aren't currently exposed in the API.
-
-## Future Enhancements
-
-1. **Event System**:
-   - [ ] Implement event listeners for device state changes
-   - [ ] Add support for real-time updates
-
-2. **Advanced Controls**:
-   - [ ] Add support for color palettes
-   - [ ] Implement color temperature presets
-   - [ ] Add support for custom effects
-
-3. **Performance**:
-   - [ ] Implement command batching for multiple operations
-   - [ ] Add request/response correlation for better debugging
-   - [ ] Implement connection pooling for multiple devices
+2. **Known Desktop Limitations**:
+   - Some Desktop commands are not supported on all fixture models or Desktop app versions.
+   - Desktop does not push unsolicited fixture state change events over its local WebSocket API.

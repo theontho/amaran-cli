@@ -304,15 +304,10 @@ fn auto_cct_rejects_bad_input_before_contacting_the_daemon() {
     }
     assert!(daemon.requests().is_empty());
 
-    // No offline IP database in the Rust port: point the user at the config.
-    let run = auto_cct(&cli, &["--ip", "8.8.8.8"]);
+    // Loopback IPs cannot be geolocated and should point the user at manual coordinates.
+    let run = auto_cct(&cli, &["--ip", "127.0.0.1"]);
     assert_eq!(run.status, 1);
-    assert!(
-        run.stderr
-            .contains("amaran-cli config --lat <lat> --lon <lon>"),
-        "{}",
-        run.stderr
-    );
+    assert!(run.stderr.contains("Use --lat and --lon"), "{}", run.stderr);
 }
 
 #[test]

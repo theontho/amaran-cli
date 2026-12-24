@@ -16,6 +16,7 @@ export function registerList(program: Command, deps: CommandDeps) {
     .option('-u, --url <url>', 'Backend URL (BLE HTTP or Desktop WebSocket)')
     .option('-c, --client-id <id>', 'Client ID')
     .option('-d, --debug', 'Enable debug mode')
+    .option('--json', 'Print machine-readable JSON output')
     .action(asyncCommand(handleList(deps)));
 }
 
@@ -27,6 +28,11 @@ function handleList(deps: CommandDeps) {
     try {
       const devices = getLightDevices(controller.getDevices());
 
+      if (options.json) {
+        console.log(JSON.stringify(devices, null, 2));
+        return;
+      }
+
       if (devices.length === 0) {
         console.log(chalk.yellow('No light devices found'));
         return;
@@ -35,7 +41,10 @@ function handleList(deps: CommandDeps) {
       console.log(chalk.blue('Available lights:'));
       devices.forEach((device, index: number) => {
         const displayName = device.device_name || device.name || device.id || device.node_id || 'Unknown';
-        console.log(`${index + 1}. ${chalk.green(displayName)} (${chalk.gray(device.node_id || device.id || '?')})`);
+        const tag = device.disconnected === true ? ` ${chalk.yellow('[disconnected]')}` : '';
+        console.log(
+          `${index + 1}. ${chalk.green(displayName)} (${chalk.gray(device.node_id || device.id || '?')})${tag}`
+        );
         if (device.device_type) {
           console.log(`   Type: ${device.device_type}`);
         }

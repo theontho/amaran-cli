@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { loadConfig, saveConfig } from '../config.js';
 import { updateCircadianDashboardSettings } from '../daylightSimulation/dashboardSettings.js';
-import { getCircadianDashboardStatus } from '../daylightSimulation/dashboardStatus.js';
+import { getCircadianDashboardStatus, getCircadianScheduleTable } from '../daylightSimulation/dashboardStatus.js';
 import { CircadianScheduler } from './circadianScheduler.js';
 import { VerifiedController } from './controller.js';
 import { MeshCrypto } from './crypto.js';
@@ -32,16 +32,20 @@ export async function serveBle(port = 2708, debug = false, dashboardDir?: string
   const server = createBleServer(controller, library, {
     monitor: true,
     dashboardDir,
+    apiKey: process.env.AMARAN_BLE_API_KEY || appConfig?.bleApiKey,
     persistMesh: (value) => atomicJson(path.join(meshDirectory(), 'mesh.json'), value),
     dashboard,
     luxCalibration: appConfig?.maxLux,
     luxByModel: appConfig?.maxLuxByModel,
+    luxByLight: appConfig?.maxLuxByLight,
+    modifierByLight: appConfig?.modifierByLight,
     circadianStatus: async () => {
       if (circadianCache && circadianCache.expiresAt > Date.now()) return circadianCache.value;
       const value = await getCircadianDashboardStatus(circadianStatusDeps);
       circadianCache = { expiresAt: Date.now() + 30_000, value };
       return value;
     },
+    circadianTable: async (params) => getCircadianScheduleTable(params, { loadConfig }),
     updateCircadianSettings: async (value) => {
       await updateCircadianDashboardSettings(value, {
         loadConfig,

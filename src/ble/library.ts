@@ -58,6 +58,7 @@ const Schema = z.object({
   steady: z.record(SavedStateSchema),
   overrides: z.record(z.number().int().nonnegative()).default({}),
   automaticOff: z.record(z.boolean()).default({}),
+  disconnected: z.record(z.boolean()).default({}),
 });
 export type LibraryCollection = 'scenes' | 'presets' | 'quickshots';
 export type LibraryEntry = z.infer<typeof Entry>;
@@ -72,6 +73,8 @@ export interface SteadyHistory {
   setOverride?(key: string, until: number): void;
   getAutomaticOff?(key: string): boolean;
   setAutomaticOff?(key: string, off: boolean): void;
+  isDisconnected?(key: string): boolean;
+  setDisconnected?(key: string, disconnected: boolean): void;
 }
 
 export class LocalLibrary implements SteadyHistory {
@@ -84,6 +87,7 @@ export class LocalLibrary implements SteadyHistory {
     steady: {},
     overrides: {},
     automaticOff: {},
+    disconnected: {},
   };
   private readonly filename?: string;
   constructor(directory?: string) {
@@ -223,5 +227,19 @@ export class LocalLibrary implements SteadyHistory {
     if (off) automaticOff[key] = true;
     else delete automaticOff[key];
     this.commit({ ...this.data, automaticOff });
+  }
+  isDisconnected(key: string): boolean {
+    return this.data.disconnected[key] === true;
+  }
+  setDisconnected(key: string, disconnected: boolean): void {
+    const next = { ...this.data.disconnected };
+    if (disconnected) next[key] = true;
+    else delete next[key];
+    this.commit({ ...this.data, disconnected: next });
+  }
+  disconnectedKeys(): string[] {
+    return Object.entries(this.data.disconnected)
+      .filter(([, disconnected]) => disconnected)
+      .map(([key]) => key);
   }
 }

@@ -1,17 +1,29 @@
 pre-commit:
   commands:
     biome-fix:
-      glob: '*'
+      glob: '*.{js,mjs,cjs,ts,mts,cts,json,css}'
       run: npm run check:fix && git add {staged_files}
     biome-check:
-      glob: '*'
+      glob: '*.{js,mjs,cjs,ts,mts,cts,json,css}'
       run: npm run check
     deprecations:
-      glob: '*'
+      glob: '*.{ts,mts,cts}'
       run: npm run lint:deprecations
+    dashboard-sync:
+      glob: '{dashboard/**,rust/crates/amaran-ble/dashboard/**}'
+      run: diff -rq dashboard rust/crates/amaran-ble/dashboard
+    rust-fmt:
+      glob: 'rust/**/*.rs'
+      run: cargo fmt --manifest-path rust/Cargo.toml --all --check
 
 pre-push:
   commands:
     verify:
       glob: '*'
       run: npm run verify
+    dashboard-sync:
+      glob: '{dashboard/**,rust/crates/amaran-ble/dashboard/**}'
+      run: diff -rq dashboard rust/crates/amaran-ble/dashboard
+    rust-check:
+      glob: '{rust/**,dashboard/**}'
+      run: cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings && cargo test --manifest-path rust/Cargo.toml --workspace

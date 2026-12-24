@@ -4,9 +4,12 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { Config } from '../config.js';
-import { CCT_DEFAULTS, DEFAULT_CURVE } from './constants.js';
+import { CCT_DEFAULTS, CURVE_METADATA, DEFAULT_CURVE, SPECIAL_TIME_CONFIG } from './constants.js';
 import { calculateCurrentCCT } from './currentCct.js';
 import { type DaemonCircadianState, daemonCircadianSettings } from './daemonCircadianSettings.js';
+import { formatLocation } from './privacyUtil.js';
+import { ScheduleMaker } from './scheduleMaker.js';
+import { CurveType } from './types.js';
 
 const execFileAsync = promisify(execFile);
 const SERVICE_LABEL = 'com.hmmfn.amaran.circadian-service';
@@ -389,4 +392,235 @@ function localDate(date: Date): string {
   const month = String(date.getMonth() + 1).padStart(2, '0');
   const day = String(date.getDate()).padStart(2, '0');
   return `${year}-${month}-${day}`;
+}
+
+export interface CircadianTableSunTime {
+  key: string;
+  code: string;
+  label: string;
+  category: 'night' | 'twilight' | 'sunrise' | 'noon' | 'sunset' | 'other';
+  time: string;
+}
+
+export interface CircadianTableCurve {
+  id: string;
+  shortName: string;
+  label: string;
+}
+
+export interface CircadianTableRow {
+  time: string;
+  isSpecial: boolean;
+  eventKey?: string;
+  eventCode?: string;
+  eventLabel?: string;
+  eventCategory?: string;
+  values: Record<string, { cct: number; intensity: number; appliedIntensity: number; lightOutput?: number }>;
+}
+
+export interface CircadianScheduleTable {
+  date: string;
+  timeZone: string;
+  location: { label: string; source: string };
+  intervalMinutes: number;
+  activeCurve: string;
+  intensityMin: number;
+  intensityLimit: number;
+  weather: {
+    active: boolean;
+    mode: 'live' | 'simulated' | 'clear';
+    cloudCover?: number;
+    precipitation?: string;
+  };
+  sunTimes: CircadianTableSunTime[];
+  curves: CircadianTableCurve[];
+  rows: CircadianTableRow[];
+}
+
+function titleCaseEvent(key: string): string {
+  return key
+    .replace(/([A-Z])/g, ' $1')
+    .replace(/^([a-z])/, (c) => c.toUpperCase())
+    .trim();
+}
+
+function eventMeta(key: string): { code: string; category: CircadianTableSunTime['category'] } {
+  const map: Record<string, { code: string; category: CircadianTableSunTime['category'] }> = {
+    nightEnd: { code: 'NE', category: 'night' },
+    nauticalDawn: { code: 'DN', category: 'twilight' },
+    dawn: { code: 'DA', category: 'twilight' },
+    sunrise: { code: 'SR', category: 'sunrise' },
+    sunriseEnd: { code: 'SE', category: 'sunrise' },
+    goldenHourEnd: { code: 'GE', category: 'sunrise' },
+    solarNoon: { code: 'SN', category: 'noon' },
+    goldenHour: { code: 'GH', category: 'sunset' },
+    sunsetStart: { code: 'SB', category: 'sunset' },
+    sunset: { code: 'SS', category: 'sunset' },
+    dusk: { code: 'DU', category: 'twilight' },
+    nauticalDusk: { code: 'ND', category: 'twilight' },
+    night: { code: 'NI', category: 'night' },
+    nadir: { code: 'NA', category: 'night' },
+  };
+  return map[key] ?? { code: '', category: 'other' };
+}
+
+export async function getCircadianScheduleTable(
+  params: URLSearchParams,
+  deps: Pick<CircadianDashboardDeps, 'loadConfig' | 'now'>
+): Promise<CircadianScheduleTable> {
+  const now = deps.now ?? new Date();
+  const config = deps.loadConfig() ?? {};
+  const activeCurve = config.defaultCurve ?? DEFAULT_CURVE;
+
+  const rawInterval = params.get('interval')?.trim();
+  const intervalMinutes = rawInterval ? Number(rawInterval) : 30;
+  if (!Number.isFinite(intervalMinutes) || intervalMinutes < 1 || intervalMinutes > 180) {
+    throw new Error('interval must be between 1 and 180 minutes');
+  }
+
+  const dateParam = params.get('date')?.trim() || undefined;
+  if (dateParam && !/^\d{4}-\d{2}-\d{2}$/.test(dateParam)) {
+    throw new Error('date must use YYYY-MM-DD format');
+  }
+
+  const curvesParam = params.get('curves')?.trim() || 'all';
+  const explicitCloud = params.get('cloudCover')?.trim() || undefined;
+  const explicitPrecip = params.get('precipitation')?.trim() || undefined;
+  const weatherFlag = params.get('weather')?.trim().toLowerCase();
+
+  let cloudCover: number | undefined;
+  let precipitation: string | undefined;
+  let weatherMode: 'live' | 'simulated' | 'clear' = 'clear';
+
+  if (explicitCloud !== undefined || explicitPrecip !== undefined) {
+    weatherMode = 'simulated';
+    if (explicitCloud !== undefined) {
+      const parsed = Number(explicitCloud.replace(/%$/, ''));
+      if (!Number.isFinite(parsed)) throw new Error('cloudCover must be a number between 0 and 1 (or 0-100%)');
+      cloudCover = Math.max(0, Math.min(1, explicitCloud.endsWith('%') || parsed > 1 ? parsed / 100 : parsed));
+    }
+    if (explicitPrecip !== undefined) {
+      const norm = explicitPrecip.toLowerCase();
+      if (!['none', 'drizzle', 'rain', 'snow'].includes(norm)) {
+        throw new Error('precipitation must be none, drizzle, rain, or snow');
+      }
+      precipitation = norm;
+    }
+  } else {
+    const wantLive =
+      weatherFlag === '0' || weatherFlag === 'false'
+        ? false
+        : weatherFlag === '1' || weatherFlag === 'true'
+          ? true
+          : config.weather === true;
+    if (wantLive) {
+      try {
+        const current = await calculateCurrentCCT(
+          { time: now, curve: activeCurve, weather: true },
+          { loadConfig: () => config }
+        );
+        if (current.weatherOptions) {
+          weatherMode = 'live';
+          cloudCover = current.weatherOptions.cloudCover;
+          precipitation = current.weatherOptions.precipitation;
+        }
+      } catch {
+        // Keep clear sky if live weather is unavailable.
+      }
+    }
+  }
+
+  const uncappedConfig: Config = { ...config, intensityMax: 100 };
+  const maker = new ScheduleMaker({ loadConfig: () => uncappedConfig });
+  const schedule = await maker.makeSchedule({
+    date: dateParam,
+    intervalMinutes,
+    curves: curvesParam,
+    includeSpecialTimes: true,
+    cloudCover,
+    precipitation,
+  });
+
+  const intensityMin = config.intensityMin ?? CCT_DEFAULTS.intensityMinPct;
+  const intensityLimit = config.intensityMax ?? CCT_DEFAULTS.intensityMaxPct;
+
+  const sunTimes: CircadianTableSunTime[] = [...SPECIAL_TIME_CONFIG.map((c) => c.key), 'nadir']
+    .map((key) => {
+      const t = schedule.times[key as keyof typeof schedule.times];
+      if (!t || Number.isNaN(t.getTime())) return undefined;
+      const meta = eventMeta(key);
+      return {
+        key,
+        code: meta.code,
+        label: titleCaseEvent(key),
+        category: meta.category,
+        time: t.toISOString(),
+      };
+    })
+    .filter((item): item is CircadianTableSunTime => item !== undefined)
+    .sort((a, b) => Date.parse(a.time) - Date.parse(b.time));
+
+  const curves: CircadianTableCurve[] = schedule.curves.map((curveKey) => {
+    const id = CurveType[curveKey as keyof typeof CurveType] ?? curveKey.toLowerCase().replaceAll('_', '-');
+    const meta = CURVE_METADATA[curveKey as keyof typeof CURVE_METADATA];
+    return {
+      id,
+      shortName: meta?.shortName ?? curveKey,
+      label: meta?.fullName ?? id,
+    };
+  });
+
+  const rows: CircadianTableRow[] = schedule.points.map((point) => {
+    const values: CircadianTableRow['values'] = {};
+    for (const curveKey of schedule.curves) {
+      const val = point.values.get(curveKey);
+      if (!val) continue;
+      const id = CurveType[curveKey as keyof typeof CurveType] ?? curveKey.toLowerCase().replaceAll('_', '-');
+      const naturalPct = Math.round((val.intensity / 10) * 10) / 10;
+      const appliedPct = Math.round(Math.max(intensityMin, Math.min(intensityLimit, naturalPct)) * 10) / 10;
+      values[id] = {
+        cct: Math.round(val.cct),
+        intensity: naturalPct,
+        appliedIntensity: appliedPct,
+        ...(val.lightOutput !== undefined ? { lightOutput: Math.round(val.lightOutput) } : {}),
+      };
+    }
+    const eventKey = point.eventName;
+    const meta = eventKey ? eventMeta(eventKey) : undefined;
+    return {
+      time: point.time.toISOString(),
+      isSpecial: point.isSpecial,
+      ...(eventKey
+        ? {
+            eventKey,
+            eventCode: meta?.code ?? '',
+            eventLabel: titleCaseEvent(eventKey),
+            eventCategory: meta?.category ?? 'other',
+          }
+        : {}),
+      values,
+    };
+  });
+
+  return {
+    date: dateParam ?? localDate(schedule.date),
+    timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    location: {
+      label: formatLocation(schedule.lat, schedule.lon, schedule.source, false),
+      source: schedule.source,
+    },
+    intervalMinutes,
+    activeCurve,
+    intensityMin,
+    intensityLimit,
+    weather: {
+      active: weatherMode !== 'clear',
+      mode: weatherMode,
+      ...(cloudCover !== undefined ? { cloudCover } : {}),
+      ...(precipitation !== undefined ? { precipitation } : {}),
+    },
+    sunTimes,
+    curves,
+    rows,
+  };
 }

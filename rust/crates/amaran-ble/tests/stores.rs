@@ -330,11 +330,20 @@ fn library_persists_steady_states_overrides_and_automatic_off_markers() {
     let library = LocalLibrary::open(dir.path()).unwrap();
     library.set_override("desk", 1234).unwrap();
     library.set_automatic_off("back", true).unwrap();
+    library.set_disconnected("desk", true).unwrap();
     library.save_steady("desk", &initial_state()).unwrap();
     let reopened = LocalLibrary::open(dir.path()).unwrap();
     assert_eq!(reopened.get_override("desk"), Some(1234));
     assert!(reopened.get_automatic_off("back"));
+    assert!(reopened.is_disconnected("desk"));
+    assert!(!reopened.is_disconnected("back"));
+    assert_eq!(reopened.disconnected_keys(), vec!["desk"]);
     assert_eq!(reopened.get_steady("desk").unwrap().cct, Some(3200));
+
+    reopened.set_disconnected("desk", false).unwrap();
+    let reopened_again = LocalLibrary::open(dir.path()).unwrap();
+    assert!(!reopened_again.is_disconnected("desk"));
+    assert!(reopened_again.disconnected_keys().is_empty());
 }
 
 /// The TypeScript native-group fake: per-fixture subscription sets.

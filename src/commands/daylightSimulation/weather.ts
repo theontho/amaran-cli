@@ -15,16 +15,24 @@ export function registerWeather(program: Command, deps: CommandDeps) {
     .option('-i, --ip <ip>', 'Override IP address for geoip lookup')
     .option('--privacy-off', 'Show full IP address and precise coordinates', false)
     .option('-d, --debug', 'Enable debug mode')
+    .option('--json', 'Print machine-readable JSON output')
     .action(asyncCommand(handleWeather(deps)));
 }
 
 function handleWeather(deps: CommandDeps) {
   const { loadConfig } = deps;
 
-  return async (options: { lat?: string; lon?: string; ip?: string; debug?: boolean; privacyOff: boolean }) => {
+  return async (options: {
+    lat?: string;
+    lon?: string;
+    ip?: string;
+    debug?: boolean;
+    privacyOff: boolean;
+    json?: boolean;
+  }) => {
     const { privacyOff } = options;
     const { getLocationFromIP } = await import('../../daylightSimulation/geoipUtil.js');
-    const { getWeatherData } = await import('../../daylightSimulation/weatherUtil.js');
+    const { getWeatherData, isOpenMeteoResponse } = await import('../../daylightSimulation/weatherUtil.js');
     const { formatLocation } = await import('../../daylightSimulation/privacyUtil.js');
 
     let lat: number | undefined;
@@ -87,11 +95,33 @@ function handleWeather(deps: CommandDeps) {
     }
 
     const weather = await getWeatherData(lat, lon, new Date(), options.debug);
-    const description = weather.description || weather.raw?.current_condition?.[0].weatherDesc?.[0]?.value;
+    const wttrCurrent =
+      weather.raw && !isOpenMeteoResponse(weather.raw) ? weather.raw.current_condition?.[0] : undefined;
+    const description = weather.description || wttrCurrent?.weatherDesc?.[0]?.value;
+    const tempC = weather.temp_C || wttrCurrent?.temp_C;
+
+    if (options.json) {
+      console.log(
+        JSON.stringify(
+          {
+            location: formatLocation(lat, lon, source, privacyOff),
+            source: weather.source,
+            description: description ?? null,
+            tempC: tempC ?? null,
+            effectiveTime: weather.effectiveTime ?? null,
+            dataTimestamp: weather.dataTimestamp ?? null,
+            cloudCover: weather.cloudCover ?? 0,
+            precipitation: weather.precipitation ?? 'none',
+          },
+          null,
+          2
+        )
+      );
+      return;
+    }
 
     console.log(chalk.blue(`Weather for ${formatLocation(lat, lon, source, privacyOff)}`));
-    if (description || weather.temp_C) {
-      const tempC = weather.temp_C || weather.raw?.current_condition?.[0].temp_C;
+    if (description || tempC) {
       console.log(chalk.gray(`  Current: ${description || 'Unknown'}, ${tempC || '?'}°C`));
     }
 
@@ -100,7 +130,9 @@ function handleWeather(deps: CommandDeps) {
 
     const sourceDesc =
       weather.source === 'api'
-        ? 'wttr.in API (Current Condition)'
+        ? weather.raw && isOpenMeteoResponse(weather.raw)
+          ? 'Open-Meteo API (Current Condition)'
+          : 'wttr.in API (Current Condition)'
         : weather.source === 'forecast'
           ? 'Hourly Forecast (Cache)'
           : 'Cache (Current Condition)';
@@ -121,7 +153,8 @@ function handleWeather(deps: CommandDeps) {
     console.log(chalk.gray(`    Precipitation: ${weather.precipitation ?? 'none'}`));
 
     if (options.debug && weather.raw) {
-      console.log(chalk.gray('  Full data:'), JSON.stringify(weather.raw.current_condition[0], null, 2));
+      const fullCurrent = isOpenMeteoResponse(weather.raw) ? weather.raw.current : weather.raw.current_condition[0];
+      console.log(chalk.gray('  Full data:'), JSON.stringify(fullCurrent, null, 2));
     }
   };
 }

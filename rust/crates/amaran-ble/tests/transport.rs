@@ -409,3 +409,74 @@ async fn unprovisioned_discovery_initializes_an_uninitialized_adapter() {
     assert_eq!(devices[0].uuid, "cd".repeat(16));
     assert!(adapter.ready.load(Ordering::SeqCst));
 }
+
+#[tokio::test(start_paused = true)]
+async fn adapter_init_timeout_does_not_call_stop_scan_or_trigger_native_reset() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct HangingAdapter {
+        stop_calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl amaran_ble::backend::BleAdapter for HangingAdapter {
+        async fn wait_powered_on(&self) -> amaran_ble::Result<()> {
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+        async fn powered_on(&self) -> bool {
+            false
+        }
+        async fn start_scan(
+            &self,
+            _service: u16,
+        ) -> amaran_ble::Result<
+            tokio::sync::mpsc::UnboundedReceiver<amaran_ble::backend::Advertisement>,
+        > {
+            unreachable!("start_scan must not run before adapter powers on")
+        }
+        async fn stop_scan(&self) -> amaran_ble::Result<()> {
+            self.stop_calls.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+        async fn peripheral(
+            &self,
+            _id: &str,
+        ) -> amaran_ble::Result<Arc<dyn amaran_ble::backend::BlePeripheral>> {
+            unreachable!()
+        }
+    }
+
+    let dir = temp_dir();
+    let cfg = config();
+    atomic_json(
+        &dir.path().join("sequence.json"),
+        &json!({ "networkId": NETWORK_ID, "source": cfg.source, "next": 128 }),
+    )
+    .unwrap();
+    let sequences = Arc::new(Mutex::new(
+        SequenceStore::open(dir.path(), NETWORK_ID, cfg.source).unwrap(),
+    ));
+    let adapter = Arc::new(HangingAdapter {
+        stop_calls: AtomicUsize::new(0),
+    });
+    let transport = MeshTransport::new(
+        Arc::new(std::sync::RwLock::new(cfg)),
+        sequences,
+        adapter.clone(),
+        false,
+    )
+    .unwrap();
+
+    for _ in 0..4 {
+        let err = transport.connect().await.unwrap_err();
+        assert!(
+            err.to_string().contains("Bluetooth adapter initialization"),
+            "expected adapter init timeout, got: {err}"
+        );
+        assert_eq!(adapter.stop_calls.load(Ordering::SeqCst), 0);
+        assert!(!transport.status().reset_required);
+        tokio::time::advance(Duration::from_secs(35)).await;
+    }
+}

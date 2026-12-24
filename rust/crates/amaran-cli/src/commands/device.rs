@@ -39,6 +39,10 @@ fn lights_or_report(controller: &Controller, suffix: &str) -> Option<Vec<Device>
 pub async fn list(args: StdOnly) -> Result<()> {
     let controller = create_controller(&args.std, None).await?;
     let devices = light_devices(controller.devices());
+    if args.std.json {
+        println!("{}", serde_json::to_string_pretty(&devices)?);
+        return Ok(());
+    }
     if devices.is_empty() {
         println!("{}", yellow("No light devices found"));
         return Ok(());
@@ -51,7 +55,18 @@ pub async fn list(args: StdOnly) -> Result<()> {
             .find(|v| truthy(*v))
             .flatten()
             .map_or_else(|| "?".to_string(), |v| to_js_string(Some(v)));
-        println!("{}. {} ({})", index + 1, green(&name(device)), gray(&id));
+        let disconnected = device.get("disconnected") == Some(&Value::Bool(true));
+        let tag = if disconnected {
+            format!(" {}", yellow("[disconnected]"))
+        } else {
+            String::new()
+        };
+        println!(
+            "{}. {} ({}){tag}",
+            index + 1,
+            green(&name(device)),
+            gray(&id)
+        );
         if truthy(device.get("device_type")) {
             println!("   Type: {}", to_js_string(device.get("device_type")));
         }
@@ -860,12 +875,12 @@ async fn fill_status(
     }
 }
 
-async fn node_status(
+async fn fetch_node_status(
     controller: &Controller,
     device: &Device,
     debug: bool,
     single: bool,
-) -> Result<()> {
+) -> Result<Map<String, Value>> {
     let id = nid(device);
     let result = controller.get_node_config(&id).await;
     let mut config = match result {
@@ -888,11 +903,19 @@ async fn node_status(
             _ => Map::new(),
         },
     };
-    if single && device.get("device_type").and_then(Value::as_str) == Some("ble-group") {
-        print_device_status(device, &config);
-        return Ok(());
+    if !(single && device.get("device_type").and_then(Value::as_str) == Some("ble-group")) {
+        fill_status(controller, &id, &mut config, single).await;
     }
-    fill_status(controller, &id, &mut config, single).await;
+    Ok(config)
+}
+
+async fn node_status(
+    controller: &Controller,
+    device: &Device,
+    debug: bool,
+    single: bool,
+) -> Result<()> {
+    let config = fetch_node_status(controller, device, debug, single).await?;
     print_device_status(device, &config);
     Ok(())
 }
@@ -900,6 +923,37 @@ async fn node_status(
 pub async fn status(args: DeviceArgs) -> Result<()> {
     let controller = create_controller(&args.std, None).await?;
     let result = async {
+        if args.std.json {
+            match select_target(controller.devices(), args.device.as_deref()) {
+                Target::One(device) => {
+                    let config = fetch_node_status(&controller, &device, false, true).await?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "device": device,
+                            "status": config,
+                        }))?
+                    );
+                }
+                Target::All => {
+                    let lights = light_devices(controller.devices());
+                    let mut out = Vec::new();
+                    for device in lights.iter().filter(|d| truthy(d.get("node_id"))) {
+                        if device.get("disconnected") == Some(&Value::Bool(true)) {
+                            out.push(json!({
+                                "device": device,
+                                "status": { "disconnected": true },
+                            }));
+                            continue;
+                        }
+                        let config = fetch_node_status(&controller, device, false, false).await?;
+                        out.push(json!({ "device": device, "status": config }));
+                    }
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                }
+            }
+            return Ok(());
+        }
         match select_target(controller.devices(), args.device.as_deref()) {
             Target::One(device) => node_status(&controller, &device, args.std.debug, true).await?,
             Target::All => {
@@ -909,6 +963,15 @@ pub async fn status(args: DeviceArgs) -> Result<()> {
                         bold(&format!("Fetching status for {} light(s)...", lights.len()))
                     );
                     for device in lights.iter().filter(|d| truthy(d.get("node_id"))) {
+                        if device.get("disconnected") == Some(&Value::Bool(true)) {
+                            println!(
+                                "{}",
+                                blue(&format!("Status for {} ({}):", name(device), nid(device)))
+                            );
+                            println!("  State: {}", yellow("Disconnected (away)"));
+                            println!();
+                            continue;
+                        }
                         node_status(&controller, device, args.std.debug, false).await?;
                         println!();
                     }
@@ -1043,6 +1106,31 @@ async fn print_info(controller: &Controller, device: &Device, trailing_newline: 
 pub async fn info(args: DeviceArgs) -> Result<()> {
     let controller = create_controller(&args.std, None).await?;
     let result = async {
+        if args.std.json {
+            match select_target(controller.devices(), args.device.as_deref()) {
+                Target::One(device) => {
+                    let id = to_js_string(device.get("node_id"));
+                    let data = ok(controller.get_node_config(&id).await)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "device": device,
+                            "capabilities": data,
+                        }))?
+                    );
+                }
+                Target::All => {
+                    let mut out = Vec::new();
+                    for device in controller.devices().to_vec() {
+                        let id = to_js_string(device.get("node_id"));
+                        let data = controller.get_node_config(&id).await.ok().flatten();
+                        out.push(json!({ "device": device, "capabilities": data }));
+                    }
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                }
+            }
+            return Ok(());
+        }
         match select_target(controller.devices(), args.device.as_deref()) {
             Target::One(device) => print_info(&controller, &device, false).await,
             Target::All => {

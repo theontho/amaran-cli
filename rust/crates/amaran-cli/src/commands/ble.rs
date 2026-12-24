@@ -10,8 +10,8 @@ use anyhow::{Result, anyhow, bail};
 use serde_json::{Map, Value, json};
 
 use super::{
-    Target, create_ble_controller, nid, ok, parse_json_object, print_json, report, select_target,
-    set_exit_code,
+    Target, create_ble_controller, name as device_name, nid, ok, parse_json_object, print_json,
+    report, select_target, set_exit_code,
 };
 use crate::ble_http::{BleHttp, CmdResult, DEFAULT_BLE_URL, trim_trailing_slashes};
 use crate::cli::{BleCommand, MeshCommand, ProgramOpts, StdOpts};
@@ -65,6 +65,69 @@ async fn print_result(std: &StdOpts, call: impl AsyncFnOnce(&BleHttp) -> CmdResu
 pub async fn run(command: BleCommand) -> Result<()> {
     match command {
         BleCommand::Health(args) => print_result(&args.std, async |c| c.get_health().await).await,
+        BleCommand::Disconnect { device, std } => {
+            let controller = create_ble_controller(&std).await?;
+            let result = async {
+                match select_target(controller.devices(), Some(&device)) {
+                    Target::One(target) => {
+                        if target.get("device_type").and_then(Value::as_str) == Some("ble-group") {
+                            bail!("Disconnect applies to a single physical fixture, not a group");
+                        }
+                        let id = nid(&target);
+                        let data = ok(controller.disconnect_light(&id).await)?;
+                        if std.json {
+                            print_json(data.as_ref());
+                        } else {
+                            println!(
+                                "{}",
+                                crate::style::green(&format!(
+                                    "✓ {} ({id}) marked disconnected (away)",
+                                    device_name(&target)
+                                ))
+                            );
+                        }
+                        Ok(())
+                    }
+                    Target::All => bail!("Specify a single fixture to disconnect"),
+                }
+            }
+            .await;
+            report("disconnect fixture", result)
+        }
+        BleCommand::Reconnect { device, force, std } => {
+            let controller = create_ble_controller(&std).await?;
+            let result = async {
+                match select_target(controller.devices(), Some(&device)) {
+                    Target::One(target) => {
+                        if target.get("device_type").and_then(Value::as_str) == Some("ble-group") {
+                            bail!("Reconnect applies to a single physical fixture, not a group");
+                        }
+                        let id = nid(&target);
+                        let data = ok(controller.reconnect_light(&id, force).await)?;
+                        if std.json {
+                            print_json(data.as_ref());
+                        } else {
+                            let suffix = if force {
+                                "reconnected (forced; live BLE check skipped)"
+                            } else {
+                                "reconnected (verified over BLE)"
+                            };
+                            println!(
+                                "{}",
+                                crate::style::green(&format!(
+                                    "✓ {} ({id}) {suffix}",
+                                    device_name(&target)
+                                ))
+                            );
+                        }
+                        Ok(())
+                    }
+                    Target::All => bail!("Specify a single fixture to reconnect"),
+                }
+            }
+            .await;
+            report("reconnect fixture", result)
+        }
         BleCommand::Dashboard { open, std } => {
             let controller = create_ble_controller(&std).await?;
             ok(controller.get_health().await)?;
@@ -253,6 +316,7 @@ pub async fn run(command: BleCommand) -> Result<()> {
                             .iter()
                             .filter(|d| {
                                 d.get("device_type").and_then(Value::as_str) == Some("ble-light")
+                                    && d.get("disconnected") != Some(&Value::Bool(true))
                             })
                             .cloned()
                             .collect();
@@ -477,9 +541,48 @@ pub async fn run(command: BleCommand) -> Result<()> {
             print_json(data.as_ref());
             Ok(())
         }
+        BleCommand::Mqtt {
+            broker,
+            username,
+            password,
+            mqtt_client_id,
+            topic_prefix,
+            discovery_prefix,
+            poll_seconds,
+            std,
+        } => {
+            let env_nonempty = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+            let broker = broker
+                .filter(|v| !v.is_empty())
+                .or_else(|| env_nonempty("AMARAN_MQTT_BROKER"))
+                .ok_or_else(|| {
+                    anyhow!("MQTT broker address is required (--broker or AMARAN_MQTT_BROKER)")
+                })?;
+            let username = username.or_else(|| env_nonempty("AMARAN_MQTT_USERNAME"));
+            let password = password.or_else(|| env_nonempty("AMARAN_MQTT_PASSWORD"));
+            let config = load_config()?.unwrap_or_default();
+            let ble_url = std
+                .url
+                .clone()
+                .filter(|u| !u.is_empty())
+                .or(config.ble_url)
+                .unwrap_or_else(|| DEFAULT_BLE_URL.to_string());
+            crate::mqtt::run_mqtt_bridge(crate::mqtt::MqttBridgeOptions {
+                broker,
+                username,
+                password,
+                client_id: mqtt_client_id,
+                topic_prefix,
+                discovery_prefix,
+                poll_seconds,
+                ble_url,
+                ble_api_key: config.ble_api_key,
+            })
+            .await
+        }
         BleCommand::Service { action } => {
-            if !cfg!(target_os = "macos") {
-                bail!("BLE LaunchAgent management requires macOS");
+            if !cfg!(any(target_os = "macos", target_os = "linux")) {
+                bail!("BLE service management is supported on macOS (launchd) and Linux (systemd)");
             }
             let action = amaran_ble::service::ServiceAction::parse(&action)?;
             let exe = std::env::current_exe()?;

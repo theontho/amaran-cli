@@ -9,6 +9,7 @@ import {
   estimateLux,
   fullOutputLux,
   readDashboardAsset,
+  readDashboardBinaryAsset,
   simulatedCctForState,
 } from '../ble/dashboard.js';
 
@@ -18,8 +19,8 @@ const dashboardCss = readDashboardAsset('dashboard.css');
 const dashboardJs = readDashboardAsset('dashboard.js');
 const dashboardFavicon = readDashboardAsset('favicon.svg');
 
-import { DEFAULT_MAX_LUX_BY_MODEL } from '../config.js';
-import { getCircadianDashboardStatus } from '../daylightSimulation/dashboardStatus.js';
+import { ConfigSchema, DEFAULT_MAX_LUX_BY_MODEL, modifierLuxFor } from '../config.js';
+import { getCircadianDashboardStatus, getCircadianScheduleTable } from '../daylightSimulation/dashboardStatus.js';
 
 describe('DashboardStore', () => {
   const directories: string[] = [];
@@ -33,10 +34,14 @@ describe('DashboardStore', () => {
     directories.push(directory);
     const store = new DashboardStore(directory, ['desk', 'back']);
 
-    expect(store.updateSettings({ title: 'Studio', fixtureOrder: ['back'] }, ['desk', 'back'])).toMatchObject({
+    expect(
+      store.updateSettings({ title: 'Studio', fixtureOrder: ['back'], font: 'atkinson-hyperlegible' }, ['desk', 'back'])
+    ).toMatchObject({
       title: 'Studio',
       fixtureOrder: ['back', 'desk'],
+      font: 'atkinson-hyperlegible',
     });
+    expect(() => store.updateSettings({ font: 'comic-sans' }, ['desk', 'back'])).toThrow();
     store.saveStatus({
       version: 1,
       updatedAt: '2026-01-01T12:00:00.000Z',
@@ -210,14 +215,72 @@ describe('DashboardStore', () => {
     expect(dashboardJs).toContain('graph-tip-row graph-tip-kelvin');
     expect(dashboardCss).toContain('.graph-tip-capacity:before');
     expect(dashboardJs).toContain('AbortSignal.timeout(timeoutMs)');
-    expect(dashboardJs).toContain('Promise.allSettled([refreshStatus(),refreshCircadian()])');
-    expect(dashboardJs).toContain('light.capabilities.hsi_support?20000:light.capabilities.cct_max');
-    expect(dashboardJs).toContain("'Simulated '+simulated+'K'");
-    expect(dashboardJs).toContain('value<light.capabilities.cct_min||value>light.capabilities.cct_max');
+    expect(dashboardJs).toMatch(/Promise\.allSettled\(\[\s*refreshStatus\(\),\s*refreshCircadian\(\)\s*\]\)/);
+    expect(dashboardJs).toMatch(/light\.capabilities\.hsi_support\s*\?\s*20000\s*:\s*light\.capabilities\.cct_max/);
+    expect(dashboardJs).toMatch(/'Simulated '\s*\+\s*simulated\s*\+\s*'K'/);
+    expect(dashboardJs).toMatch(
+      /value\s*<\s*light\.capabilities\.cct_min\s*\|\|\s*value\s*>\s*light\.capabilities\.cct_max/
+    );
+    expect(dashboardJs).toContain("new EventSource('/events')");
+    expect(dashboardJs).toContain('/dashboard/auth');
     expect(dashboardJs).toContain('data-card-lux-target');
     expect(dashboardJs).toContain('brightnessFromLux');
     expect(dashboardJs).toContain('extendCctBelowNative');
     expect(dashboardJs).toContain('extendCctAboveNative');
+    expect(dashboardHtml).toContain('id="circadian-schedule-table"');
+    expect(dashboardHtml).toContain('id="sun-times-grid"');
+    expect(dashboardHtml).toContain('id="circadian-targets-table"');
+    expect(dashboardJs).toContain('/dashboard/circadian/table');
+    expect(dashboardJs).toContain('exportCircadianTableCsv');
+    expect(dashboardJs).toContain('data-card-disconnect');
+    expect(dashboardJs).toContain('data-card-reconnect');
+    expect(dashboardJs).toContain('data-card-force-reconnect');
+    expect(dashboardCss).toContain('.card[data-disconnected="true"]');
+    expect(dashboardHtml).toContain('id="setting-font"');
+    expect(dashboardHtml).toContain('value="atkinson-hyperlegible"');
+    expect(dashboardCss).toContain('font-family: "Atkinson Hyperlegible"');
+    expect(dashboardCss).toContain(':root[data-font="atkinson-hyperlegible"]');
+    expect(dashboardJs).toContain('applyFont');
+    expect(
+      readDashboardBinaryAsset('fonts/atkinson-hyperlegible-next-latin-400.woff2').subarray(0, 4).toString('ascii')
+    ).toBe('wOF2');
+    expect(
+      readDashboardBinaryAsset('fonts/atkinson-hyperlegible-next-latin-700.woff2').subarray(0, 4).toString('ascii')
+    ).toBe('wOF2');
+  });
+
+  it('builds a multi-curve circadian schedule table with sun times and simulated weather', async () => {
+    const table = await getCircadianScheduleTable(
+      new URLSearchParams({
+        date: '2026-06-21',
+        interval: '60',
+        curves: 'hann,cie-daylight',
+        cloudCover: '0.5',
+        precipitation: 'rain',
+      }),
+      {
+        loadConfig: () => ({
+          latitude: 37.7852,
+          longitude: -122.3874,
+          defaultCurve: 'cie-daylight',
+          intensityMin: 5,
+          intensityMax: 25,
+        }),
+      }
+    );
+
+    expect(table.date).toBe('2026-06-21');
+    expect(table.intervalMinutes).toBe(60);
+    expect(table.activeCurve).toBe('cie-daylight');
+    expect(table.intensityLimit).toBe(25);
+    expect(table.weather).toMatchObject({ active: true, mode: 'simulated', cloudCover: 0.5, precipitation: 'rain' });
+    expect(table.curves.map((c) => c.id)).toEqual(['hann', 'cie-daylight']);
+    expect(table.sunTimes.some((s) => s.code === 'SR')).toBe(true);
+    expect(table.sunTimes.some((s) => s.code === 'SN')).toBe(true);
+    expect(table.sunTimes.some((s) => s.code === 'SS')).toBe(true);
+    expect(table.rows.some((r) => r.eventCode === 'SN')).toBe(true);
+    const noon = table.rows.find((r) => r.eventCode === 'SN');
+    expect(noon?.values['cie-daylight'].appliedIntensity).toBeLessThanOrEqual(25);
   });
 
   it('saves a card cap without sending a lighting command and preserves the saved value on failure', async () => {
@@ -247,7 +310,7 @@ describe('DashboardStore', () => {
       renderCircadian: vi.fn(),
     });
     new Script(
-      dashboardJs.slice(dashboardJs.indexOf('let circadianMaxSaves='), dashboardJs.indexOf('function renderConnection'))
+      dashboardJs.slice(dashboardJs.indexOf('let circadianMaxSaves'), dashboardJs.indexOf('function renderConnection'))
     ).runInContext(context);
     const render = () => new Script('renderCircadianMaxControls()').runInContext(context);
     render();
@@ -484,15 +547,25 @@ describe('DashboardStore', () => {
               makeNode('input', { 'data-card-circadian-follow': '' }),
               makeNode('span', { 'data-card-circadian-label': '' })
             );
+            const metrics = makeNode('p', { 'data-card-metrics': '' });
+            metrics.append(makeNode('strong', { 'data-card-lux': '' }), makeNode('span', { 'data-card-fan': '' }));
+            const away = makeNode('div', { 'data-card-away': '' });
+            away.append(
+              makeNode('button', { 'data-card-reconnect': '' }),
+              makeNode('button', { 'data-card-force-reconnect': '' })
+            );
+            const footer = makeNode('div', { 'data-card-footer': '' });
+            footer.append(makeNode('button', { 'data-card-disconnect': '' }));
             node.children = [
               makeNode('h3', { 'data-card-name': '' }),
               makeNode('p', { 'data-card-meta': '' }),
               makeNode('button', { 'data-card-power': '' }),
               makeNode('p', { 'data-card-summary': '' }),
-              makeNode('strong', { 'data-card-lux': '' }),
-              makeNode('span', { 'data-card-fan': '' }),
+              metrics,
               circadianWrap,
               controls,
+              away,
+              footer,
             ];
           },
         });
@@ -903,5 +976,17 @@ describe('built-in lux photometrics', () => {
     expect(fullOutputLux(DEFAULT_MAX_LUX_BY_MODEL['200x-s'], 5600)).toBe(6400);
     expect(fullOutputLux(DEFAULT_MAX_LUX_BY_MODEL['150c'], 7500)).toBe(5600);
     expect(fullOutputLux(DEFAULT_MAX_LUX_BY_MODEL['200x'], 2700)).toBe(4650);
+  });
+
+  it('resolves built-in modifier presets and validates per-fixture lux config', () => {
+    expect(fullOutputLux(modifierLuxFor('ray-120c', 'octa-dome-30'), 5600)).toBe(2378);
+    expect(fullOutputLux(modifierLuxFor('200x-s', 'hyper-reflector'), 5600)).toBe(45400);
+    expect(fullOutputLux(modifierLuxFor('150c', 'bare'), 5600)).toBe(5300);
+    const parsed = ConfigSchema.parse({
+      maxLuxByLight: { desk: { '2700': 5000, '5600': 7000 } },
+      modifierByLight: { ray: 'octa-dome-30' },
+    });
+    expect(parsed.maxLuxByLight?.desk).toEqual({ '2700': 5000, '5600': 7000 });
+    expect(parsed.modifierByLight?.ray).toBe('octa-dome-30');
   });
 });

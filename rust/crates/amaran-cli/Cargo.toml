@@ -33,7 +33,9 @@ log = "0.4"
 png = "0.17"
 plotters = { version = "0.3.7", default-features = false, features = ["bitmap_backend", "ab_glyph", "line_series"] }
 clap = { version = "4.5", features = ["derive"] }
+clap_complete = "4.6"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rumqttc = { version = "0.25", default-features = false, features = ["use-rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

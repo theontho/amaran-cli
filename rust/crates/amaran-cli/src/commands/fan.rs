@@ -20,7 +20,6 @@ pub async fn run(command: FanCommand) -> Result<()> {
             device,
             mode,
             rpm,
-            json,
             std,
         } => {
             let mode = parse_fan_mode(&Value::String(mode)).map_err(|e| anyhow!(e))?;
@@ -30,17 +29,12 @@ pub async fn run(command: FanCommand) -> Result<()> {
                 Some(_) => RpmInput::Text,
             };
             let rpm = validate_fan_rpm(mode, input).map_err(|e| anyhow!(e))?;
-            fan_action(&std, json, Some(&device), Some(mode), rpm).await
+            fan_action(&std, std.json, Some(&device), Some(mode), rpm).await
         }
-        FanCommand::Info { device, json, std } => {
-            fan_action(&std, json, device.as_deref(), None, None).await
+        FanCommand::Info { device, std } => {
+            fan_action(&std, std.json, device.as_deref(), None, None).await
         }
-        FanCommand::Speed {
-            device,
-            speed,
-            json,
-            std,
-        } => {
+        FanCommand::Speed { device, speed, std } => {
             let value = if speed.trim().is_empty() {
                 f64::NAN
             } else {
@@ -48,7 +42,7 @@ pub async fn run(command: FanCommand) -> Result<()> {
             };
             let rpm =
                 validate_fan_rpm("manual", RpmInput::Number(value)).map_err(|e| anyhow!(e))?;
-            fan_action(&std, json, Some(&device), Some("manual"), rpm).await
+            fan_action(&std, std.json, Some(&device), Some("manual"), rpm).await
         }
     }
 }

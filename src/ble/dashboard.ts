@@ -10,6 +10,9 @@ import { SavedStateSchema } from './library.js';
 import { atomicJson } from './storage.js';
 import type { FixtureState } from './telink.js';
 
+export const DashboardFontSchema = z.enum(['system', 'atkinson-hyperlegible']);
+export type DashboardFont = z.infer<typeof DashboardFontSchema>;
+
 export const DashboardSettingsSchema = z
   .object({
     version: z.literal(1),
@@ -18,6 +21,7 @@ export const DashboardSettingsSchema = z
     defaultTransitionSeconds: z.number().min(0.5).max(20),
     fixtureOrder: z.array(z.string()).max(128),
     fixtureLabels: z.record(z.string().trim().min(1).max(80)),
+    font: DashboardFontSchema.default('system'),
     maxBrightness: z.number().min(0).max(100).optional(),
   })
   .strict()
@@ -82,6 +86,7 @@ const defaults = (keys: string[]): DashboardSettings => ({
   defaultTransitionSeconds: 2,
   fixtureOrder: keys,
   fixtureLabels: {},
+  font: 'system',
 });
 
 export class DashboardStore {
@@ -150,6 +155,9 @@ export class DashboardStore {
 export const DASHBOARD_DIR_ENV = 'AMARAN_DASHBOARD_DIR';
 
 export type DashboardAsset = 'dashboard.html' | 'dashboard.css' | 'dashboard.js' | 'favicon.svg';
+export type DashboardBinaryAsset =
+  | 'fonts/atkinson-hyperlegible-next-latin-400.woff2'
+  | 'fonts/atkinson-hyperlegible-next-latin-700.woff2';
 
 const PACKAGE_DASHBOARD_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../dashboard');
 
@@ -166,4 +174,13 @@ export function readDashboardAsset(name: DashboardAsset, overrideDir?: string): 
     throw new Error(`Dashboard asset ${name} not found in ${dir} (set --dashboard-dir or ${DASHBOARD_DIR_ENV})`);
   }
   return readFileSync(file, 'utf8');
+}
+
+export function readDashboardBinaryAsset(name: DashboardBinaryAsset, overrideDir?: string): Buffer {
+  const dir = resolveDashboardDir(overrideDir);
+  const file = path.join(dir, name);
+  if (!existsSync(file)) {
+    throw new Error(`Dashboard asset ${name} not found in ${dir} (set --dashboard-dir or ${DASHBOARD_DIR_ENV})`);
+  }
+  return readFileSync(file);
 }

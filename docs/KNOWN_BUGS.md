@@ -1,27 +1,26 @@
-### Some commands listed in the API spec are not implemented in the amaran desktop app
+# Known Bugs & Backend Caveats
 
-In my local install, the get_hsi command returns an unknown command error, which I think is an amaran bug.   set_hsi works although with my Amaran 150C.  I had issues get_protocol_versions I think too.
+### Amaran Desktop backend (`--backend desktop`)
 
-### Untested commands
+Some commands listed in the vendor WebSocket API spec are not implemented or behave inconsistently in Amaran Desktop:
 
-I haven't gotten to properly testing / using these commands, so they probably have problems:
+- `get_hsi` returns an unknown command error on tested Desktop versions (even though `set_hsi` works on the 150c).
+- `get_protocol_versions` has returned errors on some Desktop versions.
+- `desktop firmware update` is Desktop-only and has not been hardware-validated; no update-availability check is exposed.
+- On the Desktop backend, the following commands have had limited live hardware testing (all of these are independently verified on the default direct-BLE backend):
+  - `fan` (direct BLE Smart/Medium control and telemetry are verified — see [cooling safety](DIRECT_BLE.md#cooling-safety))
+  - `group`
+  - `color` (Desktop expects vendor color names; direct BLE converts named/hex colors to HSI)
+  - `preset`
+  - `quickshot`
+  - `scene`
+  - `toggle`
 
-- fan (desktop backend; direct BLE Smart/Medium control and telemetry are verified - see [cooling safety](DIRECT_BLE.md#cooling-safety))
-- firmware (`desktop firmware update` is Desktop-only and has not been hardware-validated; no update-availability check is exposed)
-- group
-- color (these are named colors, not random rgb in actuallity in the amaran desktop app, need a way to query the list of names)
-- rgb (unimplemented or improperly named color in the cli)
-- preset
-- quickshot
-- scene
-- preset
-- toggle
+### RGB & advanced features
 
-### RGB & advanced features not tested 
+None of the tested fixtures advertise native RGB/XY or advanced HSI CCT/G/M modes, so those paths are not hardware-validated.
 
-I don't have an RGB capable light to test this command.
-
-```
+```text
 Capabilities for 150c back (AAAA-BBBBB):
 
 Lighting Support:
@@ -36,19 +35,6 @@ Advanced Features:
   GM v2 Support:      No
 ```
 
-### On off state bug?
-```
-npm run dev -- auto-cct                                              
+### Desktop on/off state desync
 
-> amaran-light-cli@1.2.0 dev
-> tsx src/cli.ts auto-cct
-
-Setting CCT to 2099K at 12.9% for active lights
-  Location: AAA
-  Time: 2025-12-14T01:15:40.874Z
-  Curve: hann
-All discovered lights are off; nothing to update.
-  Skipped 3 light(s) to avoid turning them on.
-```
-
-One light was on, but it detected all 3 as off.  I turned off all of them, then I ran simulate-schedule on one, which left it on.  Probably something about the previous off command?
+On the Desktop backend, after running `off` followed by `schedule simulate`, Amaran Desktop occasionally reported lights as off while one fixture was still on. Use the direct BLE backend (default) for authenticated state readback directly from the fixtures.

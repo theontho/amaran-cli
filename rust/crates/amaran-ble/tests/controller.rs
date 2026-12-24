@@ -1545,3 +1545,81 @@ async fn snapshot_drops_gm_for_fixtures_without_tint_and_refuses_manual_fan_setp
         "cannot infer a manual fan setpoint",
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn disconnect_and_reconnect_persists_skips_ble_and_verifies_return() {
+    let dir = temp_dir();
+    let library = Arc::new(LocalLibrary::open(dir.path()).unwrap());
+    let link = FakeLink::new(&config());
+    awake(&link, 6);
+    awake(&link, 10);
+    let control = controller(&link, Some(library.clone()));
+
+    let disconnected = control.disconnect_light("desk").unwrap();
+    assert!(disconnected.disconnected);
+    assert!(control.is_disconnected("desk"));
+    assert_eq!(control.connected_light_keys(), vec!["back"]);
+    assert_eq!(control.disconnected_light_keys(), vec!["desk"]);
+
+    // Persists across restart.
+    let restarted = controller(
+        &link,
+        Some(Arc::new(LocalLibrary::open(dir.path()).unwrap())),
+    );
+    assert!(restarted.is_disconnected("desk"));
+
+    // Automatic CCT skips disconnected fixture with zero BLE reads/sends.
+    let reads_before = link.state_reads.load(Ordering::SeqCst);
+    let auto = restarted
+        .automatic_cct("desk", args(json!({"kelvin": 4500})), None)
+        .await
+        .unwrap();
+    assert!(auto.skipped);
+    assert_eq!(auto.reason, Some(SkipReason::Disconnected));
+    assert_eq!(link.state_reads.load(Ordering::SeqCst), reads_before);
+    assert!(link.sends.lock().unwrap().is_empty());
+
+    // Explicit single-fixture commands fail fast with reconnect guidance.
+    fails(
+        restarted.execute("desk", "on", Args::new(), None).await,
+        "marked disconnected (away)",
+    );
+    fails(
+        restarted.fan("desk", None, None, None).await,
+        "marked disconnected (away)",
+    );
+    assert_eq!(link.state_reads.load(Ordering::SeqCst), reads_before);
+
+    // Default snapshot only reads connected fixtures.
+    let snap = restarted.snapshot(None, false, None).await.unwrap();
+    assert!(snap.contains_key("back"));
+    assert!(!snap.contains_key("desk"));
+
+    // Live reconnect fails when fixture does not answer and keeps it disconnected.
+    link.fail_state_reads.store(3, Ordering::SeqCst);
+    fails(
+        restarted.reconnect_light("desk", false, None).await,
+        "Could not reach 200x desk (desk) over BLE",
+    );
+    assert!(restarted.is_disconnected("desk"));
+
+    // Live reconnect succeeds once the fixture answers over BLE.
+    link.fail_state_reads.store(0, Ordering::SeqCst);
+    let reconnected = restarted
+        .reconnect_light("desk", false, None)
+        .await
+        .unwrap();
+    assert!(!reconnected.disconnected);
+    assert!(reconnected.verified);
+    assert!(reconnected.state.is_some());
+    assert!(!restarted.is_disconnected("desk"));
+
+    // Force reconnect clears disconnected state without touching BLE.
+    restarted.disconnect_light("desk").unwrap();
+    let reads_before_force = link.state_reads.load(Ordering::SeqCst);
+    let forced = restarted.reconnect_light("desk", true, None).await.unwrap();
+    assert!(!forced.disconnected);
+    assert!(!forced.verified);
+    assert!(forced.state.is_none());
+    assert_eq!(link.state_reads.load(Ordering::SeqCst), reads_before_force);
+}

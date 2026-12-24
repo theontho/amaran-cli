@@ -7,6 +7,7 @@
 //! deadline passed, 403 for cross-origin browser requests and 404 for
 //! unknown routes.
 
+use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,7 +22,7 @@ use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use indexmap::IndexMap;
 use serde_json::{Map, Value, json};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, broadcast, watch};
 
 use amaran_mesh::capabilities::{capabilities, validate_action};
 use amaran_mesh::programs::Targets;
@@ -33,7 +34,7 @@ use crate::clock::{Signal, deadline, iso_now};
 use crate::controller::{Args, MAX_OVERRIDE_MINUTES, NO_EXPIRY, NativeAction, VerifiedController};
 use crate::dashboard::{
     DashboardStatus, DashboardStore, JsNumber, LuxSettings, estimate_lux, read_dashboard_asset,
-    simulated_cct_for_state,
+    read_dashboard_binary_asset, simulated_cct_for_state,
 };
 use crate::desktop_library::plan_desktop_import;
 use crate::error::{BleError, Result};
@@ -78,12 +79,80 @@ struct MutationGuard {
     state: Arc<AppState>,
 }
 
+const SESSION_COOKIE: &str = "amaran_session";
+const SSE_KEEPALIVE_SECS: u64 = 25;
+
+#[derive(Debug, Clone)]
+struct SseEvent {
+    event: &'static str,
+    data: String,
+}
+
+impl SseEvent {
+    fn status(status: &DashboardStatus) -> Option<Self> {
+        serde_json::to_string(status).ok().map(|data| Self {
+            event: "status",
+            data,
+        })
+    }
+
+    fn changed(topic: &'static str) -> Self {
+        Self {
+            event: "changed",
+            data: json!({ "topic": topic }).to_string(),
+        }
+    }
+
+    fn frame(&self) -> String {
+        format!("event: {}\ndata: {}\n\n", self.event, self.data)
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn session_token_for(api_key: &str) -> String {
+    let salt = amaran_mesh::crypto::cmac(&[0u8; 16], b"amaran-dashboard-session-v1");
+    let mac = amaran_mesh::crypto::cmac(&salt, api_key.as_bytes());
+    let mut hex = String::with_capacity(32);
+    for byte in mac {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    for raw in headers.get_all(header::COOKIE) {
+        let Ok(text) = raw.to_str() else { continue };
+        for part in text.split(';') {
+            let Some((k, v)) = part.trim().split_once('=') else {
+                continue;
+            };
+            if k.trim() == name {
+                return Some(v.trim());
+            }
+        }
+    }
+    None
+}
+
 impl Drop for MutationGuard {
     fn drop(&mut self) {
         let mut live = self.state.live_refresh.lock().unwrap();
         live.generation = live.generation.wrapping_add(1);
         live.in_flight_mutations = live.in_flight_mutations.saturating_sub(1);
         live.last_live_at = None;
+        drop(live);
+        self.state.broadcast(SseEvent::changed("status"));
     }
 }
 
@@ -97,6 +166,8 @@ struct AppState {
     live_refresh: Arc<Mutex<LiveRefreshState>>,
     monitoring: AtomicBool,
     monitor_stop: Notify,
+    events: broadcast::Sender<SseEvent>,
+    events_stop: watch::Sender<bool>,
 }
 
 /// The HTTP API. Clone handles share state.
@@ -109,14 +180,44 @@ fn resolve_targets(
     controller: &VerifiedController,
     library: &LocalLibrary,
     targets: &Targets,
+    include_disconnected: bool,
 ) -> Result<Vec<String>> {
     match targets {
-        Targets::All(_) => Ok(controller.light_keys()),
+        Targets::All(_) => {
+            let keys = if include_disconnected {
+                controller.light_keys()
+            } else {
+                controller.connected_light_keys()
+            };
+            if !include_disconnected && keys.is_empty() && !controller.light_keys().is_empty() {
+                return Err(BleError::msg(
+                    "All fixtures are marked disconnected (away); reconnect a fixture first",
+                ));
+            }
+            Ok(keys)
+        }
         Targets::Keys(keys) => {
             let mut out: Vec<String> = Vec::new();
             for key in keys {
                 let members = if key.starts_with("group:") {
-                    library.group(key)?.members
+                    let group = library.group(key)?;
+                    if include_disconnected {
+                        group.members
+                    } else {
+                        let connected: Vec<String> = group
+                            .members
+                            .iter()
+                            .filter(|member| !controller.is_disconnected(member))
+                            .cloned()
+                            .collect();
+                        if !group.members.is_empty() && connected.is_empty() {
+                            return Err(BleError::msg(format!(
+                                "All fixtures in group {} are marked disconnected (away); reconnect a fixture first",
+                                group.name
+                            )));
+                        }
+                        connected
+                    }
                 } else {
                     vec![key.clone()]
                 };
@@ -143,7 +244,9 @@ impl BleServer {
         };
         let resolver: TargetResolver = {
             let (controller, library) = (controller.clone(), library.clone());
-            Arc::new(move |targets: &Targets| resolve_targets(&controller, &library, targets))
+            Arc::new(move |targets: &Targets| {
+                resolve_targets(&controller, &library, targets, false)
+            })
         };
         let live_refresh = Arc::new(Mutex::new(LiveRefreshState::default()));
         let on_program_mutation = {
@@ -159,6 +262,8 @@ impl BleServer {
             resolver,
             Some(on_program_mutation),
         ));
+        let (events, _) = broadcast::channel(64);
+        let (events_stop, _) = watch::channel(false);
         Ok(Self {
             state: Arc::new(AppState {
                 controller,
@@ -170,6 +275,8 @@ impl BleServer {
                 live_refresh,
                 monitoring: AtomicBool::new(false),
                 monitor_stop: Notify::new(),
+                events,
+                events_stop,
             }),
         })
     }
@@ -219,6 +326,7 @@ impl BleServer {
     pub fn stop_monitoring(&self) {
         self.state.monitoring.store(false, Ordering::SeqCst);
         self.state.monitor_stop.notify_waiters();
+        let _ = self.state.events_stop.send(true);
     }
 
     pub async fn stop_programs(&self) {
@@ -252,10 +360,14 @@ async fn refresh_once(state: &AppState) -> Result<DashboardStatus> {
     let observed_at = tokio::time::Instant::now();
     let signal = Signal::timeout(15_000);
     let controller = &state.controller;
-    let keys = controller.light_keys();
-    let (lighting, fans) = controller
-        .dashboard_snapshot(Some(keys), Some(signal))
-        .await?;
+    let keys = controller.connected_light_keys();
+    let (lighting, fans) = if keys.is_empty() {
+        (IndexMap::new(), IndexMap::new())
+    } else {
+        controller
+            .dashboard_snapshot(Some(keys), Some(signal))
+            .await?
+    };
     let config = controller.config();
     let mut simulated_cct = IndexMap::new();
     let mut estimated_lux = IndexMap::new();
@@ -268,7 +380,10 @@ async fn refresh_once(state: &AppState) -> Result<DashboardStatus> {
         simulated_cct.insert(light.key.clone(), simulated);
         let lux = state_of.and_then(|s| {
             estimate_lux(
-                state.options.lux.for_model(light.model.as_str()),
+                state
+                    .options
+                    .lux
+                    .for_fixture(&light.key, light.model.as_str()),
                 s,
                 simulated,
             )
@@ -290,10 +405,17 @@ async fn refresh_once(state: &AppState) -> Result<DashboardStatus> {
             live.last_live_at = Some(observed_at);
         }
     }
+    if let Some(event) = SseEvent::status(&saved) {
+        state.broadcast(event);
+    }
     Ok(saved)
 }
 
 fn respond(status: StatusCode, content_type: &str, body: String, cache: &str) -> Response {
+    respond_bytes(status, content_type, body.into_bytes(), cache)
+}
+
+fn respond_bytes(status: StatusCode, content_type: &str, body: Vec<u8>, cache: &str) -> Response {
     let mut response = Response::new(Body::from(body));
     *response.status_mut() = status;
     let headers = response.headers_mut();
@@ -470,6 +592,10 @@ fn fan_mode_field(body: &Args) -> Result<Option<Value>> {
 }
 
 impl AppState {
+    fn broadcast(&self, event: SseEvent) {
+        let _ = self.events.send(event);
+    }
+
     fn begin_mutation(self: &Arc<Self>) -> MutationGuard {
         let mut live = self.live_refresh.lock().unwrap();
         live.generation = live.generation.wrapping_add(1);
@@ -498,7 +624,11 @@ impl AppState {
     }
 
     fn keys(&self, targets: &Targets) -> Result<Vec<String>> {
-        resolve_targets(&self.controller, &self.library, targets)
+        resolve_targets(&self.controller, &self.library, targets, false)
+    }
+
+    fn all_keys(&self, targets: &Targets) -> Result<Vec<String>> {
+        resolve_targets(&self.controller, &self.library, targets, true)
     }
 
     async fn manual(&self, keys: &[String], action: &str, args: &Args) -> Result<()> {
@@ -587,8 +717,11 @@ impl AppState {
             "fade": true,
             "dashboard": true,
             "dashboardStatus": true,
+            "events": true,
             "circadianDashboard": circadian.is_some(),
+            "circadianTable": circadian.is_some(),
             "circadianSettings": circadian.is_some_and(|c| c.supports_settings()),
+            "deviceDisconnect": true,
             "effectAnimationSpeed": true,
             "savedTargetSelection": true,
         });
@@ -603,9 +736,14 @@ impl AppState {
                         "mac": light.mac,
                         "address": light.address,
                         "model": light.model,
+                        "disconnected": self.controller.is_disconnected(&light.key),
                         "capabilities": capabilities(light),
                     });
-                    if let Some(calibration) = self.options.lux.for_model(light.model.as_str()) {
+                    if let Some(calibration) = self
+                        .options
+                        .lux
+                        .for_fixture(&light.key, light.model.as_str())
+                    {
                         entry["luxCalibration"] =
                             serde_json::to_value(calibration).unwrap_or(Value::Null);
                     }
@@ -618,15 +756,39 @@ impl AppState {
     }
 }
 
-fn authorized(state: &AppState, method: &Method, route: &str, headers: &HeaderMap) -> bool {
-    let Some(key) = state
+fn configured_api_key(state: &AppState) -> Option<&str> {
+    state
         .options
         .api_key
         .as_deref()
         .filter(|key| !key.is_empty())
-    else {
+}
+
+fn has_valid_credentials(api_key: &str, headers: &HeaderMap) -> bool {
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        && let Some(token) = auth.strip_prefix("Bearer ")
+        && constant_time_eq(token.as_bytes(), api_key.as_bytes())
+    {
+        return true;
+    }
+    if let Some(cookie) = cookie_value(headers, SESSION_COOKIE) {
+        let expected = session_token_for(api_key);
+        if constant_time_eq(cookie.as_bytes(), expected.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn authorized(state: &AppState, method: &Method, route: &str, headers: &HeaderMap) -> bool {
+    let Some(key) = configured_api_key(state) else {
         return true;
     };
+    if route == "/dashboard/auth" {
+        return true;
+    }
     if method == Method::GET
         && [
             "/",
@@ -634,15 +796,79 @@ fn authorized(state: &AppState, method: &Method, route: &str, headers: &HeaderMa
             "/dashboard.css",
             "/dashboard.js",
             "/favicon.svg",
+            "/fonts/atkinson-hyperlegible-next-latin-400.woff2",
+            "/fonts/atkinson-hyperlegible-next-latin-700.woff2",
         ]
         .contains(&route)
     {
         return true;
     }
-    headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value == format!("Bearer {key}"))
+    has_valid_credentials(key, headers)
+}
+
+fn sse_response(state: &Arc<AppState>) -> Response {
+    let rx = state.events.subscribe();
+    let stop = state.events_stop.subscribe();
+    let initial = state
+        .dashboard
+        .status()
+        .and_then(|s| SseEvent::status(&s))
+        .map_or_else(|| ": connected\n\n".to_owned(), |e| e.frame());
+    let stream = futures::stream::unfold(
+        (Some(initial), rx, stop),
+        |(mut initial, mut rx, mut stop)| async move {
+            if let Some(chunk) = initial.take() {
+                return Some((Ok::<String, Infallible>(chunk), (None, rx, stop)));
+            }
+            if *stop.borrow() {
+                return None;
+            }
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = stop.changed() => {
+                        if changed.is_err() || *stop.borrow() {
+                            return None;
+                        }
+                    }
+                    received = rx.recv() => {
+                        match received {
+                            Ok(event) => return Some((Ok(event.frame()), (None, rx, stop))),
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                return Some((Ok(SseEvent::changed("status").frame()), (None, rx, stop)));
+                            }
+                            Err(broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
+                    () = tokio::time::sleep(Duration::from_secs(SSE_KEEPALIVE_SECS)) => {
+                        return Some((Ok(": keepalive\n\n".to_owned()), (None, rx, stop)));
+                    }
+                }
+            }
+        },
+    );
+    let mut response = Response::new(Body::from_stream(stream));
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    let set = |headers: &mut HeaderMap, name: header::HeaderName, value: &str| {
+        if let Ok(value) = HeaderValue::from_str(value) {
+            headers.insert(name, value);
+        }
+    };
+    set(
+        headers,
+        header::CONTENT_TYPE,
+        "text/event-stream; charset=utf-8",
+    );
+    set(headers, header::CACHE_CONTROL, "no-cache");
+    set(headers, header::CONTENT_SECURITY_POLICY, CSP);
+    set(headers, header::REFERRER_POLICY, "no-referrer");
+    set(headers, header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    set(headers, header::X_FRAME_OPTIONS, "DENY");
+    if let Ok(value) = HeaderValue::from_str("no") {
+        headers.insert(header::HeaderName::from_static("x-accel-buffering"), value);
+    }
+    response
 }
 
 async fn handle(State(state): State<Arc<AppState>>, request: Request) -> Response {
@@ -691,6 +917,17 @@ fn captures<'a>(route: &'a str, prefix: &str) -> Option<Vec<&'a str>> {
         .map(|rest| rest.split('/').collect())
 }
 
+fn parse_query_params(query: &str) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut map = std::collections::BTreeMap::new();
+    for pair in query.split('&').filter(|s| !s.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = decode_component(&k.replace('+', " "))?;
+        let value = decode_component(&v.replace('+', " "))?;
+        map.insert(key, value);
+    }
+    Ok(map)
+}
+
 #[allow(clippy::too_many_lines)]
 async fn dispatch(
     state: &Arc<AppState>,
@@ -700,6 +937,7 @@ async fn dispatch(
     body: &mut BodyReader,
     signal: &Signal,
 ) -> Result<Response> {
+    let (route_path, route_query) = route.split_once('?').unwrap_or((route, ""));
     let header_text =
         |name: header::HeaderName| headers.get(name).and_then(|value| value.to_str().ok());
     let origin = header_text(header::ORIGIN);
@@ -726,14 +964,75 @@ async fn dispatch(
         ));
     }
     if !authorized(state, method, route, headers) {
-        return Ok(reply(
+        let mut response = reply(
             StatusCode::UNAUTHORIZED,
-            json!({ "ok": false, "error": "Missing or invalid BLE API key" }),
-        ));
+            json!({
+                "ok": false,
+                "error": "Missing or invalid BLE API key",
+                "authRequired": true
+            }),
+        );
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        return Ok(response);
     }
     let get = method == Method::GET;
     let post = method == Method::POST;
     let delete = method == Method::DELETE;
+    if route == "/dashboard/auth" {
+        if get {
+            let required = configured_api_key(state).is_some();
+            let authenticated =
+                configured_api_key(state).is_none_or(|key| has_valid_credentials(key, headers));
+            return ok(json!({
+                "authRequired": required,
+                "authenticated": authenticated
+            }));
+        }
+        if post {
+            let Some(expected) = configured_api_key(state) else {
+                return ok(json!({ "authRequired": false, "authenticated": true }));
+            };
+            let value = body.object(4096).await?;
+            strict(&value, &["apiKey"])?;
+            let provided = required_string(&value, "apiKey")?;
+            if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+                let mut response = reply(
+                    StatusCode::UNAUTHORIZED,
+                    json!({
+                        "ok": false,
+                        "error": "Missing or invalid BLE API key",
+                        "authRequired": true
+                    }),
+                );
+                response
+                    .headers_mut()
+                    .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+                return Ok(response);
+            }
+            let token = session_token_for(expected);
+            let secure = if scheme == "https" { "; Secure" } else { "" };
+            let cookie =
+                format!("{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/{secure}");
+            let mut response = ok(json!({ "authRequired": true, "authenticated": true }))?;
+            if let Ok(val) = HeaderValue::from_str(&cookie) {
+                response.headers_mut().insert(header::SET_COOKIE, val);
+            }
+            return Ok(response);
+        }
+        if delete {
+            let cookie = format!("{SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
+            let mut response = ok(json!({ "authenticated": false }))?;
+            if let Ok(val) = HeaderValue::from_str(&cookie) {
+                response.headers_mut().insert(header::SET_COOKIE, val);
+            }
+            return Ok(response);
+        }
+    }
+    if route == "/events" && get {
+        return Ok(sse_response(state));
+    }
     let _mutation_guard =
         ((post || delete) && !route.starts_with("/dashboard/") && route != "/overrides")
             .then(|| state.begin_mutation());
@@ -771,6 +1070,23 @@ async fn dispatch(
             "public, max-age=86400",
         ));
     }
+    if get
+        && matches!(
+            route,
+            "/fonts/atkinson-hyperlegible-next-latin-400.woff2"
+                | "/fonts/atkinson-hyperlegible-next-latin-700.woff2"
+        )
+    {
+        return Ok(respond_bytes(
+            StatusCode::OK,
+            "font/woff2",
+            read_dashboard_binary_asset(
+                state.options.dashboard_dir.as_deref(),
+                route.trim_start_matches('/'),
+            )?,
+            "public, max-age=31536000, immutable",
+        ));
+    }
     let controller = &state.controller;
     if route == "/dashboard/settings" {
         if get {
@@ -790,6 +1106,15 @@ async fn dispatch(
             .ok_or_else(|| BleError::msg("No dashboard status has been observed yet"))?;
         return ok(cached);
     }
+    if route_path == "/dashboard/circadian/table" && get {
+        let circadian = state
+            .options
+            .circadian
+            .as_ref()
+            .ok_or_else(|| BleError::msg("Circadian schedule table is unavailable"))?;
+        let params = parse_query_params(route_query)?;
+        return ok(circadian.schedule_table(&params).await?);
+    }
     if route == "/dashboard/circadian" && get {
         let circadian = state
             .options
@@ -806,7 +1131,9 @@ async fn dispatch(
             .filter(|circadian| circadian.supports_settings())
             .ok_or_else(|| BleError::msg("Circadian settings are unavailable"))?;
         let value = body.object(4096).await?;
-        return ok(circadian.update_settings(value).await?);
+        let updated = circadian.update_settings(value).await?;
+        state.broadcast(SseEvent::changed("circadian"));
+        return ok(updated);
     }
     if route == "/dashboard/status" && get {
         let refresh = refresh_status(state);
@@ -939,7 +1266,7 @@ async fn dispatch(
     if route == "/overrides" && post {
         let value = body.object(4096).await?;
         strict(&value, &["targets", "minutes"])?;
-        let keys = state.keys(&targets_field(&value, "targets")?)?;
+        let keys = state.all_keys(&targets_field(&value, "targets")?)?;
         let raw = match value.get("minutes") {
             None => controller.override_status(&keys)?,
             Some(Value::Null) => {
@@ -978,6 +1305,9 @@ async fn dispatch(
                 )
             })
             .collect();
+        if value.contains_key("minutes") {
+            state.broadcast(SseEvent::changed("overrides"));
+        }
         return ok(serialized);
     }
     if route == "/transition" && post {
@@ -1001,6 +1331,42 @@ async fn dispatch(
         );
     }
     if let Some(parts) = captures(route, "/lights/") {
+        if let [key, "disconnect"] = parts.as_slice()
+            && post
+            && !key.is_empty()
+        {
+            let value = body.object(4096).await?;
+            strict(&value, &[])?;
+            let key = decode_component(key)?;
+            state
+                .programs
+                .cancel_targets(std::slice::from_ref(&key))
+                .await;
+            let result = controller.disconnect_light(&key)?;
+            state.broadcast(SseEvent::changed("metadata"));
+            return ok(result);
+        }
+        if let [key, "reconnect"] = parts.as_slice()
+            && post
+            && !key.is_empty()
+        {
+            let value = body.object(4096).await?;
+            strict(&value, &["force"])?;
+            let force = optional_bool(&value, "force")?.unwrap_or(false);
+            let key = decode_component(key)?;
+            let result = controller
+                .reconnect_light(&key, force, Some(signal.clone()))
+                .await?;
+            state.broadcast(SseEvent::changed("metadata"));
+            return Ok(reply(
+                StatusCode::OK,
+                json!({
+                    "ok": true,
+                    "verified": result.verified,
+                    "result": serde_json::to_value(result)?
+                }),
+            ));
+        }
         if let [key, "auto-cct"] = parts.as_slice()
             && post
             && !key.is_empty()
@@ -1142,6 +1508,20 @@ async fn library_route(
         }
         let states: IndexMap<String, FixtureState> = match target {
             Some(target) => IndexMap::from_iter([(target, saved.states[0].clone())]),
+            None if saved.states.len() > 1 => {
+                let connected: IndexMap<String, FixtureState> = saved
+                    .states
+                    .into_iter()
+                    .filter(|(k, _)| !controller.is_disconnected(k))
+                    .collect();
+                if connected.is_empty() {
+                    return Err(BleError::msg(format!(
+                        "All fixtures in {} are marked disconnected (away); reconnect a fixture first",
+                        saved.name
+                    )));
+                }
+                connected
+            }
             None => saved.states,
         };
         let keys: Vec<String> = states.keys().cloned().collect();
@@ -1353,12 +1733,9 @@ async fn light_route(
         }
     } else if key.starts_with("group:") {
         let group = state.library.group(&key)?;
+        let members = state.keys(&Targets::Keys(vec![key.clone()]))?;
         if *action == "state" {
-            serde_json::to_value(
-                controller
-                    .snapshot(Some(group.members), false, None)
-                    .await?,
-            )?
+            serde_json::to_value(controller.snapshot(Some(members), false, None).await?)?
         } else {
             let address = group
                 .native
@@ -1367,14 +1744,7 @@ async fn light_route(
                 .map(|native| native.address);
             serde_json::to_value(
                 controller
-                    .batch(
-                        group.members,
-                        action,
-                        value,
-                        false,
-                        Some(signal.clone()),
-                        address,
-                    )
+                    .batch(members, action, value, false, Some(signal.clone()), address)
                     .await?,
             )?
         }

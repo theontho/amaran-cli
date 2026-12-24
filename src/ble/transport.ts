@@ -232,15 +232,15 @@ export class MeshTransport {
       if (process.platform === 'linux' && process.env.HCI_CHANNEL_USER) initializeUserChannel(noble._bindings);
       noble.on('discover', discover);
       await deadline(noble.startScanningAsync(['1828'], true), 5000, 'Bluetooth scan start');
-      await delay(5000, undefined, { signal });
+      try {
+        await delay(5000, undefined, { signal });
+      } finally {
+        await deadline(noble.stopScanningAsync(), 3000, 'Bluetooth scan stop');
+      }
     } finally {
       if (stateListener) noble.removeListener('stateChange', stateListener);
       noble.removeListener('discover', discover);
-      try {
-        await deadline(noble.stopScanningAsync(), 3000, 'Bluetooth scan stop');
-      } finally {
-        clearScanCache(noble);
-      }
+      clearScanCache(noble);
     }
     if (!candidates.size) throw new Error('No powered mesh proxy found; lights may be disconnected from mains power.');
     signal.throwIfAborted();

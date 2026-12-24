@@ -25,7 +25,11 @@ function handleDeviceInfo(deps: CommandDeps) {
 
           controller.getNodeConfig(nodeId, (success, message, data: unknown) => {
             if (success) {
-              displayConfig(device, data, options);
+              if (options.json) {
+                console.log(JSON.stringify({ device, capabilities: data }, null, 2));
+              } else {
+                displayConfig(device, data, options);
+              }
             } else {
               console.error(
                 chalk.red(`✗ Failed to get device capabilities for ${device.name || device.node_id}: ${message}`)
@@ -38,17 +42,23 @@ function handleDeviceInfo(deps: CommandDeps) {
       async (controller) => {
         const devices = controller.getDevices();
         if (devices.length === 0) {
-          console.log(chalk.yellow('No devices found.'));
+          if (options.json) console.log('[]');
+          else console.log(chalk.yellow('No devices found.'));
           return;
         }
+        const jsonEntries: Array<{ device: Device; capabilities: unknown }> = [];
 
         for (const device of devices) {
           await new Promise<void>((resolve) => {
             const nodeId = device.node_id as string;
             controller.getNodeConfig(nodeId, (success, message, data: unknown) => {
               if (success) {
-                displayConfig(device, data, options);
-                console.log(''); // Add a newline between devices
+                if (options.json) {
+                  jsonEntries.push({ device, capabilities: data });
+                } else {
+                  displayConfig(device, data, options);
+                  console.log(''); // Add a newline between devices
+                }
               } else {
                 console.error(
                   chalk.red(`✗ Failed to get device capabilities for ${device.name || device.node_id}: ${message}`)
@@ -57,6 +67,9 @@ function handleDeviceInfo(deps: CommandDeps) {
               resolve();
             });
           });
+        }
+        if (options.json) {
+          console.log(JSON.stringify(jsonEntries, null, 2));
         }
       }
     );

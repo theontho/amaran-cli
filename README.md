@@ -163,6 +163,8 @@ node dist/cli.js cct 3200 desk -i 5
 node dist/cli.js hsi 240 100 5 back
 node dist/cli.js ble gm back 20
 node dist/cli.js ble health
+node dist/cli.js ble disconnect front
+node dist/cli.js ble reconnect front
 node dist/cli.js ble dashboard --open
 node dist/cli.js ble import-desktop "/path/to/amaran.db"
 node dist/cli.js intensity 5 all
@@ -688,36 +690,80 @@ amaran-cli status "Light Name"
 
 ```bash
 # List all groups
-amaran-cli list-groups
+amaran-cli group list
 
-# Create a new group
-amaran-cli create-group "My Group"
+# Create a new group and add fixtures
+amaran-cli group create "My Group"
+amaran-cli group add "My Group" desk
+
+# Show group details or rename
+amaran-cli group show "My Group"
+amaran-cli group rename "My Group" "Studio"
+
+# Control a group directly with any lighting command
+amaran-cli on "Studio"
+amaran-cli cct 5600 "Studio"
 
 # Delete a group
-amaran-cli delete-group "My Group"
-
-# Control a group (turn on)
-amaran-cli group-control "My Group" on
-
-# Control a group (set CCT)
-amaran-cli group-control "My Group" cct 5600
+amaran-cli group delete "Studio"
 ```
 
 ### Quickshots
 
 ```bash
 # List all quickshots
-amaran-cli list-quickshots
+amaran-cli quickshot list
 
 # Save current state as a quickshot
-amaran-cli save-quickshot "My Scene"
+amaran-cli quickshot save "My Scene"
 
-# Recall a quickshot
-amaran-cli quickshot "My Scene"
+# Show or recall a quickshot (optionally with a transition)
+amaran-cli quickshot show "My Scene"
+amaran-cli quickshot set "My Scene"
+amaran-cli quickshot set "My Scene" --fade 2
 
 # Delete a quickshot
-amaran-cli delete-quickshot "My Scene"
+amaran-cli quickshot delete "My Scene"
 ```
+
+### Shell completions & JSON output
+
+Generate tab-completion scripts for your shell:
+
+```bash
+amaran-cli completions zsh   # also supports bash, fish (plus elvish, powershell in Rust)
+```
+
+Core inspection commands (`list`, `status`, `info`, `weather`, `config --show`, `fan info`) accept `--json` for scripting and automation.
+
+### MQTT / Home Assistant bridge
+
+Bridge the verified local BLE daemon to an MQTT broker with automatic Home Assistant light discovery:
+
+```bash
+amaran-cli ble mqtt --broker mqtt://192.168.1.10:1883 \
+  --topic-prefix amaran --discovery-prefix homeassistant
+```
+
+Credentials can be passed via `AMARAN_MQTT_BROKER`, `AMARAN_MQTT_USERNAME`, and `AMARAN_MQTT_PASSWORD`.
+
+### Per-fixture lux calibration & modifiers
+
+In addition to `maxLuxByModel` and `maxLux`, `config.json` supports per-fixture calibration so two lights of the same model can use different modifiers:
+
+```json
+{
+  "modifierByLight": {
+    "ray": "octa-dome-30",
+    "desk": "hyper-reflector"
+  },
+  "maxLuxByLight": {
+    "front": { "2700": 5100, "5600": 6800 }
+  }
+}
+```
+
+Modifier curves come from [docs/PHOTOMETRICS.md](docs/PHOTOMETRICS.md). Precedence is `maxLuxByLight` → `modifierByLight` → `maxLuxByModel` → built-in bare curve → `maxLux`.
 
 ### Global options
 
@@ -727,6 +773,7 @@ All commands support these options:
 - `-u, --url <url>`: Override the backend endpoint (BLE HTTP URL or Desktop WebSocket URL)
 - `-c, --client-id <id>`: Override client ID  
 - `-d, --debug`: Enable debug mode
+- `--json`: Print machine-readable JSON output (where supported)
 
 Example:
 

@@ -163,7 +163,10 @@ pub async fn make_schedule<D: CurrentCctDeps>(
             let lookup = async {
                 let data = deps.fetch_json(PUBLIC_IP_URL).await?;
                 let ip = geoip::read_ip(&data);
-                let ll = deps.location_from_ip(ip.as_deref())?.and_then(|l| l.ll);
+                let ll = deps
+                    .resolve_location_from_ip(ip.as_deref())
+                    .await?
+                    .and_then(|l| l.ll);
                 ll.map(|ll| (ll, ip))
                     .ok_or_else(|| DaylightError::Location("Could not determine location".into()))
             };

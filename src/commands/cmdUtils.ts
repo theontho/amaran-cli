@@ -55,7 +55,8 @@ export function addStandardOptions(command: Command): Command {
     .option('-b, --backend <backend>', 'Light backend: ble (default) or desktop; websocket is an alias')
     .option('-u, --url <url>', 'Backend URL (BLE HTTP or Desktop WebSocket)')
     .option('-c, --client-id <id>', 'Client ID')
-    .option('-d, --debug', 'Enable debug mode');
+    .option('-d, --debug', 'Enable debug mode')
+    .option('--json', 'Print machine-readable JSON output where supported');
 }
 
 /**

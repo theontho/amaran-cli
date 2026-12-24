@@ -350,10 +350,10 @@ impl Inner {
         .await?;
         let end = tokio::time::Instant::now() + Duration::from_millis(SCAN_MS);
         let mut open = true;
-        loop {
+        let collected = loop {
             tokio::select! {
-                () = signal.cancelled() => return Err(signal.reason()),
-                () = tokio::time::sleep_until(end) => break,
+                () = signal.cancelled() => break Err(signal.reason()),
+                () = tokio::time::sleep_until(end) => break Ok(candidates),
                 advertisement = advertisements.recv(), if open => match advertisement {
                     Some(advertisement) => {
                         if advertisement
@@ -366,8 +366,13 @@ impl Inner {
                     None => open = false,
                 },
             }
+        };
+        let stopped = deadline(self.adapter.stop_scan(), 3000, "Bluetooth scan stop").await;
+        match (collected, stopped) {
+            (Ok(candidates), Ok(())) => Ok(candidates),
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
         }
-        Ok(candidates)
     }
 
     async fn connect_once(self: &Arc<Self>, signal: &Signal) -> Result<()> {
@@ -376,10 +381,7 @@ impl Inner {
         self.adapter.clear_scan_cache().await;
         let config = self.config();
         let addresses: Vec<u16> = config.lights.iter().map(|light| light.address).collect();
-        let scanned = self.scan(signal, &addresses).await;
-        let stopped = deadline(self.adapter.stop_scan(), 3000, "Bluetooth scan stop").await;
-        stopped?;
-        let candidates = scanned?;
+        let candidates = self.scan(signal, &addresses).await?;
         if candidates.is_empty() {
             return Err(BleError::msg(
                 "No powered mesh proxy found; lights may be disconnected from mains power.",

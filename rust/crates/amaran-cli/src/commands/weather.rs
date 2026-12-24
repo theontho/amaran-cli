@@ -1,13 +1,11 @@
 //! `weather` (port of `commands/daylightSimulation/weather.ts`).
 
-use amaran_circadian::geoip::{PUBLIC_IP_URL, read_ip};
+use amaran_circadian::geoip::{PUBLIC_IP_URL, lookup_location_from_ip, read_ip};
 use amaran_circadian::http::fetch_json;
 use amaran_circadian::js::{number_to_string as num, round};
-use amaran_circadian::{
-    WeatherSource, format_location, get_location_from_ip, get_weather_data, parse_strict_number,
-};
+use amaran_circadian::{WeatherSource, format_location, get_weather_data, parse_strict_number};
 use anyhow::Result;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::circadian::{http_client, load_settings, local_tz, time_default, weather_context};
 use crate::cli::WeatherArgs;
@@ -53,7 +51,13 @@ pub async fn run(args: WeatherArgs) -> Result<()> {
             .and_then(|data| read_ip(&data))
             .unwrap_or_else(|| "127.0.0.1".into()),
         };
-        match get_location_from_ip(Some(&ip)) {
+        match lookup_location_from_ip(
+            &http,
+            Some(&ip),
+            amaran_circadian::constants::EXTERNAL_FETCH_TIMEOUT,
+        )
+        .await
+        {
             Ok(Some(found)) => {
                 if let Some(ll) = found.ll {
                     location = Some(ll);
@@ -61,7 +65,6 @@ pub async fn run(args: WeatherArgs) -> Result<()> {
                 }
             }
             Ok(None) => {}
-            // No offline IP database in the Rust port: explain how to configure the location.
             Err(error) => exit_with(&error.to_string()),
         }
     }
@@ -91,6 +94,23 @@ pub async fn run(args: WeatherArgs) -> Result<()> {
                 .map(str::to_string)
         });
     let temp_c = weather.temp_c.clone().filter(|t| !t.is_empty());
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "location": format_location(lat, lon, &source, args.privacy_off),
+                "source": weather.source.as_str(),
+                "description": description,
+                "tempC": temp_c,
+                "effectiveTime": weather.effective_time,
+                "dataTimestamp": weather.data_timestamp,
+                "cloudCover": weather.cloud_cover,
+                "precipitation": weather.precipitation.as_str(),
+            }))?
+        );
+        return Ok(());
+    }
 
     println!(
         "{}",
@@ -124,7 +144,17 @@ pub async fn run(args: WeatherArgs) -> Result<()> {
         gray(&format!("  Current Time: {}", time_default(now, &tz)))
     );
     let source_desc = match weather.source {
-        WeatherSource::Api => "wttr.in API (Current Condition)",
+        WeatherSource::Api => {
+            if weather
+                .raw
+                .as_ref()
+                .is_some_and(amaran_circadian::weather::is_open_meteo_response)
+            {
+                "Open-Meteo API (Current Condition)"
+            } else {
+                "wttr.in API (Current Condition)"
+            }
+        }
         WeatherSource::Forecast => "Hourly Forecast (Cache)",
         WeatherSource::Cache => "Cache (Current Condition)",
     };

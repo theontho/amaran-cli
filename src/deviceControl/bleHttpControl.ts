@@ -9,6 +9,7 @@ interface BleLight {
   mac?: string;
   address?: number;
   model?: string;
+  disconnected?: boolean;
   capabilities?: Record<string, unknown>;
 }
 
@@ -126,7 +127,7 @@ export default class BleHttpController {
         .discriminatedUnion('skipped', [
           z.object({
             skipped: z.literal(true),
-            reason: z.enum(['manual-override', 'light-off', 'thermal-protection', 'stopped-cooling']),
+            reason: z.enum(['disconnected', 'manual-override', 'light-off', 'thermal-protection', 'stopped-cooling']),
           }),
           z.object({ skipped: z.literal(false), strategy: z.enum(['cct', 'hsi', 'off']), state: z.unknown() }),
         ])
@@ -171,6 +172,40 @@ export default class BleHttpController {
   }
   public getProductInfo(nodeId: string, callback?: CommandCallback) {
     return this.libraryRequest(`/lights/${encodeURIComponent(nodeId)}/info`, 'GET', undefined, callback);
+  }
+  public async disconnectLight(nodeId: string, callback?: CommandCallback): Promise<void> {
+    if (!this.features.deviceDisconnect) {
+      this.unsupported(callback);
+      return;
+    }
+    try {
+      const response = await this.request<BleCommandResponse>(`/lights/${encodeURIComponent(nodeId)}/disconnect`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      if (response.ok !== true) throw new Error(response.error || 'BLE backend returned an error');
+      callback?.(true, 'OK', response.result);
+    } catch (error) {
+      callback?.(false, (error as Error).message);
+    }
+  }
+  public async reconnectLight(nodeId: string, force = false, callback?: CommandCallback): Promise<void> {
+    if (!this.features.deviceDisconnect) {
+      this.unsupported(callback);
+      return;
+    }
+    try {
+      const response = await this.request<BleCommandResponse>(`/lights/${encodeURIComponent(nodeId)}/reconnect`, {
+        method: 'POST',
+        body: JSON.stringify(force ? { force: true } : {}),
+      });
+      if (response.ok !== true) throw new Error(response.error || 'BLE backend returned an error');
+      if (!force && this.features.verifiedCommands && response.verified !== true)
+        throw new Error('BLE daemon did not verify reconnect');
+      callback?.(true, 'OK', response.result);
+    } catch (error) {
+      callback?.(false, (error as Error).message);
+    }
   }
   public renameGroup(groupId: string, name: string, callback?: CommandCallback) {
     return this.libraryRequest(`/groups/${encodeURIComponent(groupId)}/rename`, 'POST', { name }, callback);
@@ -684,6 +719,7 @@ export default class BleHttpController {
             mac: z.string().optional(),
             address: z.number().optional(),
             model: z.string().optional(),
+            disconnected: z.boolean().optional(),
             capabilities: z.record(z.unknown()).optional(),
           })
           .passthrough()
@@ -740,7 +776,7 @@ export default class BleHttpController {
       return;
     }
     const targets = this.devices.flatMap((device) => {
-      if (device.device_type === 'ble-group') return [];
+      if (device.device_type === 'ble-group' || device.disconnected === true) return [];
       const nodeId =
         typeof device.node_id === 'string' ? device.node_id : typeof device.id === 'string' ? device.id : undefined;
       if (!nodeId) return [];
@@ -753,7 +789,7 @@ export default class BleHttpController {
     });
 
     if (targets.length === 0) {
-      callback?.(false, 'No BLE lights available');
+      callback?.(false, 'No connected BLE lights available');
       return;
     }
 

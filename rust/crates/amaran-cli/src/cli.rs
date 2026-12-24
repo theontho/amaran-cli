@@ -51,6 +51,9 @@ pub struct StdOpts {
     /// Enable debug mode
     #[arg(short = 'd', long)]
     pub debug: bool,
+    /// Print machine-readable JSON output where supported
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -71,6 +74,11 @@ pub enum Command {
         about = r##"Set or get color by name or hex code (e.g., "red", "#ff0000"). Omit device or use "all" for all lights."##
     )]
     Color(ColorArgs),
+    /// Generate shell completion scripts (bash, zsh, fish, elvish, powershell)
+    Completions {
+        /// Target shell
+        shell: clap_complete::Shell,
+    },
     /// Configure light backend and other settings
     Config(ConfigArgs),
     /// Amaran Desktop compatibility and vendor lifecycle commands
@@ -325,6 +333,9 @@ pub struct ConfigArgs {
     /// Show current configuration
     #[arg(long)]
     pub show: bool,
+    /// Print machine-readable JSON output (with --show)
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -421,9 +432,6 @@ pub enum FanCommand {
     /// Read fan mode, reported RPM, temperature and protection status; defaults to all
     Info {
         device: Option<String>,
-        /// Output keyed BLE fan states as JSON
-        #[arg(long)]
-        json: bool,
         #[command(flatten)]
         std: StdOpts,
     },
@@ -434,9 +442,6 @@ pub enum FanCommand {
         /// Required for manual mode: integer 0-65535; zero requires LEDs off
         #[arg(long, value_name = "rpm", allow_hyphen_values = true)]
         rpm: Option<String>,
-        /// Output keyed BLE fan states as JSON
-        #[arg(long)]
-        json: bool,
         #[command(flatten)]
         std: StdOpts,
     },
@@ -445,9 +450,6 @@ pub enum FanCommand {
         device: String,
         #[arg(allow_negative_numbers = true)]
         speed: String,
-        /// Output keyed BLE fan states as JSON
-        #[arg(long)]
-        json: bool,
         #[command(flatten)]
         std: StdOpts,
     },
@@ -769,6 +771,13 @@ pub enum BleCommand {
         #[command(flatten)]
         std: StdOpts,
     },
+    /// Mark a fixture disconnected (away) so polling, circadian and bulk commands skip it
+    Disconnect {
+        /// Fixture key or name
+        device: String,
+        #[command(flatten)]
+        std: StdOpts,
+    },
     /// 150c CCT tint: -100 magenta to +100 green, steps of 10
     Gm {
         device: String,
@@ -828,6 +837,32 @@ pub enum BleCommand {
     Mesh {
         #[command(subcommand)]
         command: MeshCommand,
+    },
+    /// Bridge the local BLE daemon to MQTT with Home Assistant autodiscovery
+    Mqtt {
+        /// MQTT broker host[:port] or mqtt(s):// URL (or AMARAN_MQTT_BROKER)
+        #[arg(long, value_name = "broker")]
+        broker: Option<String>,
+        /// MQTT username (or AMARAN_MQTT_USERNAME)
+        #[arg(long, value_name = "user")]
+        username: Option<String>,
+        /// MQTT password (or AMARAN_MQTT_PASSWORD)
+        #[arg(long, value_name = "pass")]
+        password: Option<String>,
+        /// MQTT client ID
+        #[arg(long = "mqtt-client-id", default_value = "amaran-cli")]
+        mqtt_client_id: String,
+        /// Base MQTT topic prefix
+        #[arg(long = "topic-prefix", default_value = "amaran")]
+        topic_prefix: String,
+        /// Home Assistant MQTT discovery prefix
+        #[arg(long = "discovery-prefix", default_value = "homeassistant")]
+        discovery_prefix: String,
+        /// State poll interval in seconds
+        #[arg(long = "poll-seconds", default_value_t = 10)]
+        poll_seconds: u64,
+        #[command(flatten)]
+        std: StdOpts,
     },
     /// Explicitly capture local microphone audio to drive brightness; macOS permission required
     Microphone {
@@ -903,6 +938,16 @@ pub enum BleCommand {
         file: String,
         #[command(flatten)]
         program: ProgramOpts,
+    },
+    /// Reconnect a previously disconnected fixture (verifies live BLE readback unless --force is set)
+    Reconnect {
+        /// Fixture key or name
+        device: String,
+        /// Reconnect without verifying live BLE readback
+        #[arg(long)]
+        force: bool,
+        #[command(flatten)]
+        std: StdOpts,
     },
     /// Run a foreground, loopback-only BLE daemon; quit Amaran Desktop first
     Serve {
@@ -1278,6 +1323,9 @@ pub struct WeatherArgs {
     /// Enable debug mode
     #[arg(short = 'd', long)]
     pub debug: bool,
+    /// Print machine-readable JSON output
+    #[arg(long)]
+    pub json: bool,
 }
 
 // ---------------------------------------------------------------------------------------------

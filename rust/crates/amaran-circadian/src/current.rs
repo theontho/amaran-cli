@@ -42,8 +42,16 @@ pub struct CurrentCctOptions {
 pub trait CurrentCctDeps: Send + Sync {
     /// GET a JSON document (used for the public IP lookup).
     fn fetch_json(&self, url: &str) -> impl Future<Output = Result<Value, DaylightError>> + Send;
-    /// Geolocate an IP. `Ok(None)` when unknown.
+    /// Geolocate an IP synchronously (for mocks/tests). `Ok(None)` when unknown.
     fn location_from_ip(&self, ip: Option<&str>) -> Result<Option<Location>, DaylightError>;
+    /// Async IP geolocation (defaults to [`Self::location_from_ip`]; [`LiveDeps`] uses HTTPS lookup).
+    fn resolve_location_from_ip(
+        &self,
+        ip: Option<&str>,
+    ) -> impl Future<Output = Result<Option<Location>, DaylightError>> + Send {
+        let result = self.location_from_ip(ip);
+        async move { result }
+    }
     /// Weather for a place and time.
     fn weather_data(
         &self,
@@ -67,6 +75,13 @@ impl<H: HttpClient> CurrentCctDeps for LiveDeps<H> {
 
     fn location_from_ip(&self, ip: Option<&str>) -> Result<Option<Location>, DaylightError> {
         geoip::get_location_from_ip(ip)
+    }
+
+    async fn resolve_location_from_ip(
+        &self,
+        ip: Option<&str>,
+    ) -> Result<Option<Location>, DaylightError> {
+        geoip::lookup_location_from_ip(&self.http, ip, EXTERNAL_FETCH_TIMEOUT).await
     }
 
     async fn weather_data(
@@ -237,7 +252,7 @@ async fn resolve_location<D: CurrentCctDeps>(
             Err(_) => Some("127.0.0.1".into()),
         },
     };
-    let location = deps.location_from_ip(ip.as_deref())?;
+    let location = deps.resolve_location_from_ip(ip.as_deref()).await?;
     let Some((lat, lon)) = location.and_then(|l| l.ll) else {
         return Err(DaylightError::Location(
             "Could not determine location from IP. Use --lat and --lon to specify manually, or set defaults with: amaran config --lat <lat> --lon <lon>".into(),

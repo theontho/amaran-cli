@@ -256,6 +256,18 @@ Override status reports remaining milliseconds per fixture. Resume clears the ho
 `ble info` reads native product/firmware/protocol identifiers and reported feature bits. Version fields are raw SDK codes, not invented semantic version strings. Read-only dimming-curve queries were attempted on all three fixtures and produced no response; curve writes remain disabled. Provisioning/key rotation are not implemented, and OTA/firmware updates are intentionally excluded.
 `ble health` prints daemon connectivity, protocol version, feature flags, configured fixture capabilities, and logical groups without changing hardware state.
 
+### Disconnecting / reconnecting fixtures (travel mode)
+
+When a light is temporarily unplugged or taken away from the controller, mark it disconnected so background polling, circadian automation, groups, and `all` bulk commands skip it cleanly without BLE timeouts:
+
+```sh
+amaran-cli ble disconnect front
+amaran-cli ble reconnect front          # verifies live BLE readback first
+amaran-cli ble reconnect front --force  # reconnect without waiting for BLE
+```
+
+The disconnected flag persists in `library.json` across daemon restarts. Disconnected fixtures appear with `[disconnected]` in `list`, `State: Disconnected (away)` in `status`, and an away banner with **Reconnect** / **Force reconnect** controls on the web dashboard. Explicit single-fixture commands fail fast until the fixture is reconnected.
+
 ### Local web dashboard
 
 ```sh

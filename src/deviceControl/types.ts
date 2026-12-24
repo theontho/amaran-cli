@@ -172,6 +172,7 @@ export interface CommandOptions {
   date?: string;
   curve?: string;
   privacyOff?: boolean;
+  json?: boolean;
   [key: string]: unknown;
 }
 

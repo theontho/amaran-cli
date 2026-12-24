@@ -115,7 +115,11 @@ function handleStatus(deps: CommandDeps) {
                 console.log(chalk.gray(`getNodeConfig failed/incomplete for ${nodeId}, trying individual getters...`));
             }
             if (device.device_type === 'ble-group') {
-              printDeviceStatus(device, config);
+              if (options.json) {
+                console.log(JSON.stringify({ device, status: config }, null, 2));
+              } else {
+                printDeviceStatus(device, config);
+              }
               resolve();
               return;
             }
@@ -174,7 +178,11 @@ function handleStatus(deps: CommandDeps) {
             // Wait for all fallbacks
             await Promise.all(promises);
 
-            printDeviceStatus(device, config as NodeConfig);
+            if (options.json) {
+              console.log(JSON.stringify({ device, status: config }, null, 2));
+            } else {
+              printDeviceStatus(device, config as NodeConfig);
+            }
             resolve();
           });
         });
@@ -182,7 +190,8 @@ function handleStatus(deps: CommandDeps) {
       async (controller) => {
         const devices = controller.getDevices();
         if (devices.length === 0) {
-          console.log(chalk.yellow('No devices found.'));
+          if (options.json) console.log('[]');
+          else console.log(chalk.yellow('No devices found.'));
           return;
         }
 
@@ -190,15 +199,30 @@ function handleStatus(deps: CommandDeps) {
         const lightDevices = getLightDevices(devices);
 
         if (lightDevices.length === 0) {
-          console.log(chalk.yellow('No light devices found.'));
+          if (options.json) console.log('[]');
+          else console.log(chalk.yellow('No light devices found.'));
           return;
         }
 
-        console.log(chalk.bold(`Fetching status for ${lightDevices.length} light(s)...`));
+        if (!options.json) {
+          console.log(chalk.bold(`Fetching status for ${lightDevices.length} light(s)...`));
+        }
+        const jsonEntries: Array<{ device: Device; status: Record<string, unknown> }> = [];
 
         for (const device of lightDevices) {
           const nodeId = device.node_id;
           if (!nodeId) continue;
+          if (device.disconnected === true) {
+            if (options.json) {
+              jsonEntries.push({ device, status: { disconnected: true } });
+            } else {
+              const displayName = device.device_name || device.name || device.id || nodeId;
+              console.log(chalk.blue(`Status for ${displayName} (${nodeId}):`));
+              console.log(`  State: ${chalk.yellow('Disconnected (away)')}`);
+              console.log('');
+            }
+            continue;
+          }
           await new Promise<void>((resolve, reject) => {
             controller.getNodeConfig(nodeId, async (success, _message, data?: unknown) => {
               if (!success && device.backend === 'ble') {
@@ -262,11 +286,18 @@ function handleStatus(deps: CommandDeps) {
 
               await Promise.all(promises);
 
-              printDeviceStatus(device, config as NodeConfig);
-              console.log(''); // Newline between devices
+              if (options.json) {
+                jsonEntries.push({ device, status: config });
+              } else {
+                printDeviceStatus(device, config as NodeConfig);
+                console.log(''); // Newline between devices
+              }
               resolve();
             });
           });
+        }
+        if (options.json) {
+          console.log(JSON.stringify(jsonEntries, null, 2));
         }
       }
     );

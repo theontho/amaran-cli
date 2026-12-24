@@ -1,5 +1,6 @@
 import type { Command } from 'commander';
 
+import registerCompletions from './commands/completions.js';
 import registerAutoCct from './commands/daylightSimulation/autoCct.js';
 import registerSchedule from './commands/daylightSimulation/schedule.js';
 import registerService from './commands/daylightSimulation/service.js';
@@ -51,6 +52,7 @@ export function registerCommands(program: Command, deps: CommandDeps) {
   registerFan(program, deps);
   registerEffect(program, deps);
   registerInfo(program, deps);
+  registerCompletions(program);
 }
 
 export default registerCommands;

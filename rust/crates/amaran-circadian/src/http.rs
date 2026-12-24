@@ -30,15 +30,25 @@ pub trait HttpClient: Send + Sync {
     ) -> impl Future<Output = Result<HttpResponse, DaylightError>> + Send;
 }
 
-/// [`HttpClient`] backed by `reqwest` with rustls.
-#[derive(Debug, Clone, Default)]
+/// [`HttpClient`] backed by `reqwest` with rustls (`ring` crypto provider).
+#[derive(Debug, Clone)]
 pub struct ReqwestClient {
     client: reqwest::Client,
 }
 
+impl Default for ReqwestClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ReqwestClient {
     pub fn new() -> Self {
-        Self::default()
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        Self {
+            client: reqwest::Client::new(),
+        }
     }
 
     pub fn from_client(client: reqwest::Client) -> Self {

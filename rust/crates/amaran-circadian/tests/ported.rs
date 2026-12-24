@@ -644,6 +644,23 @@ fn optional_native_cct_clamping() {
 
 // ---- weatherCache.test.ts ----
 
+fn open_meteo_cloudy() -> Value {
+    json!({
+        "current": {
+            "time": "2026-12-07T06:00",
+            "cloud_cover": 65,
+            "weather_code": 3,
+            "temperature_2m": 12.4
+        },
+        "hourly": {
+            "time": ["2026-12-07T06:00", "2026-12-07T09:00"],
+            "cloud_cover": [65, 85],
+            "weather_code": [3, 61],
+            "temperature_2m": [12.4, 10.2]
+        }
+    })
+}
+
 fn cloudy() -> Value {
     json!({
         "current_condition": [
@@ -658,7 +675,9 @@ fn cloudy() -> Value {
 struct StubHttp {
     calls: AtomicUsize,
     hang: bool,
-    body: Value,
+    fail_open_meteo: bool,
+    open_meteo_body: Value,
+    wttr_body: Value,
 }
 
 impl StubHttp {
@@ -666,7 +685,16 @@ impl StubHttp {
         Self {
             calls: AtomicUsize::new(0),
             hang,
-            body: cloudy(),
+            fail_open_meteo: false,
+            open_meteo_body: open_meteo_cloudy(),
+            wttr_body: cloudy(),
+        }
+    }
+
+    fn wttr_fallback() -> Self {
+        Self {
+            fail_open_meteo: true,
+            ..Self::new(false)
         }
     }
 }
@@ -678,15 +706,29 @@ impl HttpClient for StubHttp {
         headers: &[(&str, &str)],
     ) -> Result<HttpResponse, DaylightError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        assert!(url.starts_with("https://wttr.in/37.8,-122.4?format=j1"));
         assert!(headers.contains(&("User-Agent", "amaran-cli")));
         if self.hang {
             std::future::pending::<()>().await;
         }
+        if url.starts_with("https://api.open-meteo.com/v1/forecast") {
+            if self.fail_open_meteo {
+                return Ok(HttpResponse {
+                    status: 503,
+                    status_text: "Service Unavailable".into(),
+                    body: "upstream error".into(),
+                });
+            }
+            return Ok(HttpResponse {
+                status: 200,
+                status_text: "OK".into(),
+                body: self.open_meteo_body.to_string(),
+            });
+        }
+        assert!(url.starts_with("https://wttr.in/37.8,-122.4?format=j1"));
         Ok(HttpResponse {
             status: 200,
             status_text: "OK".into(),
-            body: self.body.to_string(),
+            body: self.wttr_body.to_string(),
         })
     }
 }
@@ -706,19 +748,14 @@ async fn weather_is_cached_in_the_config_directory() {
     let ctx = context(dir.path());
     let http = StubHttp::new(false);
     let now = Timestamp::now();
-    assert_eq!(
-        get_weather_data(&http, &ctx, 37.8, -122.4, now)
-            .await
-            .source,
-        WeatherSource::Api
-    );
+    let first = get_weather_data(&http, &ctx, 37.8, -122.4, now).await;
+    assert_eq!(first.source, WeatherSource::Api);
+    assert!((first.cloud_cover - 0.65).abs() < 1e-9);
+    assert_eq!(first.precipitation, Precipitation::None);
     assert!(ctx.paths.cache.exists());
-    assert_eq!(
-        get_weather_data(&http, &ctx, 37.8, -122.4, now)
-            .await
-            .source,
-        WeatherSource::Cache
-    );
+    let second = get_weather_data(&http, &ctx, 37.8, -122.4, now).await;
+    assert_eq!(second.source, WeatherSource::Cache);
+    assert!((second.cloud_cover - 0.65).abs() < 1e-9);
     assert_eq!(http.calls.load(Ordering::SeqCst), 1);
 }
 
@@ -726,14 +763,50 @@ async fn weather_is_cached_in_the_config_directory() {
 async fn accepts_the_current_wttr_format_without_local_obs_date_time() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
-    let mut http = StubHttp::new(false);
-    let current = &mut http.body["current_condition"][0];
+    let mut http = StubHttp::wttr_fallback();
+    let current = &mut http.wttr_body["current_condition"][0];
     current.as_object_mut().unwrap().remove("localObsDateTime");
     current["observation_time"] = json!("03:12 PM");
     let w = get_weather_data(&http, &ctx, 37.8, -122.4, Timestamp::now()).await;
     assert_eq!(w.source, WeatherSource::Api);
     assert_eq!(w.description.as_deref(), Some("Overcast"));
     assert_eq!(w.effective_time.as_deref(), Some("03:12 PM UTC"));
+    assert_eq!(http.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn wttr_forecast_uses_local_date_near_midnight_in_non_utc_timezone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctx = context(dir.path());
+    ctx.time_zone = TimeZone::get("America/Los_Angeles").unwrap();
+    // 2026-12-08T05:00:00Z is 2026-12-07 21:00 PST (still Dec 7 locally, Dec 8 in UTC).
+    let target: Timestamp = "2026-12-08T05:00:00Z".parse().unwrap();
+    let cached_at: Timestamp = "2026-12-08T03:00:00Z".parse().unwrap();
+    ctx.now = Some(target);
+    std::fs::create_dir_all(dir.path().join("config")).unwrap();
+    let doc = json!({
+        "current_condition": [
+            { "weatherCode": "113", "temp_C": "15", "weatherDesc": [{ "value": "Clear" }], "localObsDateTime": "2026-12-07 07:00 PM" }
+        ],
+        "weather": [
+            { "date": "2026-12-07", "hourly": [
+                { "time": "2100", "weatherCode": "302", "tempC": "11", "weatherDesc": [{ "value": "Moderate rain" }] }
+            ] },
+            { "date": "2026-12-08", "hourly": [
+                { "time": "2100", "weatherCode": "113", "tempC": "18", "weatherDesc": [{ "value": "Clear" }] }
+            ] }
+        ]
+    });
+    std::fs::write(
+        &ctx.paths.cache,
+        json!({ "lat": 37.8, "lon": -122.4, "timestamp": cached_at.as_millisecond(), "data": doc })
+            .to_string(),
+    )
+    .unwrap();
+    let w = get_weather_data(&StubHttp::new(false), &ctx, 37.8, -122.4, target).await;
+    assert_eq!(w.source, WeatherSource::Forecast);
+    assert_eq!(w.precipitation, Precipitation::Rain);
+    assert_eq!(w.description.as_deref(), Some("Moderate rain"));
 }
 
 #[tokio::test]

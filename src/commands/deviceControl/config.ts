@@ -28,6 +28,7 @@ interface ConfigOptions {
   weather?: string;
   privacyOff: boolean;
   show?: boolean;
+  json?: boolean;
 }
 
 export default function registerConfig(program: Command, deps: CommandDeps) {
@@ -66,6 +67,7 @@ export default function registerConfig(program: Command, deps: CommandDeps) {
     .option('--weather <boolean>', 'Enable automatic weather fetching for auto-cct (default: false)')
     .option('--privacy-off', 'Show full coordinates and sensitive data', false)
     .option('--show', 'Show current configuration')
+    .option('--json', 'Print machine-readable JSON output (with --show)')
     .action(asyncCommand(handleConfig(deps)));
 }
 
@@ -101,19 +103,24 @@ function handleConfig(deps: CommandDeps) {
       const config = loadConfig() || {};
       const privacyOff = options.privacyOff === true;
 
-      const readPath = getConfigReadPath();
-      console.log(chalk.blue('Current configuration:'));
-      console.log(chalk.gray(`Config path: ${readPath ?? getConfigPath()}`));
-      if (readPath && readPath !== getConfigPath() && Object.keys(config).length > 0) {
-        console.log(chalk.gray(`Run any config update to migrate this file to ${getConfigPath()}.`));
-      }
-
       const displayConfig = { ...config };
       if (typeof displayConfig.latitude === 'number') {
         (displayConfig.latitude as unknown as string) = formatCoordinate(displayConfig.latitude, privacyOff);
       }
       if (typeof displayConfig.longitude === 'number') {
         (displayConfig.longitude as unknown as string) = formatCoordinate(displayConfig.longitude, privacyOff);
+      }
+
+      if (options.json) {
+        console.log(JSON.stringify(displayConfig, null, 2));
+        return;
+      }
+
+      const readPath = getConfigReadPath();
+      console.log(chalk.blue('Current configuration:'));
+      console.log(chalk.gray(`Config path: ${readPath ?? getConfigPath()}`));
+      if (readPath && readPath !== getConfigPath() && Object.keys(config).length > 0) {
+        console.log(chalk.gray(`Run any config update to migrate this file to ${getConfigPath()}.`));
       }
 
       console.log(JSON.stringify(displayConfig, null, 2));

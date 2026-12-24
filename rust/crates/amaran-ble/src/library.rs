@@ -88,6 +88,8 @@ struct Data {
     overrides: IndexMap<String, i64>,
     #[serde(default)]
     automatic_off: IndexMap<String, bool>,
+    #[serde(default)]
+    disconnected: IndexMap<String, bool>,
 }
 
 impl Default for Data {
@@ -101,6 +103,7 @@ impl Default for Data {
             steady: IndexMap::new(),
             overrides: IndexMap::new(),
             automatic_off: IndexMap::new(),
+            disconnected: IndexMap::new(),
         }
     }
 }
@@ -702,5 +705,31 @@ impl LocalLibrary {
             }
             Ok(())
         })
+    }
+
+    pub fn is_disconnected(&self, key: &str) -> bool {
+        self.data.lock().unwrap().disconnected.get(key) == Some(&true)
+    }
+
+    pub fn set_disconnected(&self, key: &str, disconnected: bool) -> Result<()> {
+        self.update(|data| {
+            if disconnected {
+                data.disconnected.insert(key.to_owned(), true);
+            } else {
+                data.disconnected.shift_remove(key);
+            }
+            Ok(())
+        })
+    }
+
+    pub fn disconnected_keys(&self) -> Vec<String> {
+        self.data
+            .lock()
+            .unwrap()
+            .disconnected
+            .iter()
+            .filter(|&(_, &disconnected)| disconnected)
+            .map(|(key, _)| key.clone())
+            .collect()
     }
 }

@@ -67,6 +67,10 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_lux_by_model: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_lux_by_light: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modifier_by_light: Option<Map<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub weather: Option<bool>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -607,9 +611,56 @@ impl Ctx {
         }
         Ok((status, Value::Object(out)))
     }
+    fn max_lux_by_light(
+        &mut self,
+        value: &Value,
+        path: &Path_,
+    ) -> Result<(Status, Value), ValidationError> {
+        let Value::Object(map) = value else {
+            self.type_issue("object", parsed_type(value), path);
+            return Ok((Status::Aborted, Value::Null));
+        };
+        let mut status = Status::Valid;
+        let mut out = Map::new();
+        for (key, entry) in map {
+            let p = path_with(path, key);
+            let (ks, kv) = self.trimmed(&Value::String(key.clone()), &p);
+            let (s, v) = self.max_lux(entry, &p)?;
+            status = status.max(ks).max(s);
+            if let Value::String(k) = kv {
+                out.insert(k, v);
+            }
+        }
+        if status == Status::Aborted {
+            return Ok((Status::Aborted, Value::Null));
+        }
+        Ok((status, Value::Object(out)))
+    }
+
+    fn modifier_by_light(&mut self, value: &Value, path: &Path_) -> (Status, Value) {
+        let Value::Object(map) = value else {
+            self.type_issue("object", parsed_type(value), path);
+            return (Status::Aborted, Value::Null);
+        };
+        let mut status = Status::Valid;
+        let mut out = Map::new();
+        for (key, entry) in map {
+            let p = path_with(path, key);
+            let (ks, kv) = self.trimmed(&Value::String(key.clone()), &p);
+            let (s, v) = self.trimmed(entry, &p);
+            status = status.max(ks).max(s);
+            if let Value::String(k) = kv {
+                out.insert(k, v);
+            }
+        }
+        if status == Status::Aborted {
+            return (Status::Aborted, Value::Null);
+        }
+        (status, Value::Object(out))
+    }
 }
 
-const KNOWN_KEYS: [&str; 22] = [
+const KNOWN_KEYS: [&str; 24] = [
     "backend",
     "wsUrl",
     "bleUrl",
@@ -631,6 +682,8 @@ const KNOWN_KEYS: [&str; 22] = [
     "autoStartApp",
     "maxLux",
     "maxLuxByModel",
+    "maxLuxByLight",
+    "modifierByLight",
     "weather",
 ];
 
@@ -695,6 +748,8 @@ pub fn validate(input: &Value) -> Result<Value, ValidationError> {
             "circadianDaemon" => ctx.circadian_daemon(value, &path),
             "maxLux" => ctx.max_lux(value, &path)?,
             "maxLuxByModel" => ctx.max_lux_by_model(value, &path)?,
+            "maxLuxByLight" => ctx.max_lux_by_light(value, &path)?,
+            "modifierByLight" => ctx.modifier_by_light(value, &path),
             _ => (Status::Valid, value.clone()),
         };
         status = status.max(s);

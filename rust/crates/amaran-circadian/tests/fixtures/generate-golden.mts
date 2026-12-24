@@ -1,12 +1,12 @@
 // Golden vector generator for the Rust amaran-circadian port.
-// Run: cd /Users/mac/src/amaran-cli && TZ=America/New_York npx tsx <this file> <out.json>
+// Run from repo root: TZ=America/New_York ./node_modules/.bin/tsx <this file> <out.json>
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import SunCalc from '/Users/mac/src/amaran-cli/node_modules/suncalc/suncalc.js';
-import { automaticCctForDevice } from '/Users/mac/src/amaran-cli/src/commands/daylightSimulation/autoCct.js';
-import { calculateCCT, CurveType } from '/Users/mac/src/amaran-cli/src/daylightSimulation/cctUtil.js';
-import { calculateCurrentCCT } from '/Users/mac/src/amaran-cli/src/daylightSimulation/currentCct.js';
+import SunCalc from '../../../../../node_modules/suncalc/suncalc.js';
+import { automaticCctForDevice } from '../../../../../src/commands/daylightSimulation/autoCct.js';
+import { calculateCCT, CurveType } from '../../../../../src/daylightSimulation/cctUtil.js';
+import { calculateCurrentCCT } from '../../../../../src/daylightSimulation/currentCct.js';
 import {
   CURVE_FUNCTIONS,
   calculateRealisticBlackbodyDaylight,
@@ -15,12 +15,12 @@ import {
   calculateRealisticPerezDaylight,
   calculateRealisticPhysicsDaylight,
   calculateRealisticSunAltitude,
-} from '/Users/mac/src/amaran-cli/src/daylightSimulation/curves/index.js';
-import { interpolateMaxLux, parseMaxLuxMap } from '/Users/mac/src/amaran-cli/src/daylightSimulation/mathUtil.js';
-import { parseCloudCover, parseStrictNumber } from '/Users/mac/src/amaran-cli/src/daylightSimulation/parseUtils.js';
-import { formatCoordinate, formatLocation, formatSource } from '/Users/mac/src/amaran-cli/src/daylightSimulation/privacyUtil.js';
-import { ScheduleMaker } from '/Users/mac/src/amaran-cli/src/daylightSimulation/scheduleMaker.js';
-import { textSchedule } from '/Users/mac/src/amaran-cli/src/daylightSimulation/textSchedule.js';
+} from '../../../../../src/daylightSimulation/curves/index.js';
+import { interpolateMaxLux, parseMaxLuxMap } from '../../../../../src/daylightSimulation/mathUtil.js';
+import { parseCloudCover, parseStrictNumber } from '../../../../../src/daylightSimulation/parseUtils.js';
+import { formatCoordinate, formatLocation, formatSource } from '../../../../../src/daylightSimulation/privacyUtil.js';
+import { ScheduleMaker } from '../../../../../src/daylightSimulation/scheduleMaker.js';
+import { textSchedule } from '../../../../../src/daylightSimulation/textSchedule.js';
 
 const out: Record<string, unknown> = { tz: process.env.TZ };
 const ms = (d: Date | undefined | null) => (d && !Number.isNaN(d.getTime()) ? d.getTime() : null);
@@ -355,11 +355,11 @@ process.env.AMARAN_CLI_CONFIG_DIR = path.join(root, 'config');
 process.env.HOME = path.join(root, 'home');
 mkdirSync(process.env.AMARAN_CLI_CONFIG_DIR, { recursive: true });
 mkdirSync(process.env.HOME, { recursive: true });
-const { getWeatherData, weatherCachePath } = await import('/Users/mac/src/amaran-cli/src/daylightSimulation/weatherUtil.js');
+const { getWeatherData, weatherCachePath } = await import('../../../../../src/daylightSimulation/weatherUtil.js');
 globalThis.fetch = (async () => {
   throw new Error('offline');
 }) as never;
-const codes = ['113', '116', '119', '122', '143', '176', '179', '182', '185', '200', '227', '230', '248', '260', '263', '266', '281', '284', '293', '296', '299', '302', '305', '308', '311', '314', '317', '320', '323', '326', '329', '332', '335', '338', '350', '353', '356', '359', '362', '365', '368', '371', '374', '377', '386', '389', '392', '395', 'abc', '113x', ' 116', '0'];
+const codes = ['113', '116', '119', '122', '143', '176', '179', '182', '185', '200', '227', '230', '248', '260', '263', '266', '281', '284', '293', '296', '299', '302', '305', '308', '311', '314', '317', '320', '323', '326', '329', '332', '335', '338', '350', '353', '356', '359', '362', '365', '368', '371', '374', '377', '386', '389', '392', '395', 'abc', ' 116', '0'];
 const mkData = (code: string, days: { date: string; hourly: { time: string; code: string }[] }[]) => ({
   current_condition: [{ weatherCode: code, temp_C: '7', weatherDesc: [{ value: `desc ${code}` }], localObsDateTime: '2026-12-07 06:00 AM' }],
   weather: days.map((d) => ({

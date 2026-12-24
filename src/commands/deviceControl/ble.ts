@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { realpathSync } from 'node:fs';
+import chalk from 'chalk';
 import type { Command } from 'commander';
 import { z } from 'zod';
 import type { CommandDeps, CommandOptions } from '../../deviceControl/types.js';
@@ -22,6 +23,63 @@ export default function registerBle(program: Command, deps: CommandDeps): void {
       } finally {
         await controller.disconnect();
       }
+    })
+  );
+  addStandardOptions(
+    ble
+      .command('disconnect <device>')
+      .description('Mark a fixture disconnected (away) so polling, circadian and bulk commands skip it')
+  ).action(
+    asyncCommand(async (deviceQuery: string, options: CommandOptions) => {
+      await runDeviceAction(
+        { deps, options: { ...options, backend: 'ble' }, deviceQuery, actionName: 'disconnect fixture' },
+        async (device, controller) => {
+          if (device.device_type === 'ble-group')
+            throw new Error('Disconnect applies to a single physical fixture, not a group');
+          const id = device.node_id as string;
+          const result = await commandCallbackResult((cb) => requireBleController(controller).disconnectLight(id, cb));
+          if (options.json) {
+            console.log(JSON.stringify(result, null, 2));
+          } else {
+            const label = device.device_name || device.name || id;
+            console.log(chalk.green(`✓ ${label} (${id}) marked disconnected (away)`));
+          }
+        },
+        async () => {
+          throw new Error('Specify a single fixture to disconnect');
+        }
+      );
+    })
+  );
+  addStandardOptions(
+    ble
+      .command('reconnect <device>')
+      .description('Reconnect a previously disconnected fixture (verifies live BLE readback unless --force is set)')
+      .option('--force', 'Reconnect without verifying live BLE readback')
+  ).action(
+    asyncCommand(async (deviceQuery: string, options: CommandOptions) => {
+      await runDeviceAction(
+        { deps, options: { ...options, backend: 'ble' }, deviceQuery, actionName: 'reconnect fixture' },
+        async (device, controller) => {
+          if (device.device_type === 'ble-group')
+            throw new Error('Reconnect applies to a single physical fixture, not a group');
+          const id = device.node_id as string;
+          const force = options.force === true;
+          const result = await commandCallbackResult((cb) =>
+            requireBleController(controller).reconnectLight(id, force, cb)
+          );
+          if (options.json) {
+            console.log(JSON.stringify(result, null, 2));
+          } else {
+            const label = device.device_name || device.name || id;
+            const suffix = force ? 'reconnected (forced; live BLE check skipped)' : 'reconnected (verified over BLE)';
+            console.log(chalk.green(`✓ ${label} (${id}) ${suffix}`));
+          }
+        },
+        async () => {
+          throw new Error('Specify a single fixture to reconnect');
+        }
+      );
     })
   );
   addStandardOptions(
@@ -238,7 +296,9 @@ export default function registerBle(program: Command, deps: CommandDeps): void {
           );
         },
         async (controller) => {
-          for (const device of controller.getDevices().filter((item) => item.device_type === 'ble-light'))
+          for (const device of controller
+            .getDevices()
+            .filter((item) => item.device_type === 'ble-light' && item.disconnected !== true))
             console.log(
               device.node_id,
               JSON.stringify(
@@ -337,9 +397,41 @@ export default function registerBle(program: Command, deps: CommandDeps): void {
       }
     })
   );
+  addStandardOptions(
+    ble
+      .command('mqtt')
+      .description('Bridge the local BLE daemon to MQTT with Home Assistant autodiscovery')
+      .option('--broker <broker>', 'MQTT broker host[:port] or mqtt(s):// URL (or AMARAN_MQTT_BROKER)')
+      .option('--username <user>', 'MQTT username (or AMARAN_MQTT_USERNAME)')
+      .option('--password <pass>', 'MQTT password (or AMARAN_MQTT_PASSWORD)')
+      .option('--mqtt-client-id <id>', 'MQTT client ID', 'amaran-cli')
+      .option('--topic-prefix <prefix>', 'Base MQTT topic prefix', 'amaran')
+      .option('--discovery-prefix <prefix>', 'Home Assistant MQTT discovery prefix', 'homeassistant')
+      .option('--poll-seconds <seconds>', 'State poll interval in seconds', '10')
+  ).action(
+    asyncCommand(async (options: CommandOptions) => {
+      const broker = (options.broker as string | undefined) || process.env.AMARAN_MQTT_BROKER;
+      if (!broker) throw new Error('MQTT broker address is required (--broker or AMARAN_MQTT_BROKER)');
+      const config = deps.loadConfig?.();
+      const { runMqttBridge } = await import('../../ble/mqtt.js');
+      await runMqttBridge({
+        broker,
+        username: (options.username as string | undefined) || process.env.AMARAN_MQTT_USERNAME,
+        password: (options.password as string | undefined) || process.env.AMARAN_MQTT_PASSWORD,
+        clientId: String(options.mqttClientId ?? 'amaran-cli'),
+        topicPrefix: String(options.topicPrefix ?? 'amaran'),
+        discoveryPrefix: String(options.discoveryPrefix ?? 'homeassistant'),
+        pollSeconds: Number(options.pollSeconds ?? 10),
+        bleUrl: options.url || config?.bleUrl || 'http://127.0.0.1:2708',
+        bleApiKey: config?.bleApiKey,
+      });
+    })
+  );
   ble
     .command('service <action>')
-    .description('Manage the macOS user daemon: install, start, stop or status')
+    .description(
+      'Manage the user BLE daemon service (macOS launchd / Linux systemd): install, start, stop, status or uninstall'
+    )
     .action(
       asyncCommand(async (action: string) => {
         const { manageBleService } = await import('../../ble/service.js');

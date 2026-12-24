@@ -22,10 +22,19 @@
     </div>
     <div class="nav-tools">
       <button id="refresh" type="button" title="Read state back from every fixture">Refresh</button>
+      <button id="auth-logout" type="button" hidden title="Sign out of this dashboard session">Sign out</button>
       <a href="/health" target="_blank" rel="noreferrer" title="Open the raw /health API response">API</a>
     </div>
   </nav>
   <main>
+    <section id="auth-gate" class="wide auth-gate" hidden>
+      <div class="section-head"><h2>Daemon authentication required</h2><span>Enter the configured BLE API key to unlock the dashboard</span></div>
+      <form id="auth-form" class="inline-form">
+        <label>API key <input id="auth-key" type="password" autocomplete="current-password" placeholder="Bearer key"></label>
+        <div class="button-row"><button type="submit" class="primary">Unlock</button><span id="auth-error" class="hint"></span></div>
+      </form>
+    </section>
+
     <section class="wide live" data-panel="always"><div class="section-head"><h2>Live status</h2><span>Readback, not assumed state</span></div>
       <div class="selection-bar"><div id="selection" class="chips" role="group" aria-label="Lights the controls apply to"></div><span id="selection-summary" class="hint"></span></div>
       <div id="fixture-cards" class="cards"></div></section>
@@ -103,6 +112,70 @@
       <div class="button-row"><button id="hold" class="primary">Hold</button><button id="resume">Resume</button><button id="override-status">Status</button></div></div>
     </section>
 
+    <section class="wide" data-panel="circadian">
+      <div class="section-head"><h2>Per-light circadian targets</h2><span id="targets-table-meta">Effective target per fixture at the current schedule point</span></div>
+      <div class="table-wrap">
+        <table id="circadian-targets-table" class="data-table">
+          <thead>
+            <tr><th>Fixture</th><th>Native CCT</th><th>Service max</th><th>Status</th><th>Target CCT</th><th>Target brightness</th><th>Est. lux</th></tr>
+          </thead>
+          <tbody id="circadian-targets-body"><tr><td colspan="7" class="muted-cell">Waiting for circadian data…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="wide" data-panel="circadian">
+      <div class="section-head"><h2>Schedule table &amp; sun times</h2><span id="circadian-table-meta">Select a date or curve preset to inspect</span></div>
+      <div class="table-toolbar">
+        <label>Date <input id="table-date" type="date"></label>
+        <div class="chips" aria-label="Date presets">
+          <button type="button" data-table-date="today">Today</button>
+          <button type="button" data-table-date="summer">Jun 21</button>
+          <button type="button" data-table-date="winter">Dec 21</button>
+        </div>
+        <label>Interval
+          <select id="table-interval">
+            <option value="15">15 min</option>
+            <option value="30" selected>30 min</option>
+            <option value="60">60 min</option>
+          </select>
+        </label>
+        <label>Curves
+          <select id="table-curves">
+            <option value="all" selected>All curves (10)</option>
+            <option value="active">Active curve only</option>
+            <option value="cie-daylight,sun-altitude,perez-daylight,physics,blackbody,hazy">Realistic (6)</option>
+            <option value="hann,wider-middle-small,wider-middle-medium,wider-middle-large">Mathematical (4)</option>
+          </select>
+        </label>
+        <label>Weather preview
+          <select id="table-weather">
+            <option value="configured" selected>Configured / Live</option>
+            <option value="clear">Clear sky</option>
+            <option value="cloudy50">50% cloudy</option>
+            <option value="overcast">Overcast (100%)</option>
+            <option value="rain">Rain</option>
+            <option value="snow">Snow</option>
+          </select>
+        </label>
+        <div class="button-row">
+          <button id="table-load" type="button" class="primary">Refresh table</button>
+          <button id="table-csv" type="button">Export CSV</button>
+        </div>
+      </div>
+
+      <h3 class="subhead">Astronomical sun times</h3>
+      <div id="sun-times-grid" class="sun-times-grid"></div>
+
+      <h3 class="subhead">Daily CCT / intensity schedule</h3>
+      <div id="circadian-table-wrap" class="table-wrap schedule-table-wrap">
+        <table id="circadian-schedule-table" class="data-table">
+          <thead id="circadian-table-head"></thead>
+          <tbody id="circadian-table-body"><tr><td class="muted-cell">Loading schedule table…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
     <section class="wide" data-panel="create"><h2>Native effects</h2><p id="effect-note" class="cap-note"></p><div class="grid compact">
       <label>Effect <select id="effect"></select></label><label>Brightness % <input id="effect-brightness" type="number" min="0" max="100" value="5"></label>
       <label>Frequency 1-10 <input id="effect-frequency" type="number" min="1" max="10" value="5"></label>
@@ -128,6 +201,18 @@
       </div>
     </section>
 
+    <section class="wide" data-panel="system">
+      <div class="section-head"><h2>Fixtures, capabilities &amp; photometrics</h2><span>Active calibration curves and hardware capabilities</span></div>
+      <div class="table-wrap">
+        <table id="fixtures-info-table" class="data-table">
+          <thead>
+            <tr><th>Fixture</th><th>Model</th><th>Address</th><th>Native CCT</th><th>HSI</th><th>G/M</th><th>Effects</th><th>Full-output lux curve (1 m)</th></tr>
+          </thead>
+          <tbody id="fixtures-info-body"><tr><td colspan="8" class="muted-cell">Loading fixture capabilities…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
     <section class="wide" data-panel="system"><h2>Groups</h2><div class="grid compact four"><label>Group ID/name <input id="group-id"></label><label>New name <input id="group-name"></label><label>Fixture key <input id="group-member"></label><label>Native address (optional) <input id="group-address" placeholder="0xc100"></label></div>
       <div class="button-row"><button id="group-list">List/show</button><button id="group-create">Create</button><button id="group-rename">Rename</button><button id="group-add">Add member</button><button id="group-remove">Remove member</button><span class="divider"></span><button id="group-native-enable">Native enable</button><button id="group-native-sync">Native sync</button><button id="group-native-disable">Native disable</button><span class="divider"></span><button id="group-delete" class="danger">Delete</button></div>
     </section>
@@ -140,7 +225,7 @@
       <h3 class="subhead">Amaran Desktop import</h3><label>Desktop database path <input id="database-path"></label><div class="button-row"><button id="desktop-preview">Preview Desktop import</button><button id="desktop-apply">Apply Desktop import</button><button id="mesh-import-keys">Import Device Keys</button></div>
     </section>
 
-    <section class="half" data-panel="system"><h2>Dashboard settings</h2><div class="grid two"><label>Title <input id="setting-title"></label><label>Refresh seconds <input id="setting-refresh" type="number" min="5" max="300"></label><label>Default transition seconds <input id="setting-transition" type="number" min=".5" max="20" step=".5"></label><label>Fixture order (comma-separated keys) <input id="setting-order"></label></div><label>Fixture labels JSON <input id="setting-labels" value="{}" spellcheck="false"></label><div class="button-row"><button id="save-settings" class="primary">Save settings</button></div></section>
+    <section class="half" data-panel="system"><h2>Dashboard settings</h2><div class="grid two"><label>Title <input id="setting-title"></label><label>Font <select id="setting-font"><option value="system">System default</option><option value="atkinson-hyperlegible">Atkinson Hyperlegible</option></select></label><label>Refresh seconds <input id="setting-refresh" type="number" min="5" max="300"></label><label>Default transition seconds <input id="setting-transition" type="number" min=".5" max="20" step=".5"></label><label>Fixture order (comma-separated keys) <input id="setting-order"></label></div><label>Fixture labels JSON <input id="setting-labels" value="{}" spellcheck="false"></label><div class="button-row"><button id="save-settings" class="primary">Save settings</button></div></section>
 
     <section class="wide activity" data-panel="always"><details id="activity"><summary><h2>Activity</h2><span id="activity-latest" class="activity-latest">Ready.</span><button id="clear-log" type="button">Clear</button></summary><pre id="log">Ready.</pre></details></section>
   </main>

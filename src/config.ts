@@ -54,6 +54,56 @@ export const DEFAULT_MAX_LUX_BY_MODEL: Readonly<Record<'200x' | '200x-s' | '150c
   'ray-120c': { '2300': 4770, '3200': 6850, '4300': 6770, '5600': 6520, '6500': 6370, '10000': 5830 },
 };
 
+/**
+ * Built-in 1 m modifier photometric curves from docs/PHOTOMETRICS.md, keyed by model and modifier name.
+ */
+export const MODIFIER_LUX_BY_MODEL: Readonly<
+  Record<'200x' | '200x-s' | '150c' | 'ray-120c', Readonly<Record<string, MaxLuxCalibration>>>
+> = {
+  '200x': {
+    'hyper-reflector': { '2700': 34600, '3200': 42300, '4300': 43100, '5600': 51600, '6500': 46800 },
+  },
+  '200x-s': {
+    'hyper-reflector': { '2700': 35000, '3200': 40200, '4300': 42600, '5600': 45400, '6500': 42900 },
+  },
+  '150c': {
+    'hyper-reflector': { '2500': 12380, '3200': 13680, '4300': 15110, '5600': 15610, '7500': 16510 },
+    'fresnel-2x-flood': { '2500': 13020, '3200': 14420, '4300': 15960, '5600': 16580, '7500': 17490 },
+    'fresnel-2x-spot': { '2500': 26340, '3200': 29120, '4300': 32300, '5600': 33500, '7500': 35300 },
+    'spotlight-se-19': { '2500': 18740, '3200': 20470, '4300': 22160, '5600': 22330, '7500': 23910 },
+    'spotlight-se-36': { '2500': 6150, '3200': 6680, '4300': 7210, '5600': 7260, '7500': 7760 },
+  },
+  'ray-120c': {
+    'octa-dome-30': { '2300': 1968, '3200': 2497, '4300': 2470, '5600': 2378, '6500': 2326, '10000': 2128 },
+    'mini-reflector': { '2300': 24500, '3200': 35600, '4300': 35400, '5600': 34000, '6500': 33300, '10000': 30500 },
+    'mini-fresnel-spot-15': {
+      '2300': 29900,
+      '3200': 43100,
+      '4300': 42600,
+      '5600': 41100,
+      '6500': 40200,
+      '10000': 36800,
+    },
+    'mini-fresnel-flood-30': {
+      '2300': 11540,
+      '3200': 16620,
+      '4300': 16480,
+      '5600': 15840,
+      '6500': 15520,
+      '10000': 14190,
+    },
+  },
+};
+
+export function modifierLuxFor(
+  model: '200x' | '200x-s' | '150c' | 'ray-120c',
+  modifier: string
+): MaxLuxCalibration | undefined {
+  const normalized = modifier.trim().toLowerCase();
+  if (normalized === 'bare') return DEFAULT_MAX_LUX_BY_MODEL[model];
+  return MODIFIER_LUX_BY_MODEL[model]?.[normalized];
+}
+
 export const ConfigSchema = z
   .object({
     backend: z.enum(['ble', 'desktop', 'websocket']).optional(),
@@ -93,6 +143,8 @@ export const ConfigSchema = z
       })
       .strict()
       .optional(),
+    maxLuxByLight: z.record(z.string().trim().min(1), MaxLuxCalibrationSchema).optional(),
+    modifierByLight: z.record(z.string().trim().min(1), z.string().trim().min(1)).optional(),
     weather: z.boolean().optional(),
   })
   .passthrough()

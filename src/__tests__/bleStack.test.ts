@@ -1605,4 +1605,142 @@ describe('verified command execution', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+  it('supports optional API key auth (Bearer + dashboard session cookie) and SSE /events push', async () => {
+    const link = fakeLink();
+    const library = new LocalLibrary();
+    const server = createBleServer(new VerifiedController(config, link, library), library, { apiKey: 'secret-token' });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('No test address');
+    const base = `http://127.0.0.1:${address.port}`;
+    try {
+      // Unauthenticated API call is rejected with 401, while dashboard HTML remains reachable.
+      const unauth = await fetch(`${base}/health`);
+      expect(unauth.status).toBe(401);
+      expect(await unauth.json()).toMatchObject({ ok: false, authRequired: true });
+      expect((await fetch(`${base}/dashboard`)).status).toBe(200);
+
+      // Bearer token succeeds.
+      const authed = await fetch(`${base}/health`, { headers: { authorization: 'Bearer secret-token' } });
+      expect(authed.status).toBe(200);
+      expect(await authed.json()).toMatchObject({ ok: true, features: { events: true } });
+
+      // Dashboard session cookie exchange via /dashboard/auth.
+      const badLogin = await fetch(`${base}/dashboard/auth`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ apiKey: 'wrong' }),
+      });
+      expect(badLogin.status).toBe(401);
+
+      const login = await fetch(`${base}/dashboard/auth`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ apiKey: 'secret-token' }),
+      });
+      expect(login.status).toBe(200);
+      const cookie = login.headers.get('set-cookie')?.split(';')[0] ?? '';
+      expect(cookie).toContain('amaran_session=');
+      expect((await fetch(`${base}/health`, { headers: { cookie } })).status).toBe(200);
+
+      // SSE /events streams an initial frame and broadcasts live mutations.
+      const ac = new AbortController();
+      const streamRes = await fetch(`${base}/events`, { headers: { cookie }, signal: ac.signal });
+      expect(streamRes.status).toBe(200);
+      expect(streamRes.headers.get('content-type')).toContain('text/event-stream');
+      const reader = streamRes.body?.getReader();
+      if (!reader) throw new Error('Expected SSE reader');
+      const first = new TextDecoder().decode((await reader.read()).value);
+      expect(first).toContain(': connected');
+
+      await fetch(`${base}/lights/desk/on`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie },
+        body: '{}',
+      });
+      const second = new TextDecoder().decode((await reader.read()).value);
+      expect(second).toContain('event: changed');
+      ac.abort();
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+  it('persists disconnected fixtures, skips them in circadian/polling/bulk ops, and verifies live reconnect', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'amaran-disconnect-'));
+    dirs.push(dir);
+    const link = fakeLink();
+    const desk = link.states.get(6);
+    const back = link.states.get(10);
+    if (!desk || !back) throw new Error('Missing fixtures');
+    desk.sleep = false;
+    back.sleep = false;
+    const library = new LocalLibrary(dir);
+    const controller = new VerifiedController(config, link, library);
+    const server = createBleServer(controller, library);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('No test address');
+    const base = `http://127.0.0.1:${address.port}`;
+    try {
+      const client = await BleHttpController.connect(base);
+      const disconnected = await commandCallbackResult((cb) => client.disconnectLight('desk', cb));
+      expect(disconnected).toMatchObject({ key: 'desk', disconnected: true });
+
+      // Persists in library.json across restarts.
+      expect(new LocalLibrary(dir).isDisconnected('desk')).toBe(true);
+      expect(new LocalLibrary(dir).disconnectedKeys()).toEqual(['desk']);
+
+      // /health advertises disconnected flag and deviceDisconnect feature.
+      const health = (await commandCallbackResult((cb) => client.getHealth(cb))) as {
+        data: { features: Record<string, boolean>; lights: { key: string; disconnected: boolean }[] };
+      };
+      expect(health.data.features.deviceDisconnect).toBe(true);
+      expect(health.data.lights.find((l) => l.key === 'desk')?.disconnected).toBe(true);
+      expect(health.data.lights.find((l) => l.key === 'back')?.disconnected).toBe(false);
+
+      // Automatic CCT skips disconnected fixture with zero BLE reads/sends.
+      link.readState.mockClear();
+      link.send.mockClear();
+      await expect(commandCallbackResult((cb) => client.setAutomaticCCT('desk', 4500, 500, cb))).resolves.toMatchObject(
+        { skipped: true, reason: 'disconnected' }
+      );
+      expect(link.readState).not.toHaveBeenCalled();
+      expect(link.send).not.toHaveBeenCalled();
+
+      // Explicit single-fixture commands fail fast.
+      await expect(commandCallbackResult((cb) => client.turnLightOn('desk', cb))).rejects.toThrow(
+        'marked disconnected'
+      );
+
+      // Bulk "all" and /dashboard/status skip desk without touching address 6.
+      const batch = await commandCallbackResult((cb) => client.batch('all', 'off', {}, false, cb));
+      expect(batch).toMatchObject({ states: { back: { sleep: true } } });
+      expect((batch as { states: Record<string, unknown> }).states.desk).toBeUndefined();
+      const dash = await fetch(`${base}/dashboard/status`).then((r) => r.json());
+      expect(dash.ok).toBe(true);
+      expect(dash.result.lighting.desk).toBeUndefined();
+      expect(dash.result.lighting.back).toBeDefined();
+
+      // Live reconnect fails while fixture is unreachable and stays disconnected.
+      link.readState.mockRejectedValueOnce(new Error('timeout'));
+      link.readState.mockRejectedValueOnce(new Error('timeout'));
+      link.readState.mockRejectedValueOnce(new Error('timeout'));
+      await expect(commandCallbackResult((cb) => client.reconnectLight('desk', false, cb))).rejects.toThrow('--force');
+      expect(library.isDisconnected('desk')).toBe(true);
+
+      // Live reconnect succeeds once the fixture answers.
+      const reconnected = await commandCallbackResult((cb) => client.reconnectLight('desk', false, cb));
+      expect(reconnected).toMatchObject({ key: 'desk', disconnected: false, verified: true });
+      expect(library.isDisconnected('desk')).toBe(false);
+
+      // Force reconnect clears away state without live BLE read.
+      await commandCallbackResult((cb) => client.disconnectLight('desk', cb));
+      link.readState.mockClear();
+      const forced = await commandCallbackResult((cb) => client.reconnectLight('desk', true, cb));
+      expect(forced).toMatchObject({ key: 'desk', disconnected: false, verified: false });
+      expect(link.readState).not.toHaveBeenCalled();
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });

@@ -6,7 +6,13 @@
     "useIgnoreFile": true
   },
   "files": {
-    "includes": ["src/**/*.ts", "src/**/*.js", "scripts/**/*.ts", "scripts/**/*.js"],
+    "includes": [
+      "src/**/*.ts",
+      "src/**/*.js",
+      "scripts/**/*.ts",
+      "scripts/**/*.js",
+      "dashboard/**/*.js"
+    ],
     "ignoreUnknown": false
   },
   "formatter": {
@@ -121,6 +127,28 @@
         "rules": {
           "suspicious": {
             "noExplicitAny": "off"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["dashboard/**/*.js"],
+      "linter": {
+        "rules": {
+          "style": {
+            "useTemplate": "off"
+          },
+          "suspicious": {
+            "noAssignInExpressions": "off",
+            "noEmptyBlockStatements": "off",
+            "noDoubleEquals": "off"
+          },
+          "performance": {
+            "noDelete": "off"
+          },
+          "correctness": {
+            "noUnusedVariables": "off",
+            "noUndeclaredVariables": "off"
           }
         }
       }

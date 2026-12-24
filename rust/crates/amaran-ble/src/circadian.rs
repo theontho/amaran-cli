@@ -8,6 +8,7 @@
 //! "Circadian dashboard status is unavailable" and the health features
 //! `circadianDashboard`/`circadianSettings` are `false`.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -27,6 +28,10 @@ pub trait CircadianService: Send + Sync {
     /// Applies `POST /dashboard/circadian/settings` and returns the new status.
     async fn update_settings(&self, _body: Args) -> Result<Value> {
         Err(BleError::msg("Circadian settings are unavailable"))
+    }
+    /// Computes the multi-curve circadian schedule table and sun times for `GET /dashboard/circadian/table`.
+    async fn schedule_table(&self, _query: &BTreeMap<String, String>) -> Result<Value> {
+        Err(BleError::msg("Circadian schedule table is unavailable"))
     }
     fn supports_settings(&self) -> bool {
         true
@@ -87,6 +92,9 @@ impl CircadianService for CachedCircadian {
         let value = self.inner.status().await?;
         *self.cache.lock().unwrap() = Some((now_ms() + 30_000, value.clone()));
         Ok(value)
+    }
+    async fn schedule_table(&self, query: &BTreeMap<String, String>) -> Result<Value> {
+        self.inner.schedule_table(query).await
     }
     fn supports_settings(&self) -> bool {
         self.inner.supports_settings()

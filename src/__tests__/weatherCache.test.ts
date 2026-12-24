@@ -4,6 +4,21 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getWeatherData, weatherCachePath } from '../daylightSimulation/weatherUtil.js';
 
+const openMeteoCloudy = {
+  current: {
+    time: '2026-12-07T06:00',
+    cloud_cover: 65,
+    weather_code: 3,
+    temperature_2m: 12.4,
+  },
+  hourly: {
+    time: ['2026-12-07T06:00', '2026-12-07T09:00'],
+    cloud_cover: [65, 85],
+    weather_code: [3, 61],
+    temperature_2m: [12.4, 10.2],
+  },
+};
+
 const cloudy = {
   current_condition: [
     { weatherCode: '122', temp_C: '12', weatherDesc: [{ value: 'Overcast' }], localObsDateTime: '2026-12-07 06:00 AM' },
@@ -16,7 +31,7 @@ const cloudy = {
   ],
 };
 
-describe('weather cache', () => {
+describe('weather cache & providers', () => {
   let root: string;
   const env = { ...process.env };
 
@@ -32,38 +47,53 @@ describe('weather cache', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  it('caches in the config directory and serves later runs without fetching', async () => {
-    const fetch = vi.fn(async () => new Response(JSON.stringify(cloudy)));
+  it('uses Open-Meteo smooth cloud cover and caches in the config directory', async () => {
+    const fetch = vi.fn(async (url: string) => {
+      expect(url).toContain('api.open-meteo.com/v1/forecast');
+      return new Response(JSON.stringify(openMeteoCloudy));
+    });
     vi.stubGlobal('fetch', fetch);
 
-    expect((await getWeatherData(37.8, -122.4)).source).toBe('api');
+    const first = await getWeatherData(37.8, -122.4);
+    expect(first.source).toBe('api');
+    expect(first.cloudCover).toBeCloseTo(0.65);
+    expect(first.precipitation).toBe('none');
+    expect(first.description).toBe('Overcast');
     expect(existsSync(weatherCachePath())).toBe(true);
-    expect((await getWeatherData(37.8, -122.4)).source).toBe('cache');
+
+    const second = await getWeatherData(37.8, -122.4);
+    expect(second.source).toBe('cache');
+    expect(second.cloudCover).toBeCloseTo(0.65);
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
-  it('accepts the current wttr.in format without localObsDateTime', async () => {
+  it('falls back to wttr.in when Open-Meteo fails, including formats without localObsDateTime', async () => {
     const [current] = cloudy.current_condition;
     const { localObsDateTime: _dropped, ...rest } = current;
-    const response = { ...cloudy, current_condition: [{ ...rest, observation_time: '03:12 PM' }] };
-    vi.stubGlobal('fetch', async () => new Response(JSON.stringify(response)));
+    const wttrResponse = { ...cloudy, current_condition: [{ ...rest, observation_time: '03:12 PM' }] };
+    const fetch = vi.fn(async (url: string) => {
+      if (url.includes('open-meteo')) return new Response('upstream error', { status: 503 });
+      return new Response(JSON.stringify(wttrResponse));
+    });
+    vi.stubGlobal('fetch', fetch);
 
     const weather = await getWeatherData(37.8, -122.4);
 
     expect(weather.source).toBe('api');
     expect(weather.description).toBe('Overcast');
     expect(weather.effectiveTime).toBe('03:12 PM UTC');
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
 
   it('keeps fetched weather when the cache cannot be written', async () => {
     writeFileSync(path.join(root, 'config'), 'not a directory');
-    vi.stubGlobal('fetch', async () => new Response(JSON.stringify(cloudy)));
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify(openMeteoCloudy)));
 
     const weather = await getWeatherData(37.8, -122.4);
 
     expect(weather.source).toBe('api');
     expect(weather.description).toBe('Overcast');
-    expect(weather.cloudCover).toBeGreaterThan(0);
+    expect(weather.cloudCover).toBeCloseTo(0.65);
   });
 
   it('gives up on a weather service that accepts the connection but never answers', async () => {
@@ -83,7 +113,7 @@ describe('weather cache', () => {
     expect(weather).toMatchObject({ cloudCover: 0, precipitation: 'none' });
   });
 
-  it('still reads a cache written by older versions to the home directory', async () => {
+  it('still reads a legacy wttr.in cache written to the home directory', async () => {
     writeFileSync(
       path.join(process.env.HOME as string, '.amaran-cli-weather.json'),
       JSON.stringify({ lat: 37.8, lon: -122.4, timestamp: Date.now(), data: cloudy })

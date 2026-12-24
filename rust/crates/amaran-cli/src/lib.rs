@@ -17,6 +17,7 @@ pub mod desktop;
 pub mod devices;
 pub mod graph;
 pub mod js;
+pub mod mqtt;
 pub mod service;
 pub mod service_log;
 pub mod style;
@@ -72,7 +73,7 @@ where
     let daemon = matches!(
         &subcommand,
         cli::Command::Ble {
-            command: cli::BleCommand::Serve { .. }
+            command: cli::BleCommand::Serve { .. } | cli::BleCommand::Mqtt { .. }
         }
     );
     let mut builder = if daemon {

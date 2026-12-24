@@ -229,7 +229,10 @@ impl BleAdapter for BtleplugAdapter {
 
     async fn stop_scan(&self) -> Result<()> {
         self.scan.lock().unwrap().generation = self.scans.fetch_add(1, Ordering::SeqCst) + 1;
-        self.adapter().await?.stop_scan().await.map_err(ble)
+        match self.adapter.get() {
+            Some(adapter) => adapter.stop_scan().await.map_err(ble),
+            None => Ok(()),
+        }
     }
 
     async fn clear_scan_cache(&self) {

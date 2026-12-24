@@ -67,6 +67,45 @@ pub fn embedded_dashboard_asset(name: &str) -> Option<&'static str> {
     }
 }
 
+/// Binary static dashboard assets (such as bundled local fonts) compiled into
+/// the binary.
+pub fn embedded_dashboard_binary_asset(name: &str) -> Option<&'static [u8]> {
+    match name {
+        "fonts/atkinson-hyperlegible-next-latin-400.woff2" => Some(include_bytes!(
+            "../dashboard/fonts/atkinson-hyperlegible-next-latin-400.woff2"
+        )),
+        "fonts/atkinson-hyperlegible-next-latin-700.woff2" => Some(include_bytes!(
+            "../dashboard/fonts/atkinson-hyperlegible-next-latin-700.woff2"
+        )),
+        _ => None,
+    }
+}
+
+/// Reads a binary static dashboard asset from disk, falling back to the
+/// embedded copy when no explicit dashboard directory is configured.
+pub fn read_dashboard_binary_asset(override_dir: Option<&Path>, name: &str) -> Result<Vec<u8>> {
+    let explicit = override_dir.is_some()
+        || std::env::var_os(DASHBOARD_DIR_ENV).is_some_and(|value| !value.is_empty());
+    let dir = match resolve_dashboard_dir(override_dir) {
+        Ok(dir) => dir,
+        Err(error) => {
+            return embedded_dashboard_binary_asset(name)
+                .map(|bytes| bytes.to_vec())
+                .ok_or(error);
+        }
+    };
+    let path = dir.join(name);
+    std::fs::read(&path).or_else(|error| {
+        if !explicit && let Some(embedded) = embedded_dashboard_binary_asset(name) {
+            return Ok(embedded.to_vec());
+        }
+        Err(BleError::msg(format!(
+            "Failed to read dashboard asset {}: {error}",
+            path.display()
+        )))
+    })
+}
+
 /// Reads a static dashboard asset from disk on each request, so edits take
 /// effect on browser reload without recompiling. An explicit directory
 /// (`--dashboard-dir` or the environment variable) must hold the file; without
@@ -96,7 +135,7 @@ pub fn read_dashboard_asset(override_dir: Option<&Path>, name: &str) -> Result<S
 
 #[cfg(test)]
 mod embedded_tests {
-    use super::embedded_dashboard_asset;
+    use super::{embedded_dashboard_asset, embedded_dashboard_binary_asset};
 
     #[test]
     fn embedded_dashboard_matches_the_shared_folder() {
@@ -114,7 +153,47 @@ mod embedded_tests {
                 "{name}"
             );
         }
+        for name in [
+            "fonts/atkinson-hyperlegible-next-latin-400.woff2",
+            "fonts/atkinson-hyperlegible-next-latin-700.woff2",
+        ] {
+            let on_disk = std::fs::read(dir.join(name)).unwrap();
+            assert_eq!(
+                embedded_dashboard_binary_asset(name),
+                Some(on_disk.as_slice()),
+                "{name}"
+            );
+        }
         assert_eq!(embedded_dashboard_asset("other.txt"), None);
+        assert_eq!(embedded_dashboard_binary_asset("fonts/other.woff2"), None);
+    }
+
+    #[test]
+    fn per_fixture_lux_and_modifier_precedence() {
+        use super::{JsNumber, LuxCalibration, LuxSettings, full_output_lux};
+
+        let mut settings = LuxSettings::default();
+        settings
+            .modifier_by_light
+            .insert("ray".into(), "octa-dome-30".into());
+        settings
+            .by_light
+            .insert("desk".into(), LuxCalibration::Fixed(JsNumber(9000.0)));
+
+        // Custom per-fixture curve wins over model defaults.
+        assert_eq!(
+            full_output_lux(settings.for_fixture("desk", "200x-s"), 5600.0),
+            Some(9000.0)
+        );
+        // Modifier preset applies only to the configured light, not other fixtures of the same model.
+        assert_eq!(
+            full_output_lux(settings.for_fixture("ray", "ray-120c"), 5600.0),
+            Some(2378.0)
+        );
+        assert_eq!(
+            full_output_lux(settings.for_fixture("other-ray", "ray-120c"), 5600.0),
+            Some(6520.0)
+        );
     }
 }
 
@@ -144,7 +223,8 @@ pub enum LuxCalibration {
     ByKelvin(IndexMap<String, JsNumber>),
 }
 
-/// Lux calibration from the app config (`maxLux` and `maxLuxByModel`).
+/// Lux calibration from the app config (`maxLux`, `maxLuxByModel`,
+/// `maxLuxByLight`, and `modifierByLight`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LuxSettings {
@@ -152,17 +232,178 @@ pub struct LuxSettings {
     pub max_lux: Option<LuxCalibration>,
     #[serde(default, rename = "maxLuxByModel")]
     pub by_model: IndexMap<String, LuxCalibration>,
+    #[serde(default, rename = "maxLuxByLight")]
+    pub by_light: IndexMap<String, LuxCalibration>,
+    #[serde(default, rename = "modifierByLight")]
+    pub modifier_by_light: IndexMap<String, String>,
 }
 
 impl LuxSettings {
-    /// The calibration used for a fixture model: `maxLuxByModel[model]`, then
-    /// the built-in photometrics for the model, then the model-agnostic `maxLux`.
+    /// The calibration used for a fixture model (ignoring per-fixture overrides):
+    /// `maxLuxByModel[model]`, then the built-in photometrics for the model, then `maxLux`.
     pub fn for_model(&self, model: &str) -> Option<&LuxCalibration> {
         self.by_model
             .get(model)
             .or_else(|| default_lux_by_model().get(model))
             .or(self.max_lux.as_ref())
     }
+
+    /// The calibration used for a specific fixture:
+    /// 1. `maxLuxByLight[key]`
+    /// 2. `modifierByLight[key]` looked up in built-in photometrics for `(model, modifier)`
+    /// 3. `maxLuxByModel[model]`
+    /// 4. Built-in bare photometrics for `model`
+    /// 5. Model-agnostic `maxLux`
+    pub fn for_fixture(&self, key: &str, model: &str) -> Option<&LuxCalibration> {
+        if let Some(cal) = self.by_light.get(key) {
+            return Some(cal);
+        }
+        if let Some(modifier) = self.modifier_by_light.get(key)
+            && let Some(cal) = modifier_lux_for(model, modifier)
+        {
+            return Some(cal);
+        }
+        self.for_model(model)
+    }
+}
+
+/// Built-in 1 m modifier photometric curves from `docs/PHOTOMETRICS.md`, keyed by `(model, modifier)`.
+pub fn modifier_lux_for(model: &str, modifier: &str) -> Option<&'static LuxCalibration> {
+    static MODIFIERS: std::sync::OnceLock<IndexMap<(&'static str, &'static str), LuxCalibration>> =
+        std::sync::OnceLock::new();
+    let normalized = modifier.trim().to_ascii_lowercase();
+    if normalized == "bare" {
+        return default_lux_by_model().get(model);
+    }
+    let map = MODIFIERS.get_or_init(|| {
+        let table = |points: &[(u32, f64)]| {
+            LuxCalibration::ByKelvin(
+                points
+                    .iter()
+                    .map(|(kelvin, lux)| (kelvin.to_string(), JsNumber(*lux)))
+                    .collect(),
+            )
+        };
+        IndexMap::from([
+            (
+                ("200x", "hyper-reflector"),
+                table(&[
+                    (2700, 34600.0),
+                    (3200, 42300.0),
+                    (4300, 43100.0),
+                    (5600, 51600.0),
+                    (6500, 46800.0),
+                ]),
+            ),
+            (
+                ("200x-s", "hyper-reflector"),
+                table(&[
+                    (2700, 35000.0),
+                    (3200, 40200.0),
+                    (4300, 42600.0),
+                    (5600, 45400.0),
+                    (6500, 42900.0),
+                ]),
+            ),
+            (
+                ("150c", "hyper-reflector"),
+                table(&[
+                    (2500, 12380.0),
+                    (3200, 13680.0),
+                    (4300, 15110.0),
+                    (5600, 15610.0),
+                    (7500, 16510.0),
+                ]),
+            ),
+            (
+                ("150c", "fresnel-2x-flood"),
+                table(&[
+                    (2500, 13020.0),
+                    (3200, 14420.0),
+                    (4300, 15960.0),
+                    (5600, 16580.0),
+                    (7500, 17490.0),
+                ]),
+            ),
+            (
+                ("150c", "fresnel-2x-spot"),
+                table(&[
+                    (2500, 26340.0),
+                    (3200, 29120.0),
+                    (4300, 32300.0),
+                    (5600, 33500.0),
+                    (7500, 35300.0),
+                ]),
+            ),
+            (
+                ("150c", "spotlight-se-19"),
+                table(&[
+                    (2500, 18740.0),
+                    (3200, 20470.0),
+                    (4300, 22160.0),
+                    (5600, 22330.0),
+                    (7500, 23910.0),
+                ]),
+            ),
+            (
+                ("150c", "spotlight-se-36"),
+                table(&[
+                    (2500, 6150.0),
+                    (3200, 6680.0),
+                    (4300, 7210.0),
+                    (5600, 7260.0),
+                    (7500, 7760.0),
+                ]),
+            ),
+            (
+                ("ray-120c", "octa-dome-30"),
+                table(&[
+                    (2300, 1968.0),
+                    (3200, 2497.0),
+                    (4300, 2470.0),
+                    (5600, 2378.0),
+                    (6500, 2326.0),
+                    (10000, 2128.0),
+                ]),
+            ),
+            (
+                ("ray-120c", "mini-reflector"),
+                table(&[
+                    (2300, 24500.0),
+                    (3200, 35600.0),
+                    (4300, 35400.0),
+                    (5600, 34000.0),
+                    (6500, 33300.0),
+                    (10000, 30500.0),
+                ]),
+            ),
+            (
+                ("ray-120c", "mini-fresnel-spot-15"),
+                table(&[
+                    (2300, 29900.0),
+                    (3200, 43100.0),
+                    (4300, 42600.0),
+                    (5600, 41100.0),
+                    (6500, 40200.0),
+                    (10000, 36800.0),
+                ]),
+            ),
+            (
+                ("ray-120c", "mini-fresnel-flood-30"),
+                table(&[
+                    (2300, 11540.0),
+                    (3200, 16620.0),
+                    (4300, 16480.0),
+                    (5600, 15840.0),
+                    (6500, 15520.0),
+                    (10000, 14190.0),
+                ]),
+            ),
+        ])
+    });
+    map.iter()
+        .find(|((m, mod_name), _)| *m == model && *mod_name == normalized)
+        .map(|(_, cal)| cal)
 }
 
 /// Built-in full-output lux at 1 m per fixture model, from the manufacturer's
@@ -316,6 +557,26 @@ pub fn simulated_cct_for_state(
     )
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DashboardFont {
+    #[default]
+    System,
+    AtkinsonHyperlegible,
+}
+
+impl DashboardFont {
+    fn parse(value: &Value) -> Result<Self> {
+        match value.as_str() {
+            Some("system") => Ok(Self::System),
+            Some("atkinson-hyperlegible") => Ok(Self::AtkinsonHyperlegible),
+            _ => Err(BleError::msg(
+                "font: Expected 'system' or 'atkinson-hyperlegible'".to_owned(),
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DashboardSettings {
@@ -325,6 +586,7 @@ pub struct DashboardSettings {
     pub default_transition_seconds: JsNumber,
     pub fixture_order: Vec<String>,
     pub fixture_labels: IndexMap<String, String>,
+    pub font: DashboardFont,
 }
 
 impl DashboardSettings {
@@ -336,6 +598,7 @@ impl DashboardSettings {
             default_transition_seconds: JsNumber(2.0),
             fixture_order: keys.to_vec(),
             fixture_labels: IndexMap::new(),
+            font: DashboardFont::System,
         }
     }
 
@@ -353,6 +616,7 @@ impl DashboardSettings {
                 "defaultTransitionSeconds",
                 "fixtureOrder",
                 "fixtureLabels",
+                "font",
                 "maxBrightness",
             ]
             .contains(&key.as_str())
@@ -417,6 +681,10 @@ impl DashboardSettings {
             }
             _ => return invalid("fixtureLabels: Expected object"),
         }
+        let font = match object.get("font") {
+            None => DashboardFont::System,
+            Some(value) => DashboardFont::parse(value)?,
+        };
         if let Some(max) = object.get("maxBrightness")
             && !max
                 .as_f64()
@@ -431,6 +699,7 @@ impl DashboardSettings {
             default_transition_seconds: JsNumber(transition),
             fixture_order,
             fixture_labels,
+            font,
         })
     }
 

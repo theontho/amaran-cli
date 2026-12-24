@@ -78,9 +78,7 @@ PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_LIBDIR=/path/to/stub-dir \
   cargo check -p amaran-ble --target x86_64-unknown-linux-gnu
 ```
 
-`amaran-cli` itself also compiles C code for TLS (`ring`, `aws-lc-sys`). That
-needs a Linux C toolchain and libc headers, so build it on the target machine
-(Debian's `build-essential` is enough).
+`amaran-cli` compiles C/assembly crypto for TLS (`ring` only) and embedded SQLite (`rusqlite` bundled), so building from source on Linux needs a C compiler (`build-essential` on Debian/Ubuntu).
 
 ## Running the daemon
 
@@ -170,15 +168,13 @@ Ported:
 - the circadian commands (`auto-cct`, `schedule`, the service and weather commands);
 - the full BLE daemon (`ble serve`), including the in-daemon circadian
   scheduler and the dashboard's circadian status and settings routes;
-- `ble service` and `ble import`;
-- the Amaran Desktop library import (`ble import-desktop`, `POST /desktop/import`).
-  Like the TypeScript daemon, it reads the Desktop database through the
-  `sqlite3` command-line tool in read-only mode.
-
-Not ported yet:
-
-- IP geolocation. Without a configured location, the circadian commands ask
-  for `--lat` and `--lon` (or `amaran-cli config --lat <lat> --lon <lon>`).
+- `ble service` (both macOS `launchd` and Linux user `systemd`, including `uninstall`) and `ble import`;
+- `ble mqtt` (MQTT + Home Assistant autodiscovery bridge over the local BLE daemon);
+- `completions` (`bash`, `zsh`, `fish`, `elvish`, `powershell`) and `--json` output across core commands;
+- real-time SSE (`/events`) push updates and optional API-key auth (`Bearer` + dashboard session cookie);
+- Open-Meteo weather (primary, smooth hourly cloud cover %) with `wttr.in` fallback and live HTTPS IP geolocation (`ipwho.is`);
+- per-fixture lux calibration (`maxLuxByLight`) and built-in modifier presets (`modifierByLight`);
+- the Amaran Desktop library import (`ble import-desktop`, `POST /desktop/import`), reading the Desktop SQLite database directly in-process via embedded read-only `rusqlite` (no external `sqlite3` binary required).
 
 ## Known differences
 

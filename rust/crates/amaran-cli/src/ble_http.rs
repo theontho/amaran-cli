@@ -349,7 +349,10 @@ impl BleHttp {
         let targets: Vec<(String, String)> = self
             .devices
             .iter()
-            .filter(|d| d.get("device_type").and_then(Value::as_str) != Some("ble-group"))
+            .filter(|d| {
+                d.get("device_type").and_then(Value::as_str) != Some("ble-group")
+                    && d.get("disconnected") != Some(&Value::Bool(true))
+            })
             .filter_map(|d| {
                 let node = d
                     .get("node_id")
@@ -359,7 +362,7 @@ impl BleHttp {
             })
             .collect();
         if targets.is_empty() {
-            return Err("No BLE lights available".into());
+            return Err("No connected BLE lights available".into());
         }
         let mut failures = Vec::new();
         for (node, name) in targets {
@@ -392,6 +395,58 @@ impl BleHttp {
             return Err(error_or(&response, "BLE backend returned an error"));
         }
         Ok(Some(json!({ "data": response })))
+    }
+
+    pub async fn get_dashboard_status(&self) -> CmdResult {
+        let response = self.request("/dashboard/status", Method::GET, None).await?;
+        if !ok_true(&response) {
+            return Err(error_or(&response, "BLE backend returned an error"));
+        }
+        Ok(response.get("result").cloned())
+    }
+
+    pub async fn post_light_action(&self, key: &str, action: &str, body: Value) -> CmdResult {
+        let path = format!("/lights/{}/{action}", enc(key));
+        let response = self.request(&path, Method::POST, Some(&body)).await?;
+        if !ok_true(&response) {
+            return Err(error_or(&response, "BLE backend returned an error"));
+        }
+        Ok(response.get("result").cloned())
+    }
+
+    pub async fn disconnect_light(&self, node_id: &str) -> CmdResult {
+        if !self.has("deviceDisconnect") {
+            return Err(UNSUPPORTED_MESSAGE.into());
+        }
+        let path = format!("/lights/{}/disconnect", enc(node_id));
+        let response = self.request(&path, Method::POST, Some(&json!({}))).await?;
+        if !ok_true(&response) {
+            return Err(error_or(&response, "BLE backend returned an error"));
+        }
+        Ok(field(&response, "result").cloned())
+    }
+
+    pub async fn reconnect_light(&self, node_id: &str, force: bool) -> CmdResult {
+        if !self.has("deviceDisconnect") {
+            return Err(UNSUPPORTED_MESSAGE.into());
+        }
+        let path = format!("/lights/{}/reconnect", enc(node_id));
+        let body = if force {
+            json!({ "force": true })
+        } else {
+            json!({})
+        };
+        let response = self.request(&path, Method::POST, Some(&body)).await?;
+        if !ok_true(&response) {
+            return Err(error_or(&response, "BLE backend returned an error"));
+        }
+        if !force
+            && self.has("verifiedCommands")
+            && field(&response, "verified") != Some(&Value::Bool(true))
+        {
+            return Err("BLE daemon did not verify reconnect".into());
+        }
+        Ok(field(&response, "result").cloned())
     }
 
     pub async fn turn_light_on(&self, node_id: &str) -> CmdResult {
@@ -1186,6 +1241,7 @@ fn parse_automatic_result(result: Option<&Value>) -> Result<String, String> {
     match map.get("skipped") {
         Some(Value::Bool(true)) => {
             let reasons = [
+                "disconnected",
                 "manual-override",
                 "light-off",
                 "thermal-protection",

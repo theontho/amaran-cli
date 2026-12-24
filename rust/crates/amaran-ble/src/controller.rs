@@ -224,10 +224,32 @@ pub struct BatchResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SkipReason {
+    Disconnected,
     ManualOverride,
     LightOff,
     ThermalProtection,
     StoppedCooling,
+}
+
+/// Outcome of disconnecting (marking away) a fixture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisconnectResult {
+    pub key: String,
+    pub name: String,
+    pub disconnected: bool,
+}
+
+/// Outcome of reconnecting a previously disconnected fixture.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReconnectResult {
+    pub key: String,
+    pub name: String,
+    pub disconnected: bool,
+    pub verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<FixtureState>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -318,6 +340,7 @@ struct Inner {
     overrides: Mutex<HashMap<String, i64>>,
     default_manual_override_minutes: Mutex<Option<f64>>,
     automatic_off: Mutex<HashSet<String>>,
+    disconnected: Mutex<HashSet<String>>,
     reach: Mutex<Reachability>,
 }
 
@@ -431,6 +454,7 @@ impl VerifiedController {
                 overrides: Mutex::new(HashMap::new()),
                 default_manual_override_minutes: Mutex::new(Some(DEFAULT_MANUAL_OVERRIDE_MINUTES)),
                 automatic_off: Mutex::new(HashSet::new()),
+                disconnected: Mutex::new(HashSet::new()),
                 reach: Mutex::new(Reachability::default()),
             }),
         }
@@ -470,6 +494,127 @@ impl VerifiedController {
 
     fn lights(&self, keys: &[String]) -> Result<Vec<MeshLight>> {
         keys.iter().map(|key| self.light(key)).collect()
+    }
+
+    pub fn is_disconnected(&self, key: &str) -> bool {
+        match &self.inner.history {
+            Some(history) => history.is_disconnected(key),
+            None => self.inner.disconnected.lock().unwrap().contains(key),
+        }
+    }
+
+    fn set_disconnected(&self, key: &str, disconnected: bool) -> Result<()> {
+        {
+            let mut set = self.inner.disconnected.lock().unwrap();
+            if disconnected {
+                set.insert(key.to_owned());
+            } else {
+                set.remove(key);
+            }
+        }
+        if let Some(history) = &self.inner.history {
+            history.set_disconnected(key, disconnected)?;
+        }
+        Ok(())
+    }
+
+    pub fn connected_light_keys(&self) -> Vec<String> {
+        self.light_keys()
+            .into_iter()
+            .filter(|key| !self.is_disconnected(key))
+            .collect()
+    }
+
+    pub fn disconnected_light_keys(&self) -> Vec<String> {
+        self.light_keys()
+            .into_iter()
+            .filter(|key| self.is_disconnected(key))
+            .collect()
+    }
+
+    fn ensure_connected(&self, light: &MeshLight) -> Result<()> {
+        if self.is_disconnected(&light.key) {
+            return Err(BleError::msg(format!(
+                "{} ({}) is marked disconnected (away); reconnect it first",
+                light.name, light.key
+            )));
+        }
+        Ok(())
+    }
+
+    fn connected_lights(&self, keys: &[String]) -> Result<Vec<MeshLight>> {
+        let lights = self.lights(keys)?;
+        for light in &lights {
+            self.ensure_connected(light)?;
+        }
+        Ok(lights)
+    }
+
+    fn clear_reach(&self, address: u16) {
+        let mut reach = self.inner.reach.lock().unwrap();
+        reach.silent.remove(&address);
+        reach.heard_at.remove(&address);
+    }
+
+    /// Marks a fixture disconnected ("away") so polling, circadian and bulk
+    /// commands skip it without generating BLE timeouts. Does not touch BLE.
+    pub fn disconnect_light(&self, key: &str) -> Result<DisconnectResult> {
+        let light = self.light(key)?;
+        self.clear_reach(light.address);
+        self.set_disconnected(&light.key, true)?;
+        Ok(DisconnectResult {
+            key: light.key,
+            name: light.name,
+            disconnected: true,
+        })
+    }
+
+    /// Reconnects a fixture. Unless `force` is set, verifies that the fixture
+    /// responds to a live BLE state readback before clearing its disconnected
+    /// flag.
+    pub async fn reconnect_light(
+        &self,
+        key: &str,
+        force: bool,
+        signal: Option<Signal>,
+    ) -> Result<ReconnectResult> {
+        let light = self.light(key)?;
+        self.clear_reach(light.address);
+        if force {
+            self.set_disconnected(&light.key, false)?;
+            return Ok(ReconnectResult {
+                key: light.key,
+                name: light.name,
+                disconnected: false,
+                verified: false,
+                state: None,
+            });
+        }
+        let task_signal = signal.clone();
+        self.serialize(signal, move |this| async move {
+            let state = this
+                .read_state(light.address, task_signal.as_ref())
+                .await
+                .map_err(|error| {
+                    if error.is_unavailable() {
+                        error
+                    } else {
+                        BleError::msg(format!(
+                            "Could not reach {} ({}) over BLE ({error}); make sure it is powered on and in range, or reconnect with --force",
+                            light.name, light.key
+                        ))
+                    }
+                })?;
+            this.set_disconnected(&light.key, false)?;
+            Ok(ReconnectResult {
+                key: light.key,
+                name: light.name,
+                disconnected: false,
+                verified: true,
+                state: Some(state),
+            })
+        })
+        .await
     }
 
     // ----- override and automatic-off bookkeeping -----
@@ -887,11 +1032,11 @@ impl VerifiedController {
         keys: Option<Vec<String>>,
         signal: Option<Signal>,
     ) -> Result<(States<FixtureState>, States<FanState>)> {
-        let keys = keys.unwrap_or_else(|| self.light_keys());
+        let keys = keys.unwrap_or_else(|| self.connected_light_keys());
         if keys.is_empty() || !unique(&keys) {
             return Err(BleError::msg("Snapshot requires unique, nonempty targets"));
         }
-        let lights = self.lights(&keys)?;
+        let lights = self.connected_lights(&keys)?;
         let task_signal = signal.clone();
         self.serialize(signal, move |this| async move {
             let signal = task_signal.as_ref();
@@ -1416,6 +1561,7 @@ impl VerifiedController {
         signal: Option<Signal>,
     ) -> Result<CommandState> {
         let light = self.light(key)?;
+        self.ensure_connected(&light)?;
         validate_action(&light, action, &body)?;
         let action = action.to_owned();
         let task_signal = signal.clone();
@@ -1494,7 +1640,7 @@ impl VerifiedController {
                 "Batch requires unique, nonempty fixture targets",
             ));
         }
-        let lights = self.lights(&keys)?;
+        let lights = self.connected_lights(&keys)?;
         for light in &lights {
             validate_action(light, action, &body)?;
         }
@@ -1514,7 +1660,7 @@ impl VerifiedController {
                 trigger_request: None,
             });
         }
-        if broadcast && lights.len() != self.inner.config.read().unwrap().lights.len() {
+        if broadcast && lights.len() != self.connected_light_keys().len() {
             return Err(BleError::msg(
                 "Broadcast addresses the whole mesh, not a subset group",
             ));
@@ -1607,11 +1753,11 @@ impl VerifiedController {
         include_fans: bool,
         signal: Option<Signal>,
     ) -> Result<States<FixtureState>> {
-        let keys = keys.unwrap_or_else(|| self.light_keys());
+        let keys = keys.unwrap_or_else(|| self.connected_light_keys());
         if keys.is_empty() || !unique(&keys) {
             return Err(BleError::msg("Snapshot requires unique, nonempty targets"));
         }
-        let lights = self.lights(&keys)?;
+        let lights = self.connected_lights(&keys)?;
         let task_signal = signal.clone();
         self.serialize(signal, move |this| async move {
             let signal = task_signal.as_ref();
@@ -1649,7 +1795,7 @@ impl VerifiedController {
         if keys.is_empty() || !unique(&keys) {
             return Err(BleError::msg("Effect stop requires unique targets"));
         }
-        let lights = self.lights(&keys)?;
+        let lights = self.connected_lights(&keys)?;
         let task_signal = signal.clone();
         self.serialize(signal, move |this| async move {
             let signal = task_signal.as_ref();
@@ -1704,6 +1850,7 @@ impl VerifiedController {
         let mut actions = Vec::new();
         for (key, state) in &states {
             let light = self.light(key)?;
+            self.ensure_connected(&light)?;
             if let Some(fan) = &state.fan {
                 validate_fan_setting(fan.mode, fan.rpm)?;
                 if stopped_fan(fan.mode, fan.rpm) && !state.sleep && state.intensity > 0 {
@@ -1835,7 +1982,7 @@ impl VerifiedController {
         if keys.is_empty() || !unique(&keys) {
             return Err(BleError::msg("Fade requires unique, nonempty targets"));
         }
-        let lights = self.lights(&keys)?;
+        let lights = self.connected_lights(&keys)?;
         let task_signal = signal.clone();
         self.serialize(signal, move |this| async move {
             let signal = task_signal.as_ref();
@@ -1922,7 +2069,7 @@ impl VerifiedController {
         if keys.is_empty() || !unique(&keys) {
             return Err(BleError::msg("Transition requires unique targets"));
         }
-        let lights = self.lights(&keys)?;
+        let lights = self.connected_lights(&keys)?;
         for light in &lights {
             validate_action(light, action, &body)?;
         }
@@ -1958,7 +2105,7 @@ impl VerifiedController {
         signal: Option<Signal>,
     ) -> Result<BatchResult> {
         let keys: Vec<String> = targets.keys().cloned().collect();
-        let lights = self.lights(&keys)?;
+        let lights = self.connected_lights(&keys)?;
         if lights.is_empty() {
             return Err(BleError::msg("Scene transition requires targets"));
         }
@@ -2123,7 +2270,7 @@ impl VerifiedController {
                 "Fan control requires unique, nonempty targets",
             ));
         }
-        let lights = self.lights(&keys)?;
+        let lights = self.connected_lights(&keys)?;
         let desired = mode.as_ref().map(parse_fan_mode_value).transpose()?;
         let speed = match desired {
             None if rpm.is_some() => return Err(BleError::msg("RPM requires manual fan mode")),
@@ -2312,6 +2459,9 @@ impl VerifiedController {
         if body.contains_key("brightness") {
             range(arg(&body, "brightness"), "brightness", 0.0, 100.0)?;
         }
+        if self.is_disconnected(&light.key) {
+            return Ok(AutomaticResult::skipped(SkipReason::Disconnected));
+        }
         let key = key.to_owned();
         let task_signal = signal.clone();
         self.serialize(signal, move |this| async move {
@@ -2411,6 +2561,7 @@ impl VerifiedController {
 
     pub async fn product_info(&self, key: &str) -> Result<ProductInfo> {
         let light = self.light(key)?;
+        self.ensure_connected(&light)?;
         self.serialize(None, move |this| async move {
             let link = this.inner.link.clone();
             this.telemetry(light.address, None, || {

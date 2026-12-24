@@ -39,14 +39,25 @@ fn or_exit<T>(result: Result<T, String>) -> T {
     result.unwrap_or_else(|message| exit_with(&message))
 }
 
-fn show(privacy_off: bool) -> Result<()> {
+fn show(privacy_off: bool, json_only: bool) -> Result<()> {
     let config = load_config()?.unwrap_or_default();
     let read_path = config_read_path();
     let write_path = config_path();
+    let mut display = config.to_json();
+    if let Value::Object(map) = &mut display {
+        for key in ["latitude", "longitude"] {
+            if let Some(coord) = map.get(key).and_then(Value::as_f64) {
+                map.insert(key.into(), json!(format_coordinate(coord, privacy_off)));
+            }
+        }
+    }
+    if json_only {
+        println!("{}", js::stringify_pretty(Some(&display)));
+        return Ok(());
+    }
     println!("{}", blue("Current configuration:"));
     let shown = read_path.clone().unwrap_or_else(|| write_path.clone());
     println!("{}", gray(&format!("Config path: {}", shown.display())));
-    let mut display = config.to_json();
     let non_empty = display.as_object().is_some_and(|m| !m.is_empty());
     if read_path.as_ref().is_some_and(|p| *p != write_path) && non_empty {
         println!(
@@ -57,20 +68,13 @@ fn show(privacy_off: bool) -> Result<()> {
             ))
         );
     }
-    if let Value::Object(map) = &mut display {
-        for key in ["latitude", "longitude"] {
-            if let Some(coord) = map.get(key).and_then(Value::as_f64) {
-                map.insert(key.into(), json!(format_coordinate(coord, privacy_off)));
-            }
-        }
-    }
     println!("{}", js::stringify_pretty(Some(&display)));
     Ok(())
 }
 
 pub fn run(o: ConfigArgs) -> Result<()> {
     if o.show || !has_set_options(&o) {
-        return show(o.privacy_off);
+        return show(o.privacy_off, o.json);
     }
 
     let mut config: Config = load_config()?.unwrap_or_default();

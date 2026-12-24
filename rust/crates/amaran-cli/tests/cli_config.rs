@@ -580,26 +580,26 @@ fn ble_import_writes_the_mesh_and_a_fresh_sequence_once() {
     assert!(run.stderr.contains("source"), "{}", run.stderr);
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 #[test]
-fn ble_service_requires_macos() {
+fn ble_service_requires_macos_or_linux() {
     let cli = Cli::new();
     let run = cli.run(&["ble", "service", "status"]);
     assert_eq!(run.status, 1);
     assert_eq!(
         run.stderr,
-        "Error: BLE LaunchAgent management requires macOS\n"
+        "Error: BLE service management is supported on macOS (launchd) and Linux (systemd)\n"
     );
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn ble_service_rejects_unknown_actions_before_calling_launchctl() {
+fn ble_service_rejects_unknown_actions_before_calling_service_manager() {
     let cli = Cli::new();
     let run = cli.run(&["ble", "service", "restart"]);
     assert_eq!(run.status, 1);
     assert_eq!(
         run.stderr,
-        "Error: Service action must be install, start, stop or status\n"
+        "Error: Service action must be install, start, stop, status or uninstall\n"
     );
 }
