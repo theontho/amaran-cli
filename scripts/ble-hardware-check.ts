@@ -1,22 +1,16 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
+import { createDaemonRequest, DEFAULT_BLE_URL, writeArtifactJson } from './ble-script-utils.js';
 import { captureWebcam } from './webcam.js';
 
-const base = process.env.AMARAN_BLE_URL ?? 'http://127.0.0.1:2708';
+const base = DEFAULT_BLE_URL;
 const run = Date.now();
 const results: object[] = [];
 const positions: Record<string, string> = { desk: 'desk', front: 'front', back: 'back' };
 
-async function request(key: string, action: string, body?: object) {
-  const response = await fetch(`${base}/lights/${encodeURIComponent(key)}/${action}`, {
-    method: body ? 'POST' : 'GET',
-    headers: body ? { 'content-type': 'application/json' } : undefined,
-    body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(60_000),
-  });
-  const data = await response.json();
-  if (!response.ok || !data.ok) throw new Error(`${key} ${action}: ${data.error ?? response.status}`);
-  return data.result;
+const daemonRequest = createDaemonRequest(base);
+function request(key: string, action: string, body?: object) {
+  return daemonRequest(`/lights/${encodeURIComponent(key)}/${action}`, body);
 }
 
 function image(label: string, key: string) {
@@ -36,7 +30,7 @@ const initial: Record<string, unknown> = {};
 const errors: unknown[] = [];
 try {
   for (const key of Object.keys(positions)) initial[key] = await request(key, 'state');
-  writeFileSync(`artifacts/ble-check-${run}-initial.json`, JSON.stringify(initial, null, 2), { mode: 0o600 });
+  writeArtifactJson(`artifacts/ble-check-${run}-initial.json`, initial);
   for (const key of Object.keys(positions)) await request(key, 'off', {});
   for (const key of Object.keys(positions)) {
     const dark = image(`${key}-off`, key);
@@ -88,11 +82,11 @@ try {
       failures.push(`${key}: ${(error as Error).message}`);
     }
   }
-  writeFileSync(
-    `artifacts/ble-check-${run}-results.json`,
-    JSON.stringify({ results, errors: errors.map(String), shutdownFailures: failures }, null, 2),
-    { mode: 0o600 }
-  );
+  writeArtifactJson(`artifacts/ble-check-${run}-results.json`, {
+    results,
+    errors: errors.map(String),
+    shutdownFailures: failures,
+  });
   if (failures.length) errors.push(new Error(`Could not confirm lights off: ${failures.join('; ')}`));
 }
 if (errors.length) throw new AggregateError(errors, 'Hardware verification failed');

@@ -17,7 +17,6 @@ export function parseAmaranPorts(
   const results: Array<{ port: number; process: string; iface: '127.0.0.1' | '::1' }> = [];
   const lines = lsofOutput.split(/\r?\n/);
   for (const line of lines) {
-    // Trim and quickly filter
     const trimmed = line.trim();
     if (!trimmed) continue;
     // lsof table rows typically start with COMMAND name in column 1
@@ -50,12 +49,10 @@ export function parseAmaranPorts(
 
     // Prefer LISTEN sockets, but also record ESTABLISHED as fallback
     const isListen = /\(LISTEN\)/.test(trimmed);
-    // Ensure uniqueness (port, iface)
     if (!results.some((r) => r.port === port && r.iface === iface)) {
       results.push({ port, process: trimmed.split(/\s+/)[0], iface });
     }
 
-    // If it's a LISTEN entry, push it to the front to prioritize
     if (isListen) {
       const idx = results.findIndex((r) => r.port === port && r.iface === iface);
       if (idx > 0) {
@@ -115,9 +112,8 @@ export async function discoverLocalWebSocket(
     if (debug) {
       console.log('[discovery] lsof candidates:', candidates);
     }
-    // Try LISTEN candidates first (we unshifted those), then others
     for (const c of candidates) {
-      const host = preferredHost === 'localhost' ? 'localhost' : c.iface === '::1' ? '127.0.0.1' : '127.0.0.1';
+      const host = preferredHost === 'localhost' ? 'localhost' : c.iface === '::1' ? '[::1]' : '127.0.0.1';
       const url = `ws://${host}:${c.port}`;
       const ok = await probeWebSocket(url, 1200);
       if (ok) {
@@ -131,5 +127,3 @@ export async function discoverLocalWebSocket(
   }
   return null;
 }
-
-export default discoverLocalWebSocket;

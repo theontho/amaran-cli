@@ -294,6 +294,9 @@ impl NativeGroups<'_> {
         if !self.config.lights.iter().any(|light| light.key == member) {
             return Err(BleError::msg(format!("Unknown fixture {member}")));
         }
+        if remove && !group.members.iter().any(|item| item == member) {
+            return Err(BleError::msg(format!("{member} is not in {}", group.name)));
+        }
         self.library.set_native_group(
             &group.id,
             Some(NativeGroup {

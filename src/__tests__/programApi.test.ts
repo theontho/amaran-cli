@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { VerifiedController } from '../ble/controller.js';
 import { createBleServer } from '../ble/server.js';
 
@@ -61,8 +61,13 @@ it('routes numeric live samples independently from job status and validates them
     expect(await accepted.json()).toMatchObject({ ok: true, result: { accepted: true } });
     const invalid = await fetch(`${base}/programs/${job.id}/sample`, { method: 'POST', body: '{"rms":0.5}' });
     expect(invalid.status).toBe(400);
-    await new Promise((resolve) => setTimeout(resolve, 400));
-    expect((await (await fetch(`${base}/programs/${job.id}`)).json()).result.frames).toBe(1);
+    await vi.waitFor(
+      async () => {
+        const res = await fetch(`${base}/programs/${job.id}`);
+        expect((await res.json()).result.frames).toBe(1);
+      },
+      { timeout: 2000, interval: 25 }
+    );
     await fetch(`${base}/programs/${job.id}`, { method: 'DELETE' });
   } finally {
     await server.stopPrograms();

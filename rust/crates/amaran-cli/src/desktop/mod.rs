@@ -761,7 +761,7 @@ impl Desktop {
             }
         };
         let (mut sink, mut stream) = socket.split();
-        tokio::spawn(async move {
+        let writer = tokio::spawn(async move {
             while let Some(message) = rx.recv().await {
                 let close = matches!(message, Message::Close(_));
                 if sink.send(message).await.is_err() || close {
@@ -809,6 +809,28 @@ impl Desktop {
             reader_inner.log("Disconnected from WebSocket server");
         });
 
+        struct ConnectGuard {
+            inner: Arc<Inner>,
+            writer: Option<JoinHandle<()>>,
+            reader: Option<JoinHandle<()>>,
+        }
+        impl Drop for ConnectGuard {
+            fn drop(&mut self) {
+                if let Some(reader) = self.reader.take() {
+                    self.inner.state.lock().unwrap().open = false;
+                    reader.abort();
+                }
+                if let Some(writer) = self.writer.take() {
+                    writer.abort();
+                }
+            }
+        }
+        let mut guard = ConnectGuard {
+            inner: inner.clone(),
+            writer: Some(writer),
+            reader: Some(reader),
+        };
+
         let reply = reply_rx.await.map_err(|_| {
             "WebSocket connection closed before the device list arrived".to_string()
         })?;
@@ -819,7 +841,7 @@ impl Desktop {
                 |m| to_js_string(Some(&m)),
             ));
         }
-        let devices = field(reply.data.as_ref(), "data")
+        let devices: Vec<Device> = field(reply.data.as_ref(), "data")
             .and_then(Value::as_array)
             .map(|items| {
                 items
@@ -828,13 +850,21 @@ impl Desktop {
                     .collect()
             })
             .unwrap_or_default();
+        {
+            let mut st = inner.state.lock().unwrap();
+            if st.device_list.is_empty() && !devices.is_empty() {
+                st.device_list = devices.iter().cloned().map(Value::Object).collect();
+            }
+        }
+        let reader = guard.reader.take();
+        guard.writer.take();
         if options.debug {
             println!("{}", green("✓ Connected (device list received)"));
         }
         Ok(Self {
             inner,
             devices,
-            reader: Arc::new(Mutex::new(Some(reader))),
+            reader: Arc::new(Mutex::new(reader)),
         })
     }
 

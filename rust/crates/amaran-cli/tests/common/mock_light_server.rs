@@ -1,8 +1,6 @@
 //! Port of `src/test/MockLightServer.ts`: an in-process Amaran Desktop WebSocket server with two
 //! lights, enough state to answer the CLI's getters, and a log of every command received.
 
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -128,9 +126,9 @@ fn serve(stream: TcpStream, shared: &Mutex<Shared>, hook: &Override) {
             _ => continue,
         };
         let command: Value = serde_json::from_str(&text).expect("command is JSON");
+        shared.lock().unwrap().commands.push(command.clone());
         let response = hook(&command).unwrap_or_else(|| handle(shared, &command));
         if response == NO_REPLY || response == CLOSE {
-            shared.lock().unwrap().commands.push(command);
             if response == CLOSE {
                 let _ = socket.close(None);
                 while socket.read().is_ok() {}
@@ -155,7 +153,6 @@ fn number(value: Option<&Value>) -> f64 {
 /// `handleCommand`.
 fn handle(shared: &Mutex<Shared>, command: &Value) -> Value {
     let mut shared = shared.lock().unwrap();
-    shared.commands.push(command.clone());
     let kind = command["type"].as_str().unwrap_or_default().to_string();
     let node_id = command.get("node_id").and_then(Value::as_str);
 
@@ -198,13 +195,13 @@ fn handle(shared: &Mutex<Shared>, command: &Value) -> Value {
             "increase_intensity" if arg(command, "delta").is_some_and(Value::is_number) => {
                 let value = (number(state.get("intensity")) + number(arg(command, "delta")))
                     .clamp(0.0, 1000.0);
-                state.insert("intensity".into(), json!(value));
+                state.insert("intensity".into(), amaran_cli::js::num(value));
             }
             "increase_cct" => {
                 if arg(command, "delta").is_some_and(Value::is_number) {
                     let value = (number(state.get("cct")) + number(arg(command, "delta")))
                         .clamp(2700.0, 6500.0);
-                    state.insert("cct".into(), json!(value));
+                    state.insert("cct".into(), amaran_cli::js::num(value));
                 }
                 set(state, command, "intensity", "intensity");
             }

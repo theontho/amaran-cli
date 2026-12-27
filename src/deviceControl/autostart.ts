@@ -1,22 +1,11 @@
 import { exec } from 'node:child_process';
 import * as fs from 'node:fs';
+import { homedir } from 'node:os';
 import * as path from 'node:path';
 import chalk from 'chalk';
-import { loadConfig } from '../config.js';
+import { type Config, loadConfig } from '../config.js';
 
-export interface AppConfig {
-  wsUrl?: string;
-  clientId?: string;
-  debug?: boolean;
-  latitude?: number;
-  longitude?: number;
-  cctMin?: number;
-  cctMax?: number;
-  intensityMin?: number;
-  intensityMax?: number;
-  autoStartApp?: boolean; // New option to control autostart behavior
-  [key: string]: unknown;
-}
+export type { Config as AppConfig };
 
 function logAutostart(message: string, debug: boolean = false) {
   const timestamp = new Date().toISOString();
@@ -28,14 +17,16 @@ function logAutostart(message: string, debug: boolean = false) {
 
   // Also log to a file for persistence
   try {
-    const logPath = path.join(process.env.HOME || '', '.amaran-cli-autostart.log');
+    const homeDir = homedir();
+    if (!homeDir) return;
+    const logPath = path.join(homeDir, '.amaran-cli-autostart.log');
     fs.appendFileSync(logPath, `${logMessage}\n`);
   } catch (_error) {
     // Ignore logging errors
   }
 }
 
-function loadAutostartConfig(debug: boolean): AppConfig | null {
+function loadAutostartConfig(debug: boolean): Config | null {
   try {
     return loadConfig();
   } catch (error) {
@@ -54,7 +45,8 @@ function loadAutostartConfig(debug: boolean): AppConfig | null {
 export async function isAmaranAppRunning(debug: boolean = false): Promise<boolean> {
   return new Promise((resolve) => {
     exec('ps aux | grep -i "amaran desktop" | grep -v grep', (error, stdout) => {
-      if (error) {
+      const exitCode = error && 'code' in error ? (error as { code?: unknown }).code : undefined;
+      if (error && !(exitCode === 1 && stdout.trim().length === 0)) {
         if (debug) {
           logAutostart(`Failed to check if app is running: ${error.message}`, debug);
         }
@@ -83,7 +75,6 @@ export async function isAmaranAppRunning(debug: boolean = false): Promise<boolea
 export async function startAmaranApp(debug: boolean = false): Promise<boolean> {
   const config = loadAutostartConfig(debug);
 
-  // Check if autostart is disabled in config
   if (config?.autoStartApp === false) {
     logAutostart('Autostart is disabled in configuration', debug);
     return false;
@@ -125,7 +116,6 @@ export async function startAmaranApp(debug: boolean = false): Promise<boolean> {
       const method = startMethods[methodIndex];
       exec(method, (error) => {
         if (error) {
-          // Try the next method
           methodIndex++;
           tryNextMethod();
           return;
@@ -155,7 +145,6 @@ export async function startAmaranApp(debug: boolean = false): Promise<boolean> {
 export async function handleAutostart(debug: boolean = false): Promise<boolean> {
   const config = loadAutostartConfig(debug);
 
-  // Log the autostart setting
   const autoStartEnabled = config?.autoStartApp !== false; // Default to true
   logAutostart(`Autostart setting: ${autoStartEnabled ? 'ENABLED' : 'DISABLED'}`, debug);
 
@@ -163,7 +152,7 @@ export async function handleAutostart(debug: boolean = false): Promise<boolean> 
     logAutostart('Autostart is blocked by configuration setting', debug);
     if (debug) {
       console.log(
-        chalk.yellow('[AUTOSTART] Autostart is disabled. Use "amaran config --auto-start-app true" to enable.')
+        chalk.yellow('[AUTOSTART] Autostart is disabled. Use "amaran-cli config --auto-start-app true" to enable.')
       );
     }
     return false;

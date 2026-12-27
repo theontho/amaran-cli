@@ -3,7 +3,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::packets::{Packet, number_in_range, packet, packet_low_bits, required_in_range};
+use crate::packets::{
+    Packet, checksum_valid, number_in_range, packet, packet_low_bits, required_in_range,
+};
 use crate::telink::{FixtureState, Mode};
 use crate::util::{iso_now, js_round};
 
@@ -218,9 +220,14 @@ pub fn effect_packet(options: &EffectOptions) -> Result<Packet> {
     Ok(packet(0x87, bits))
 }
 
-/// Decodes an effect state reply (mode 7). The caller has already verified
-/// length and checksum.
+/// Decodes a 10-byte effect state reply (mode 7).
 pub fn decode_effect(data: &[u8]) -> Result<FixtureState> {
+    if data.len() != 10 {
+        return Err(Error::invalid("Effect packet must be 10 bytes"));
+    }
+    if !checksum_valid(data) {
+        return Err(Error::invalid("Invalid fixture state checksum"));
+    }
     let id = data[8];
     let effect = Effect::from_id(id)
         .ok_or_else(|| Error::Invalid(format!("Unsupported native effect reply {id}")))?;
@@ -283,4 +290,16 @@ pub fn decode_effect(data: &[u8]) -> Result<FixtureState> {
         _ => {}
     }
     Ok(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_effect_rejects_short_packets_and_bad_checksums() {
+        assert!(decode_effect(&[]).is_err());
+        assert!(decode_effect(&[0u8; 9]).is_err());
+        assert!(decode_effect(&[0u8; 10]).is_err());
+    }
 }

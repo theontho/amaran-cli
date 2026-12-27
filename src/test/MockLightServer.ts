@@ -1,23 +1,15 @@
 import { type WebSocket, WebSocketServer } from 'ws';
+import type { Command, Device, NodeConfig } from '../deviceControl/types.js';
 
-interface Device {
-  node_id?: string;
-  device_name?: string;
-  name?: string;
-  id?: string;
-  [key: string]: unknown;
+interface MockGroup {
+  id: string;
+  name: string;
+  members: string[];
 }
 
-interface NodeConfig {
-  [key: string]: unknown;
-}
-
-interface Command {
-  version: number;
-  client_id: string;
-  type: string;
-  node_id?: string;
-  args?: Record<string, unknown>;
+interface MockScene {
+  id: string;
+  name: string;
 }
 
 export class MockLightServer {
@@ -28,8 +20,10 @@ export class MockLightServer {
     { node_id: '400J5-F2C009', device_name: 'Test Light 2' },
   ];
   private nodeConfigs: Map<string, NodeConfig> = new Map();
-  // Store state for each device
   private deviceStates: Map<string, Record<string, unknown>> = new Map();
+  private groups: Map<string, MockGroup> = new Map();
+  private scenes: Map<string, MockScene> = new Map();
+  private recordedCommands: Command[] = [];
 
   constructor(port: number) {
     this.wss = new WebSocketServer({ port });
@@ -52,7 +46,10 @@ export class MockLightServer {
   }
 
   private initializeState() {
-    this.devices.forEach((device) => {
+    this.groups.clear();
+    this.scenes.clear();
+    this.recordedCommands = [];
+    for (const device of this.devices) {
       if (device.node_id) {
         this.deviceStates.set(device.node_id, {
           sleep: false,
@@ -67,7 +64,7 @@ export class MockLightServer {
           product_cct_max: 6500,
         });
       }
-    });
+    }
   }
 
   public resetState() {
@@ -75,6 +72,7 @@ export class MockLightServer {
   }
 
   private handleCommand(ws: WebSocket, cmd: Command) {
+    this.recordedCommands.push(cmd);
     const response: {
       code: number;
       message: string;
@@ -88,7 +86,6 @@ export class MockLightServer {
       node_id: cmd.node_id,
     };
 
-    // Update state based on commands
     if (cmd.node_id && this.deviceStates.has(cmd.node_id)) {
       const state = this.deviceStates.get(cmd.node_id);
       if (state) {
@@ -126,6 +123,11 @@ export class MockLightServer {
             if (cmd.args?.intensity !== undefined) state.intensity = cmd.args.intensity;
             state.work_mode = 'HSI';
             break;
+          case 'set_color':
+            if (cmd.args?.color !== undefined) state.color = cmd.args.color;
+            if (cmd.args?.intensity !== undefined) state.intensity = cmd.args.intensity;
+            state.work_mode = 'COLOR';
+            break;
           case 'set_rgb':
             if (cmd.args?.r !== undefined) state.r = cmd.args.r;
             if (cmd.args?.g !== undefined) state.g = cmd.args.g;
@@ -153,6 +155,7 @@ export class MockLightServer {
             break;
           case 'set_system_effect':
             if (cmd.args?.effect_type !== undefined) state.effect_type = cmd.args.effect_type;
+            if (cmd.args?.intensity !== undefined) state.intensity = cmd.args.intensity;
             state.work_mode = 'EFFECT';
             break;
           case 'set_effect':
@@ -163,33 +166,43 @@ export class MockLightServer {
       }
     }
 
-    // Generate response data
     switch (cmd.type) {
       case 'get_device_list':
       case 'get_fixture_list':
         response.data = { data: this.devices };
         break;
-
       case 'get_device_info':
         response.data = { model: 'Mock LED', version: '1.0.0' };
-        break;
-      case 'get_firmware_version':
-        response.data = { version: '1.0.0' };
-        break;
-      case 'check_for_updates':
-        response.data = { update_available: false };
         break;
       case 'update_firmware':
         response.data = { status: 'updating' };
         break;
       case 'get_scene_list':
-        response.data = { data: [] };
+        response.data = { data: Array.from(this.scenes.values()) };
         break;
-      case 'save_scene':
-      case 'delete_scene':
+      case 'save_scene': {
+        const sceneId = this.scenes.size === 0 ? 'scene-123' : `scene-${this.scenes.size + 123}`;
+        const scene = { id: sceneId, name: String(cmd.args?.name ?? '') };
+        this.scenes.set(sceneId, scene);
+        response.data = scene;
+        break;
+      }
+      case 'update_scene': {
+        const sceneId = String(cmd.args?.id ?? 'scene-123');
+        const existing = this.scenes.get(sceneId);
+        const updated = { id: sceneId, name: String(cmd.args?.name ?? existing?.name ?? '') };
+        if (existing) this.scenes.set(sceneId, updated);
+        response.data = updated;
+        break;
+      }
+      case 'delete_scene': {
+        const sceneId = String(cmd.args?.id ?? 'scene-123');
+        this.scenes.delete(sceneId);
+        response.data = { id: sceneId };
+        break;
+      }
       case 'recall_scene':
-      case 'update_scene':
-        response.data = { id: 'scene-123' };
+        response.data = { id: String(cmd.args?.id ?? 'scene-123') };
         break;
       case 'get_preset_list':
         response.data = { data: { cct: [], color: [], effect: [] } };
@@ -208,18 +221,41 @@ export class MockLightServer {
         response.data = cmd.args?.quickshot_id;
         break;
       case 'get_group_list':
-        response.data = { data: [] };
+        response.data = { data: Array.from(this.groups.values()) };
         break;
-      case 'create_group':
-        response.data = { id: 'group-123', name: cmd.args?.name };
+      case 'create_group': {
+        const groupId = this.groups.size === 0 ? 'group-123' : `group-${this.groups.size + 123}`;
+        const group: MockGroup = { id: groupId, name: String(cmd.args?.name ?? ''), members: [] };
+        this.groups.set(groupId, group);
+        response.data = { id: group.id, name: group.name };
         break;
-      case 'delete_group':
-        response.data = { id: cmd.args?.id };
+      }
+      case 'delete_group': {
+        const groupId = String(cmd.args?.id ?? '');
+        this.groups.delete(groupId);
+        response.data = { id: groupId };
         break;
-      case 'add_to_group':
-      case 'remove_from_group':
-        response.data = { group_id: cmd.args?.group_id, node_id: cmd.args?.node_id };
+      }
+      case 'add_to_group': {
+        const groupId = String(cmd.args?.group_id ?? '');
+        const nodeId = String(cmd.args?.node_id ?? '');
+        const group = this.groups.get(groupId);
+        if (group && nodeId && !group.members.includes(nodeId)) {
+          group.members.push(nodeId);
+        }
+        response.data = { group_id: groupId, node_id: nodeId };
         break;
+      }
+      case 'remove_from_group': {
+        const groupId = String(cmd.args?.group_id ?? '');
+        const nodeId = String(cmd.args?.node_id ?? '');
+        const group = this.groups.get(groupId);
+        if (group) {
+          group.members = group.members.filter((id) => id !== nodeId);
+        }
+        response.data = { group_id: groupId, node_id: nodeId };
+        break;
+      }
       case 'get_node_config': {
         const config = this.nodeConfigs.get(cmd.node_id || '') || { config: 'mock' };
         const state = cmd.node_id ? this.deviceStates.get(cmd.node_id) : {};
@@ -239,14 +275,8 @@ export class MockLightServer {
         response.data = cmd.node_id ? this.deviceStates.get(cmd.node_id)?.intensity : 0;
         break;
       case 'get_cct':
-        response.data = cmd.node_id ? this.deviceStates.get(cmd.node_id) : {};
-        break;
       case 'get_hsi':
-        response.data = cmd.node_id ? this.deviceStates.get(cmd.node_id) : {};
-        break;
       case 'get_rgb':
-        response.data = cmd.node_id ? this.deviceStates.get(cmd.node_id) : {};
-        break;
       case 'get_xy':
         response.data = cmd.node_id ? this.deviceStates.get(cmd.node_id) : {};
         break;
@@ -276,8 +306,19 @@ export class MockLightServer {
     this.wss.close(callback);
   }
 
-  // Helper to check state in tests
   getDeviceState(nodeId: string) {
     return this.deviceStates.get(nodeId);
+  }
+
+  getRecordedCommands(): ReadonlyArray<Command> {
+    return this.recordedCommands;
+  }
+
+  getGroups(): MockGroup[] {
+    return Array.from(this.groups.values());
+  }
+
+  getScenes(): MockScene[] {
+    return Array.from(this.scenes.values());
   }
 }

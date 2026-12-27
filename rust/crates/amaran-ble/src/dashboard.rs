@@ -510,18 +510,6 @@ pub fn full_output_lux(calibration: Option<&LuxCalibration>, kelvin: f64) -> Opt
     }
 }
 
-pub fn brightness_for_lux(
-    calibration: Option<&LuxCalibration>,
-    kelvin: f64,
-    target_lux: f64,
-) -> Option<f64> {
-    let full = full_output_lux(calibration, kelvin)?;
-    if full <= 0.0 {
-        return None;
-    }
-    Some(js_round(target_lux / full * 100.0).clamp(0.0, 100.0))
-}
-
 pub fn estimate_lux(
     calibration: Option<&LuxCalibration>,
     state: &FixtureState,

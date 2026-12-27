@@ -136,12 +136,16 @@ impl fmt::Display for ValidationError {
 
 impl std::error::Error for ValidationError {}
 
-pub fn home_dir() -> PathBuf {
+fn try_home_dir() -> Option<PathBuf> {
     if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-        return PathBuf::from(home);
+        return Some(PathBuf::from(home));
     }
     #[allow(deprecated)]
-    std::env::home_dir().unwrap_or_default()
+    std::env::home_dir().filter(|p| !p.as_os_str().is_empty())
+}
+
+pub fn home_dir() -> PathBuf {
+    try_home_dir().unwrap_or_default()
 }
 
 fn env_nonempty(name: &str) -> Option<String> {
@@ -153,21 +157,31 @@ pub fn config_dir() -> PathBuf {
         return PathBuf::from(dir);
     }
     if cfg!(target_os = "macos") {
-        return home_dir()
-            .join("Library")
-            .join("Application Support")
-            .join(APP_NAME);
+        return try_home_dir().map_or_else(
+            || std::env::temp_dir().join(APP_NAME),
+            |home| {
+                home.join("Library")
+                    .join("Application Support")
+                    .join(APP_NAME)
+            },
+        );
     }
     if cfg!(windows) {
-        let base = env_nonempty("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home_dir().join("AppData").join("Roaming"));
-        return base.join(APP_NAME);
+        if let Some(appdata) = env_nonempty("APPDATA") {
+            return PathBuf::from(appdata).join(APP_NAME);
+        }
+        return try_home_dir().map_or_else(
+            || std::env::temp_dir().join(APP_NAME),
+            |home| home.join("AppData").join("Roaming").join(APP_NAME),
+        );
     }
-    let base = env_nonempty("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join(".config"));
-    base.join(APP_NAME)
+    if let Some(xdg) = env_nonempty("XDG_CONFIG_HOME") {
+        return PathBuf::from(xdg).join(APP_NAME);
+    }
+    try_home_dir().map_or_else(
+        || std::env::temp_dir().join(APP_NAME),
+        |home| home.join(".config").join(APP_NAME),
+    )
 }
 
 pub fn config_path() -> PathBuf {
@@ -190,9 +204,11 @@ fn config_read_path_in(dir: &Path, allow_legacy: bool) -> Option<PathBuf> {
     if path.exists() {
         return Some(path);
     }
-    let legacy = legacy_config_path();
-    if allow_legacy && legacy.exists() {
-        return Some(legacy);
+    if allow_legacy && let Some(home) = try_home_dir() {
+        let legacy = home.join(".amaran-cli.json");
+        if legacy.exists() {
+            return Some(legacy);
+        }
     }
     None
 }
@@ -227,6 +243,7 @@ pub fn save_config(config: &Config) -> anyhow::Result<()> {
 
 /// Atomically writes `config.json` in `dir`.
 pub fn save_config_in(dir: &Path, config: &Config) -> anyhow::Result<()> {
+    static NEXT_TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let path = dir.join("config.json");
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     create_private_dir(&dir)?;
@@ -236,7 +253,8 @@ pub fn save_config_in(dir: &Path, config: &Config) -> anyhow::Result<()> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let temp = dir.join(format!(".config.{}.{millis}.tmp", std::process::id()));
+    let seq = NEXT_TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = dir.join(format!(".config.{}.{millis}.{seq}.tmp", std::process::id()));
     let result =
         write_private_file(&temp, text.as_bytes()).and_then(|()| std::fs::rename(&temp, &path));
     if let Err(error) = result {
@@ -260,7 +278,7 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -290,7 +308,7 @@ struct Ctx {
     issues: Vec<Value>,
 }
 
-fn parsed_type(value: &Value) -> &'static str {
+pub(crate) fn parsed_type(value: &Value) -> &'static str {
     match value {
         Value::Null => "null",
         Value::Bool(_) => "boolean",
@@ -307,80 +325,102 @@ fn path_with(path: &[Value], key: &str) -> Path_ {
     p
 }
 
-enum NumCheck {
+pub(crate) enum NumCheck {
     Int,
     Min(f64, bool),
     Max(f64),
 }
 
+pub(crate) fn zod_type_issue(expected: &str, received: &str, path: &[Value]) -> Value {
+    let message = if received == "undefined" {
+        "Required".to_string()
+    } else {
+        format!("Expected {expected}, received {received}")
+    };
+    json!({
+        "code": "invalid_type",
+        "expected": expected,
+        "received": received,
+        "path": path,
+        "message": message,
+    })
+}
+
+pub(crate) fn number_issues(
+    value: Option<&Value>,
+    path: &[Value],
+    checks: &[NumCheck],
+    issues: &mut Vec<Value>,
+) -> Option<f64> {
+    let Some(n) = value.and_then(Value::as_f64) else {
+        let received = value.map_or("undefined", parsed_type);
+        issues.push(zod_type_issue("number", received, path));
+        return None;
+    };
+    let before = issues.len();
+    for check in checks {
+        let issue = match *check {
+            NumCheck::Int if n.fract() != 0.0 => Some(json!({
+                "code": "invalid_type",
+                "expected": "integer",
+                "received": "float",
+                "message": "Expected integer, received float",
+                "path": path,
+            })),
+            NumCheck::Min(min, inclusive) if (inclusive && n < min) || (!inclusive && n <= min) => {
+                let message = if inclusive {
+                    format!(
+                        "Number must be greater than or equal to {}",
+                        js::fmt_num(min)
+                    )
+                } else {
+                    format!("Number must be greater than {}", js::fmt_num(min))
+                };
+                Some(json!({
+                    "code": "too_small",
+                    "minimum": js::num(min),
+                    "type": "number",
+                    "inclusive": inclusive,
+                    "exact": false,
+                    "message": message,
+                    "path": path,
+                }))
+            }
+            NumCheck::Max(max) if n > max => Some(json!({
+                "code": "too_big",
+                "maximum": js::num(max),
+                "type": "number",
+                "inclusive": true,
+                "exact": false,
+                "message": format!("Number must be less than or equal to {}", js::fmt_num(max)),
+                "path": path,
+            })),
+            _ => None,
+        };
+        if let Some(issue) = issue {
+            issues.push(issue);
+        }
+    }
+    (issues.len() == before).then_some(n)
+}
+
 impl Ctx {
     fn type_issue(&mut self, expected: &str, received: &str, path: &[Value]) -> Outcome {
-        let message = if received == "undefined" {
-            "Required".to_string()
-        } else {
-            format!("Expected {expected}, received {received}")
-        };
-        self.issues.push(json!({
-            "code": "invalid_type",
-            "expected": expected,
-            "received": received,
-            "path": path,
-            "message": message,
-        }));
+        self.issues.push(zod_type_issue(expected, received, path));
         (Status::Aborted, Value::Null)
     }
 
     fn number(&mut self, value: &Value, path: &[Value], checks: &[NumCheck]) -> Outcome {
-        let Some(n) = value.as_f64().filter(|_| value.is_number()) else {
+        if value.as_f64().is_none() {
             return self.type_issue("number", parsed_type(value), path);
-        };
-        let mut status = Status::Valid;
-        for check in checks {
-            let issue = match *check {
-                NumCheck::Int if n.fract() != 0.0 => Some(json!({
-                    "code": "invalid_type",
-                    "expected": "integer",
-                    "received": "float",
-                    "message": "Expected integer, received float",
-                    "path": path,
-                })),
-                NumCheck::Min(min, inclusive)
-                    if (inclusive && n < min) || (!inclusive && n <= min) =>
-                {
-                    let message = if inclusive {
-                        format!(
-                            "Number must be greater than or equal to {}",
-                            js::fmt_num(min)
-                        )
-                    } else {
-                        format!("Number must be greater than {}", js::fmt_num(min))
-                    };
-                    Some(json!({
-                        "code": "too_small",
-                        "minimum": js::num(min),
-                        "type": "number",
-                        "inclusive": inclusive,
-                        "exact": false,
-                        "message": message,
-                        "path": path,
-                    }))
-                }
-                NumCheck::Max(max) if n > max => Some(json!({
-                    "code": "too_big",
-                    "maximum": js::num(max),
-                    "type": "number",
-                    "inclusive": true,
-                    "exact": false,
-                    "message": format!("Number must be less than or equal to {}", js::fmt_num(max)),
-                    "path": path,
-                })),
-                _ => None,
-            };
-            if let Some(issue) = issue {
-                self.issues.push(issue);
-                status = Status::Dirty;
-            }
         }
+        let before = self.issues.len();
+        number_issues(Some(value), path, checks, &mut self.issues);
+        let status = if self.issues.len() == before {
+            Status::Valid
+        } else {
+            Status::Dirty
+        };
         (status, value.clone())
     }
 
@@ -784,136 +824,40 @@ pub fn validate(input: &Value) -> Result<Value, ValidationError> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Helpers shared with the `config` command (ports of parseUtils / mathUtil / privacyUtil).
+// Helpers shared with the `config` command.
 // ---------------------------------------------------------------------------------------------
-
-pub const VALID_CURVES: [&str; 10] = [
-    "hann",
-    "wider-middle-small",
-    "wider-middle-medium",
-    "wider-middle-large",
-    "cie-daylight",
-    "sun-altitude",
-    "perez-daylight",
-    "physics",
-    "blackbody",
-    "hazy",
-];
 
 pub const DEFAULT_CURVE: &str = "cie-daylight";
 
-pub fn curve_help_text() -> String {
-    format!("Curve type ({})", VALID_CURVES.join(", "))
-}
+pub use amaran_circadian::format_coordinate;
 
-/// `parseCurveType`: accepts the curve names (case-insensitive) plus the `wider-middle` alias.
+/// Validates a curve name (case-insensitive, including the `wider-middle` alias).
 pub fn parse_curve_type(curve: &str) -> Result<(), String> {
-    let normalized = curve.to_lowercase();
-    if VALID_CURVES.contains(&normalized.as_str()) || normalized == "wider-middle" {
-        Ok(())
-    } else {
-        Err(format!(
-            "Invalid curve type. Use one of: {}",
-            VALID_CURVES.join(", ")
-        ))
-    }
+    amaran_circadian::parse_curve_type(curve)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
-/// `parseMaxLuxMap`.
+/// Parses a `"CCT:LUX,CCT:LUX"` calibration map into a normalized JSON object, rejecting
+/// non-finite values so JSON serialization never turns `Infinity` into `null`.
 pub fn parse_max_lux_map(input: &str) -> Option<Map<String, Value>> {
-    if input.is_empty() || !input.contains(':') {
+    let amaran_circadian::MaxLux::Map(points) = amaran_circadian::parse_max_lux_map(input)? else {
         return None;
-    }
+    };
     let mut map = Map::new();
-    for pair in input.split(',') {
-        let parts: Vec<&str> = pair.split(':').collect();
-        if parts.len() != 2 {
-            return None;
-        }
-        let cct = js::parse_int(parts[0].trim());
-        let lux = parse_float(parts[1].trim());
-        if cct.is_nan() || lux.is_nan() || cct <= 0.0 || lux <= 0.0 {
+    for (cct, lux) in points {
+        if !cct.is_finite() || !lux.is_finite() {
             return None;
         }
         map.insert(js::fmt_num(cct), js::num(lux));
     }
-    if map.is_empty() {
-        None
-    } else {
-        Some(js::normalize_object(map))
-    }
+    (!map.is_empty()).then(|| js::normalize_object(map))
 }
 
-/// `parseFloat`: the longest decimal prefix (or `Infinity`).
-fn parse_float(input: &str) -> f64 {
-    let s = input.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
-    let bytes = s.as_bytes();
-    let mut i = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
-    if s[i..].starts_with("Infinity") {
-        return if bytes[0] == b'-' {
-            f64::NEG_INFINITY
-        } else {
-            f64::INFINITY
-        };
-    }
-    let digits = |i: &mut usize| {
-        let start = *i;
-        while *i < bytes.len() && bytes[*i].is_ascii_digit() {
-            *i += 1;
-        }
-        *i - start
-    };
-    let mut mantissa = digits(&mut i);
-    if i < bytes.len() && bytes[i] == b'.' {
-        let mut j = i + 1;
-        let frac = digits(&mut j);
-        if mantissa > 0 || frac > 0 {
-            i = j;
-            mantissa += frac;
-        }
-    }
-    if mantissa == 0 {
-        return f64::NAN;
-    }
-    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
-        let mut j = i + 1;
-        if j < bytes.len() && matches!(bytes[j], b'+' | b'-') {
-            j += 1;
-        }
-        if digits(&mut j) > 0 {
-            i = j;
-        }
-    }
-    s[..i].parse::<f64>().unwrap_or(f64::NAN)
-}
-
-/// `formatCoordinate`.
-pub fn format_coordinate(coord: f64, privacy_off: bool) -> String {
-    if privacy_off {
-        format!("{coord:.4}")
-    } else {
-        format!("{}.XXXX", js::fmt_num(js::round(coord)))
-    }
-}
-
-/// `parseStrictNumber`.
 pub fn parse_strict_number(value: &str, label: &str) -> Result<f64, String> {
-    let trimmed = value.trim();
-    let b = trimmed.strip_prefix('-').unwrap_or(trimmed);
-    let ok = if let Some((int, frac)) = b.split_once('.') {
-        int.bytes().all(|c| c.is_ascii_digit())
-            && !frac.is_empty()
-            && frac.bytes().all(|c| c.is_ascii_digit())
-    } else {
-        !b.is_empty() && b.bytes().all(|c| c.is_ascii_digit())
-    };
-    if !ok {
-        return Err(format!("{label} must be a number"));
-    }
-    Ok(js::js_number(trimmed))
+    amaran_circadian::parse_strict_number(value, label).map_err(|e| e.to_string())
 }
 
-/// `parseStrictInteger`.
 pub fn parse_strict_integer(value: &str, label: &str) -> Result<f64, String> {
     let trimmed = value.trim();
     let b = trimmed.strip_prefix('-').unwrap_or(trimmed);
@@ -923,7 +867,6 @@ pub fn parse_strict_integer(value: &str, label: &str) -> Result<f64, String> {
     Ok(js::js_number(trimmed))
 }
 
-/// `parseBooleanString`.
 pub fn parse_boolean_string(value: &str, label: &str) -> Result<bool, String> {
     match value.trim().to_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Ok(true),
@@ -993,6 +936,7 @@ mod tests {
         );
         assert!(parse_max_lux_map("2700").is_none());
         assert!(parse_max_lux_map("2700:0").is_none());
+        assert!(parse_max_lux_map("2700:Infinity").is_none());
         assert!(parse_max_lux_map("a:1").is_none());
     }
 

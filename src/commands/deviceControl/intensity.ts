@@ -1,11 +1,13 @@
 import chalk from 'chalk';
 import type { Command } from 'commander';
-import type { CommandDeps, CommandOptions, Device } from '../../deviceControl/types.js';
+import type { CommandDeps, CommandOptions, Device, LightController } from '../../deviceControl/types.js';
 import {
   addStandardOptions,
   commandCallbackPromise,
+  deviceDisplayName,
   getAppliedNumber,
-  getLightDevices,
+  getLightDevicesOrReport,
+  parseNumberInRangeOrExit,
   runDeviceAction,
 } from '../cmdUtils.js';
 
@@ -22,6 +24,46 @@ export function registerIntensity(program: Command, deps: CommandDeps) {
     .action(asyncCommand(handleIntensity(deps)));
 }
 
+function readIntensityValue(data: unknown): number | undefined {
+  let state = data;
+  if (state && typeof state === 'object' && 'data' in state) {
+    state = (state as { data: unknown }).data;
+  }
+  if (typeof state === 'number') return state;
+  if (state && typeof state === 'object' && 'intensity' in state) {
+    const val = (state as { intensity?: unknown }).intensity;
+    return typeof val === 'number' ? val : undefined;
+  }
+  return undefined;
+}
+
+async function printDeviceIntensity(device: Device, controller: LightController): Promise<void> {
+  const nodeId = device.node_id;
+  if (!nodeId) return;
+
+  await new Promise<void>((resolve, reject) => {
+    try {
+      controller.getIntensity(nodeId, (success, message, data) => {
+        const displayName = deviceDisplayName(device);
+        if (!success) {
+          process.exitCode = 1;
+          console.error(chalk.red(`✗ ${displayName}: Failed to get intensity: ${message}`));
+          resolve();
+          return;
+        }
+
+        const intensityVal = readIntensityValue(data);
+        const displayIntensity =
+          typeof intensityVal === 'number' && Number.isFinite(intensityVal) ? intensityVal / 10 : 'unknown';
+        console.log(chalk.green(`✓ ${displayName}: ${displayIntensity}%`));
+        resolve();
+      });
+    } catch (error) {
+      reject(error);
+    }
+  });
+}
+
 function handleIntensity(deps: CommandDeps) {
   return async (intensityStr: string | undefined, deviceQuery: string | undefined, options: CommandOptions) => {
     if (options.get) {
@@ -34,105 +76,28 @@ function handleIntensity(deps: CommandDeps) {
           deviceQuery: targetDevice,
           actionName: 'get intensity',
         },
-        async (device, controller) => {
-          return new Promise((resolve) => {
-            controller.getIntensity(device.node_id as string, (success, message, data) => {
-              const displayName = device.device_name || device.name || device.id || device.node_id || 'Unknown';
-              if (!success) {
-                console.error(chalk.red(`✗ ${displayName}: Failed to get intensity: ${message}`));
-                resolve();
-                return;
-              }
-
-              // Handle potential nesting: { data: { data: 500 } }
-              let state = data;
-              if (state && typeof state === 'object' && 'data' in state) {
-                const innerData = (state as { data: unknown }).data;
-                // If nested data is just a number, that's our intensity
-                if (typeof innerData === 'number') {
-                  state = innerData;
-                } else {
-                  // Fallback if it's an object inside data
-                  state = innerData;
-                }
-              }
-
-              // biome-ignore lint/suspicious/noExplicitAny: Data from server is dynamic
-              const s = state as any;
-              // Some servers return the value directly
-              const intensityVal = typeof state === 'number' ? state : s?.intensity;
-
-              const displayIntensity = typeof intensityVal === 'number' ? intensityVal / 10 : 'unknown';
-
-              console.log(chalk.green(`✓ ${displayName}: ${displayIntensity}%`));
-              resolve();
-            });
-          });
-        },
+        (device, controller) => printDeviceIntensity(device, controller),
         async (controller) => {
-          const devices = controller.getDevices();
-          if (devices.length === 0) {
-            console.log(chalk.yellow('No devices found'));
-            return;
-          }
-
-          // Filter for light devices only, skipping groups like 'ALL'
-          const lightDevices = getLightDevices(devices);
-
-          if (lightDevices.length === 0) {
-            console.log(chalk.yellow('No light devices found'));
-            return;
-          }
+          const lightDevices = getLightDevicesOrReport(controller);
+          if (!lightDevices) return;
 
           for (const device of lightDevices) {
-            if (device.node_id) {
-              await new Promise<void>((resolve) => {
-                controller.getIntensity(device.node_id as string, (success, message, data) => {
-                  const displayName = device.device_name || device.name || device.id || device.node_id || 'Unknown';
-                  if (success) {
-                    let state = data;
-                    if (state && typeof state === 'object' && 'data' in state) {
-                      const innerData = (state as { data: unknown }).data;
-                      if (typeof innerData === 'number') {
-                        state = innerData;
-                      } else {
-                        state = innerData;
-                      }
-                    }
-                    // biome-ignore lint/suspicious/noExplicitAny: Data from server is dynamic
-                    const s = state as any;
-                    const intensityVal = typeof state === 'number' ? state : s?.intensity;
-                    const displayIntensity = typeof intensityVal === 'number' ? intensityVal / 10 : 'unknown';
-
-                    console.log(chalk.green(`✓ ${displayName}: ${displayIntensity}%`));
-                  } else {
-                    console.error(chalk.red(`✗ ${displayName}: Failed to get intensity: ${message}`));
-                  }
-                  resolve();
-                });
-              });
-            }
+            await printDeviceIntensity(device, controller);
           }
         }
       );
     }
 
-    if (!intensityStr) {
+    if (intensityStr === undefined || intensityStr === '') {
       console.error(chalk.red('Error: value is required unless using --get'));
       process.exit(1);
     }
 
-    const intensity = Number(intensityStr);
-    if (!Number.isFinite(intensity) || intensity < (options.relative ? -100 : 0) || intensity > 100) {
-      console.error(
-        chalk.red(
-          options.relative
-            ? 'Relative intensity must be between -100 and 100'
-            : 'Intensity must be a number between 0 and 100'
-        )
-      );
-      process.exit(1);
-    }
+    const min = options.relative ? -100 : 0;
+    const errMsg = options.relative
+      ? 'Relative intensity must be between -100 and 100'
+      : 'Intensity must be a number between 0 and 100';
+    const intensity = parseNumberInRangeOrExit(intensityStr, min, 100, errMsg);
 
     // Convert 0-100 user input to 0-1000 API range
     const apiIntensity = intensity * 10;
@@ -145,7 +110,7 @@ function handleIntensity(deps: CommandDeps) {
         deviceQuery,
         actionName: 'set intensity',
         onSuccess: (device: Device) => {
-          const name = device.device_name || device.name || device.id || device.node_id || 'Unknown';
+          const name = deviceDisplayName(device);
           return options.relative
             ? `✓ ${name} intensity adjusted${appliedIntensity === undefined ? '' : ` to ${appliedIntensity}%`} (relative request ${intensity}%)`
             : `✓ ${name} intensity set to ${appliedIntensity ?? intensity}%`;

@@ -23,7 +23,7 @@ describe('Weather-Aware Physics Curve', () => {
     );
 
     expect(result.cct).toBeGreaterThan(6000); // Near max at zenith
-    expect(result.intensity).toBeGreaterThan(90); // Near max at zenith
+    expect(result.intensity).toBeGreaterThan(900); // Near max at zenith (0-1000 scale)
   });
 
   it('should flatten CCT curve with 100% cloud cover', () => {

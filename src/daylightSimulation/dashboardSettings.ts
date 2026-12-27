@@ -6,12 +6,19 @@ import { promisify } from 'node:util';
 import { z } from 'zod';
 import { type Config, ConfigSchema } from '../config.js';
 import { parseCurveType } from './cctUtil.js';
+import {
+  isServiceLoaded,
+  isSystemdTimerActive,
+  parseInteger,
+  parseSystemdInterval,
+  SERVICE_LABEL,
+  SYSTEMD_SERVICE,
+  SYSTEMD_TIMER,
+} from './dashboardStatus.js';
+import { escapeXmlText } from './parseUtils.js';
 import { CurveType } from './types.js';
 
 const execFileAsync = promisify(execFile);
-const SERVICE_LABEL = 'com.hmmfn.amaran.circadian-service';
-const SYSTEMD_SERVICE = 'amaran-circadian.service';
-const SYSTEMD_TIMER = 'amaran-circadian.timer';
 
 const CircadianSettingsSchema = z
   .object({
@@ -103,7 +110,7 @@ export async function updateCircadianDashboardSettings(value: unknown, deps: Cir
   const plistPath = path.join(homeDir, 'Library', 'LaunchAgents', `${SERVICE_LABEL}.plist`);
   if (!existsSync(plistPath)) return;
 
-  let plist = readFileSync(plistPath, 'utf8');
+  const plist = readFileSync(plistPath, 'utf8');
   const configuredCurve = typeof config.defaultCurve === 'string' ? config.defaultCurve : CurveType.CIE_DAYLIGHT;
   const intervalSeconds = update.intervalSeconds ?? parseInteger(plist, 'StartInterval') ?? 60;
   const nextPlist = plist
@@ -112,15 +119,14 @@ export async function updateCircadianDashboardSettings(value: unknown, deps: Cir
   const changed = nextPlist !== plist;
   if (changed) {
     writeFileSync(plistPath, nextPlist);
-    plist = nextPlist;
   }
 
-  const isLoaded = await (deps.isServiceLoaded ?? serviceLoaded)();
-  const enabled = update.enabled ?? isLoaded;
+  const loaded = await (deps.isServiceLoaded ?? isServiceLoaded)();
+  const enabled = update.enabled ?? loaded;
   const runLaunchctl = deps.runLaunchctl ?? launchctl;
-  if (isLoaded && !enabled) await runLaunchctl(['unload', '-w', plistPath]);
-  else if (isLoaded && changed) await runLaunchctl(['unload', plistPath]);
-  if (enabled && !isLoaded) await runLaunchctl(['load', '-w', plistPath]);
+  if (loaded && !enabled) await runLaunchctl(['unload', '-w', plistPath]);
+  else if (loaded && changed) await runLaunchctl(['unload', plistPath]);
+  if (enabled && !loaded) await runLaunchctl(['load', '-w', plistPath]);
   else if (enabled && changed) await runLaunchctl(['load', plistPath]);
 }
 
@@ -147,7 +153,7 @@ async function updateSystemdSettings(
   if (nextService !== service) writeFileSync(servicePath, nextService);
   if (nextTimer !== timer) writeFileSync(timerPath, nextTimer);
 
-  const isActive = await (deps.isSystemdTimerActive ?? systemdTimerActive)();
+  const isActive = await (deps.isSystemdTimerActive ?? isSystemdTimerActive)();
   const enabled = update.enabled ?? isActive;
   const runSystemctl = deps.runSystemctl ?? systemctl;
   if (changed) await runSystemctl(['daemon-reload']);
@@ -156,42 +162,10 @@ async function updateSystemdSettings(
   else if (enabled && changed) await runSystemctl(['restart', SYSTEMD_TIMER]);
 }
 
-async function serviceLoaded(): Promise<boolean> {
-  try {
-    const { stdout } = await execFileAsync('launchctl', ['list']);
-    return stdout.includes(SERVICE_LABEL);
-  } catch {
-    return false;
-  }
-}
-
 async function launchctl(args: string[]): Promise<void> {
   await execFileAsync('launchctl', args);
 }
 
-async function systemdTimerActive(): Promise<boolean> {
-  try {
-    await execFileAsync('systemctl', ['--user', 'is-active', '--quiet', SYSTEMD_TIMER]);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 async function systemctl(args: string[]): Promise<void> {
   await execFileAsync('systemctl', ['--user', ...args]);
-}
-
-function parseInteger(source: string, key: string): number | undefined {
-  const match = source.match(new RegExp(`<key>${key}</key>\\s*<integer>(\\d+)</integer>`));
-  return match?.[1] ? Number(match[1]) : undefined;
-}
-
-function parseSystemdInterval(source: string): number | undefined {
-  const value = /^OnUnitActiveSec=(\d+)s$/m.exec(source)?.[1];
-  return value === undefined ? undefined : Number(value);
-}
-
-function escapeXmlText(value: string): string {
-  return value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 }

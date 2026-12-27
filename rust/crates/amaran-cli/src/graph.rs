@@ -162,11 +162,18 @@ fn datasets(schedule: &Schedule, metrics: Metrics) -> Vec<Series> {
     out
 }
 
-/// The chart title, including the TypeScript's `curves.length === 7` check for "All Curves".
+/// The chart title, checking all 10 `CurveType::ALL` variants for "All Curves".
 pub fn title(schedule: &Schedule, tz: &TimeZone) -> String {
     let curve = match schedule.curves.as_slice() {
+        [] => "None".into(),
         [single] => single.key().to_string(),
-        curves if curves.len() == 7 => "All Curves".into(),
+        curves
+            if amaran_circadian::CurveType::ALL
+                .iter()
+                .all(|c| curves.contains(c)) =>
+        {
+            "All Curves".into()
+        }
         _ => "Multiple Curves".into(),
     };
     format!(
@@ -194,7 +201,16 @@ pub fn render_png(
 ) -> Result<Vec<u8>, Error> {
     ensure_font();
     let (width, height) = (options.width, options.height);
-    let mut rgb = vec![0u8; width as usize * height as usize * 3];
+    if width == 0 || height == 0 {
+        return Err("Graph dimensions must be greater than zero".into());
+    }
+    let pixel_count = width
+        .checked_mul(height)
+        .ok_or("Graph dimensions overflow pixel buffer")?;
+    let byte_len = (pixel_count as usize)
+        .checked_mul(3)
+        .ok_or("Graph dimensions overflow RGB buffer")?;
+    let mut rgb = vec![0u8; byte_len];
     {
         let root = BitMapBackend::with_buffer(&mut rgb, (width, height)).into_drawing_area();
         root.fill(&WHITE)?;
@@ -246,6 +262,9 @@ fn draw_legend<'a>(
     area: &DrawingArea<BitMapBackend<'a>, Shift>,
     series: &[Series],
 ) -> Result<DrawingArea<BitMapBackend<'a>, Shift>, Error> {
+    if series.is_empty() {
+        return Ok(area.clone());
+    }
     let font = (FONT, 12).into_font().color(&TEXT);
     let width = area.dim_in_pixel().0 as i32;
     let box_w = 40;
@@ -253,25 +272,31 @@ fn draw_legend<'a>(
     let items: Vec<(i32, &Series)> = series
         .iter()
         .map(|s| {
-            let text_w = area.estimate_text_size(&s.label, &font).map_or(0, |d| d.0) as i32;
-            (box_w + 6 + text_w + gap, s)
+            let text_w = area.estimate_text_size(&s.label, &font)?.0 as i32;
+            Ok((box_w + 6 + text_w, s))
         })
-        .collect();
+        .collect::<Result<Vec<_>, Error>>()?;
     // Wrap into rows that fit the width.
-    let mut rows: Vec<Vec<(i32, &Series)>> = vec![Vec::new()];
+    let mut rows: Vec<Vec<(i32, &Series)>> = Vec::new();
+    let mut current: Vec<(i32, &Series)> = Vec::new();
     let mut row_w = 0;
-    for item in items {
-        if row_w + item.0 > width - 20 && !rows.last().is_none_or(Vec::is_empty) {
-            rows.push(Vec::new());
+    for (w, s) in items {
+        let needed = if current.is_empty() { w } else { gap + w };
+        if !current.is_empty() && row_w + needed > width - 20 {
+            rows.push(std::mem::take(&mut current));
             row_w = 0;
         }
-        row_w += item.0;
-        rows.last_mut().expect("row").push(item);
+        row_w += if current.is_empty() { w } else { gap + w };
+        current.push((w, s));
+    }
+    if !current.is_empty() {
+        rows.push(current);
     }
     let row_h = 20;
     for (r, row) in rows.iter().enumerate() {
-        let total: i32 = row.iter().map(|i| i.0).sum();
-        let mut x = (width - total) / 2;
+        let content_w: i32 =
+            row.iter().map(|i| i.0).sum::<i32>() + gap * (row.len().saturating_sub(1) as i32);
+        let mut x = ((width - content_w) / 2).max(0);
         let y = 6 + r as i32 * row_h;
         for (w, s) in row {
             let style = ShapeStyle::from(s.color).stroke_width(2);
@@ -281,7 +306,7 @@ fn draw_legend<'a>(
                 (x + box_w + 6, y + 1),
                 font.clone(),
             ))?;
-            x += w;
+            x += w + gap;
         }
     }
     let used = 10 + rows.len() as u32 * row_h as u32;
@@ -356,16 +381,16 @@ fn draw_panel(
     let x_max = (n - 1) as f64;
 
     // Hourly labels, thinned so they do not overlap.
-    let hours: Vec<f64> = labels
+    let hours: Vec<usize> = labels
         .iter()
         .enumerate()
         .filter(|(_, l)| !l.is_empty())
-        .map(|(i, _)| i as f64)
+        .map(|(i, _)| i)
         .collect();
     let plot_width = area.dim_in_pixel().0.saturating_sub(140).max(1) as usize;
     let fit = (plot_width / 70).max(1);
     let stride = hours.len().div_ceil(fit).max(1);
-    let keys: Vec<f64> = hours.iter().step_by(stride).copied().collect();
+    let keys: Vec<usize> = hours.iter().step_by(stride).copied().collect();
     let (p_lo, p_hi) = y_range(primary, &of(primary));
     let label_font = (FONT, 12).into_font().color(&TEXT);
     let desc_font = (FONT, 13).into_font().color(&TEXT);
@@ -406,7 +431,8 @@ fn draw_panel(
 
     // Hourly grid lines and labels (the Chart.js category axis shows only full hours).
     let base = area.get_base_pixel();
-    for x in keys {
+    for idx in keys {
+        let x = idx as f64;
         let (px, top) = chart.backend_coord(&(x, p_hi));
         let (_, bottom) = chart.backend_coord(&(x, p_lo));
         area.draw(&PathElement::new(
@@ -420,14 +446,12 @@ fn draw_panel(
             ],
             ShapeStyle::from(TEXT),
         ))?;
-        let text = labels.get(x.round() as usize).cloned().unwrap_or_default();
-        let width = area
-            .estimate_text_size(&text, &label_font)
-            .map_or(0, |d| d.0) as i32;
+        let text = &labels[idx];
+        let width = area.estimate_text_size(text, &label_font)?.0 as i32;
         let area_width = area.dim_in_pixel().0 as i32;
         let left = (px - base.0 - width / 2).clamp(0, (area_width - width - 2).max(0));
         area.draw(&Text::new(
-            text,
+            text.clone(),
             (left, bottom - base.1 + 9),
             label_font.clone(),
         ))?;

@@ -34,7 +34,7 @@ use amaran_mesh::{FanState, FixtureState, MeshConfig, MeshCrypto, SequenceStore}
 use crate::SharedConfig;
 use crate::availability::{ConnectionState, ConnectionStatus};
 use crate::backend::{BleAdapter, BlePeripheral, MESH_PROXY_SERVICE, PeripheralState};
-use crate::clock::{Signal, deadline, now_ms, sleep};
+use crate::clock::{Signal, deadline, monotonic_ms, now_ms, sleep};
 use crate::error::{BleError, Result};
 use crate::link::{Accept, MeshLink, UnprovisionedDevice};
 
@@ -47,6 +47,10 @@ const NATIVE_LABELS: [&str; 4] = [
     "Bluetooth scan stop",
 ];
 const SCAN_MS: u64 = 5000;
+/// Once at least one matching proxy advertises, allow a brief window for stronger proxies before connecting.
+const EARLY_SCAN_SETTLE_MS: u64 = 1200;
+/// Minimum interval between explicit user wakeups of offline backoff.
+const WAKE_COOLDOWN_MS: i64 = 2000;
 const SEGMENT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
@@ -91,7 +95,9 @@ struct State {
     native_failures: u32,
     candidate_offset: usize,
     next_retry_at: i64,
+    last_scan_at: Option<i64>,
     last_error: Option<String>,
+    last_logged_offline: Option<String>,
     reset_required: bool,
     abort: Option<Signal>,
     pending_connect: Option<SharedResult>,
@@ -169,7 +175,9 @@ impl MeshTransport {
                     native_failures: 0,
                     candidate_offset: 0,
                     next_retry_at: 0,
+                    last_scan_at: None,
                     last_error: None,
+                    last_logged_offline: None,
                     reset_required: false,
                     abort: None,
                     pending_connect: None,
@@ -189,11 +197,6 @@ impl MeshTransport {
     /// The IV index from the last authenticated secure network beacon.
     pub fn iv_index(&self) -> Option<u32> {
         self.inner.state.lock().unwrap().iv
-    }
-
-    /// The adapter this transport uses (for daemon-level recovery).
-    pub fn adapter(&self) -> Arc<dyn BleAdapter> {
-        self.inner.adapter.clone()
     }
 
     pub fn status(&self) -> ConnectionStatus {
@@ -225,10 +228,6 @@ impl Inner {
                 .peripheral
                 .as_ref()
                 .is_some_and(|(_, p)| p.state() == PeripheralState::Connected)
-    }
-
-    fn config(&self) -> MeshConfig {
-        self.config.read().unwrap().clone()
     }
 
     fn take_sequence(&self) -> Result<u32> {
@@ -306,12 +305,14 @@ impl Inner {
 
     fn finish_connect(&self, result: Result<()>) -> Result<()> {
         let mut st = self.state.lock().unwrap();
+        st.last_scan_at = Some(monotonic_ms());
         match result {
             Ok(()) => {
                 st.failures = 0;
                 st.native_failures = 0;
                 st.next_retry_at = 0;
                 st.last_error = None;
+                st.last_logged_offline = None;
                 Ok(())
             }
             Err(error) => {
@@ -328,7 +329,11 @@ impl Inner {
                 let wait = (MAX_RETRY_MS as u64).min(5000 * 2u64.pow(st.failures.min(3)));
                 st.failures += 1;
                 st.next_retry_at = now_ms() + wait as i64;
-                eprintln!("BLE offline; retrying in {}s: {message}", wait / 1000);
+                let log_line = format!("BLE offline; retrying in {}s: {message}", wait / 1000);
+                if st.last_logged_offline.as_deref() != Some(log_line.as_str()) {
+                    eprintln!("{log_line}");
+                    st.last_logged_offline = Some(log_line);
+                }
                 Err(BleError::unavailable(message, wait))
             }
         }
@@ -339,19 +344,28 @@ impl Inner {
         signal: &Signal,
         addresses: &[u16],
     ) -> Result<HashMap<String, crate::backend::Advertisement>> {
+        signal.check()?;
         // Per-scan candidate map: only authenticated proxies of this network are
         // kept, and it is dropped when the attempt ends.
         let mut candidates = HashMap::new();
         if !self.adapter.powered_on().await {
-            deadline(self.adapter.wait_powered_on(), 10_000, ADAPTER_LABEL).await?;
+            tokio::select! {
+                () = signal.cancelled() => return Err(signal.reason()),
+                result = deadline(self.adapter.wait_powered_on(), 10_000, ADAPTER_LABEL) => {
+                    result?;
+                }
+            }
         }
-        let mut advertisements = deadline(
-            self.adapter.start_scan(MESH_PROXY_SERVICE),
-            5000,
-            "Bluetooth scan start",
-        )
-        .await?;
-        let end = tokio::time::Instant::now() + Duration::from_millis(SCAN_MS);
+        signal.check()?;
+        let mut advertisements = tokio::select! {
+            () = signal.cancelled() => return Err(signal.reason()),
+            result = deadline(
+                self.adapter.start_scan(MESH_PROXY_SERVICE),
+                5000,
+                "Bluetooth scan start",
+            ) => result?,
+        };
+        let mut end = tokio::time::Instant::now() + Duration::from_millis(SCAN_MS);
         let mut open = true;
         let collected = loop {
             tokio::select! {
@@ -363,7 +377,11 @@ impl Inner {
                             .service(MESH_PROXY_SERVICE)
                             .is_some_and(|data| self.crypto.matches_advertisement(data, addresses))
                         {
+                            let first = candidates.is_empty();
                             candidates.insert(advertisement.id.clone(), advertisement);
+                            if first {
+                                end = end.min(tokio::time::Instant::now() + Duration::from_millis(EARLY_SCAN_SETTLE_MS));
+                            }
                         }
                     }
                     None => open = false,
@@ -379,10 +397,11 @@ impl Inner {
     }
 
     async fn connect_once(self: &Arc<Self>, signal: &Signal) -> Result<()> {
+        signal.check()?;
         self.state.lock().unwrap().closing = false;
         // Nothing is connected here, so the stack's discovery cache can be dropped safely.
         self.adapter.clear_scan_cache().await;
-        let config = self.config();
+        let config = self.config.read().unwrap().clone();
         let addresses: Vec<u16> = config.lights.iter().map(|light| light.address).collect();
         let candidates = self.scan(signal, &addresses).await?;
         if candidates.is_empty() {
@@ -1005,6 +1024,22 @@ impl MeshLink for MeshTransport {
     }
     fn connection_status(&self) -> Option<ConnectionStatus> {
         Some(self.status())
+    }
+    fn wake(&self) {
+        if self.inner.ready() || self.inner.connecting.lock().unwrap().is_some() {
+            return;
+        }
+        let mut st = self.inner.state.lock().unwrap();
+        if st.reset_required {
+            return;
+        }
+        let now = monotonic_ms();
+        if st
+            .last_scan_at
+            .is_none_or(|last| now - last >= WAKE_COOLDOWN_MS)
+        {
+            st.next_retry_at = 0;
+        }
     }
     async fn connect(&self) -> Result<()> {
         self.inner.connect().await

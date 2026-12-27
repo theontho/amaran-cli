@@ -270,23 +270,47 @@ pub fn normalize_name(value: &str) -> Result<String> {
 
 fn is_iso_datetime(value: &str) -> bool {
     let bytes = value.as_bytes();
-    let digits = |range: std::ops::Range<usize>| {
-        bytes
-            .get(range)
-            .is_some_and(|b| b.iter().all(u8::is_ascii_digit))
+    let parse_u32 = |range: std::ops::Range<usize>| {
+        let slice = bytes.get(range)?;
+        if !slice.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(slice).ok()?.parse::<u32>().ok()
     };
-    if bytes.len() < 20 || !digits(0..4) || bytes[4] != b'-' || !digits(5..7) || bytes[7] != b'-' {
-        return false;
-    }
-    if !digits(8..10)
+    if bytes.len() < 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
         || bytes[10] != b'T'
-        || !digits(11..13)
         || bytes[13] != b':'
-        || !digits(14..16)
+        || bytes[16] != b':'
+        || !value.ends_with('Z')
     {
         return false;
     }
-    if bytes[16] != b':' || !digits(17..19) || !value.ends_with('Z') {
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
+        parse_u32(0..4),
+        parse_u32(5..7),
+        parse_u32(8..10),
+        parse_u32(11..13),
+        parse_u32(14..16),
+        parse_u32(17..19),
+    ) else {
+        return false;
+    };
+    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return false,
+    };
+    if !(1..=max_day).contains(&day) || hour > 23 || minute > 59 || second > 59 {
         return false;
     }
     let fraction = &value[19..value.len() - 1];
@@ -687,7 +711,7 @@ impl LocalLibrary {
 
     pub fn set_override(&self, key: &str, until: i64) -> Result<()> {
         self.update(|data| {
-            data.overrides.insert(key.to_owned(), until.max(0));
+            data.overrides.insert(key.to_owned(), until);
             Ok(())
         })
     }

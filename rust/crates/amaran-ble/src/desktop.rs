@@ -61,12 +61,12 @@ pub fn desktop_rows(database: &Path, query: &str) -> Result<Vec<Value>> {
     Ok(out)
 }
 
-fn mac(value: &str) -> String {
+pub(crate) fn compact_mac(value: &str) -> String {
     value
         .chars()
         .filter(char::is_ascii_hexdigit)
         .collect::<String>()
-        .to_lowercase()
+        .to_uppercase()
 }
 
 #[derive(Deserialize)]
@@ -110,7 +110,7 @@ pub fn desktop_device_keys(database: &Path, config: &MeshConfig) -> Result<MeshC
         let row = rows
             .iter()
             .find(|row| {
-                mac(&row.mac_address) == mac(&light.mac)
+                compact_mac(&row.mac_address) == compact_mac(&light.mac)
                     && row.node_address == f64::from(light.address)
             })
             .ok_or_else(|| BleError::msg(format!("No matching Device Key for {}", light.name)))?;

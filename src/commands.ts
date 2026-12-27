@@ -24,13 +24,10 @@ import registerScene from './commands/deviceControl/scene.js';
 import registerStatus from './commands/deviceControl/status.js';
 import type { CommandDeps } from './deviceControl/types.js';
 
-// Expose a function to register commands on a commander program instance
 export function registerCommands(program: Command, deps: CommandDeps) {
-  // Register config command first
   registerConfig(program, deps);
   registerBle(program, deps);
 
-  // Register all other commands
   registerAutoCct(program, deps);
   registerSchedule(program, deps);
   registerDesktop(program, deps);
@@ -44,7 +41,6 @@ export function registerCommands(program: Command, deps: CommandDeps) {
   registerService(program, deps);
   registerWeather(program, deps);
 
-  // New commands
   registerScene(program, deps);
   registerGroup(program, deps);
   registerPreset(program, deps);

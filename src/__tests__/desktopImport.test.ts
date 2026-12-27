@@ -7,6 +7,22 @@ const light = { key: 'back', name: 'Back', mac: '00:00:00:12:34:56', address: 10
 const desk = { key: 'desk', name: 'Desk', mac: '00:00:00:65:43:21', address: 6, model: '200x-s' as const };
 const config: MeshConfig = { netKey: '0'.repeat(32), appKey: '1'.repeat(32), source: 32766, lights: [light] };
 
+const createDesktopTableReader = (overrides: Partial<Record<string, unknown[]>>) => {
+  const rows: Record<string, unknown[]> = {
+    fixtures: [],
+    scenes: [],
+    scene_detail: [],
+    groups: [],
+    group_detail: [],
+    quick_shots: [],
+    quickshot_detail: [],
+    presets: [],
+    ...overrides,
+  };
+  const read = (_database: string, sql: string) => rows[sql.split(' FROM ')[1]];
+  return { rows, read };
+};
+
 describe('Desktop library import', () => {
   it('converts Desktop tint units and preserves sleeping remembered brightness', () => {
     expect(desktopState(light, 0, { cct: 5600, gm: 100, intensity: 680, sleep: true }, 123)).toMatchObject({
@@ -19,16 +35,16 @@ describe('Desktop library import', () => {
       gm: -30,
       intensity: 10,
     });
-    expect(() => desktopState(light, 7, {}, 123)).toThrow();
+    expect(() => desktopState(light, 7, { intensity: 10, sleep: false }, 123)).toThrow(
+      'Unsupported Desktop light mode 7'
+    );
     expect(() => desktopState(light, 0, { cct: 3200, intensity: 10, sleep: false }, 123)).toThrow('tint');
   });
   it('maps quickshots and workspaces without importing credentials or applying lights', () => {
-    const rows: Record<string, unknown[]> = {
+    const { rows, read } = createDesktopTableReader({
       fixtures: [{ uuid: 'aa', mac_address: light.mac, code: '400J5' }],
       scenes: [{ uuid: 'bb', name: 'Studio', update_time: 123 }],
       scene_detail: [{ scene_uuid: 'bb', node_name: '400J5-123456' }],
-      groups: [],
-      group_detail: [],
       quick_shots: [{ uuid: 'cc', name: 'Night', update_time: 123 }],
       quickshot_detail: [
         {
@@ -39,9 +55,7 @@ describe('Desktop library import', () => {
           update_time: 123,
         },
       ],
-      presets: [],
-    };
-    const read = (_database: string, sql: string) => rows[sql.split(' FROM ')[1]];
+    });
     const report = planDesktopImport('unused', config, 'Imported', read);
     expect(report.errors).toEqual([]);
     expect(report.plan.groups[0].members).toEqual(['back']);
@@ -128,17 +142,11 @@ describe('Desktop library import', () => {
       [16, 'Party', { sleep: false, intensity: 59, frequency: 4, sat: 66 }],
       [17, 'Fireworks', { sleep: false, intensity: 60, frequency: 3, type: 1 }],
     ] as const;
-    const rows: Record<string, unknown[]> = {
+    const { read } = createDesktopTableReader({
       fixtures: [
         { uuid: 'aa', mac_address: desk.mac, code: '400Q5' },
         { uuid: 'ab', mac_address: light.mac, code: '400J5' },
       ],
-      scenes: [],
-      scene_detail: [],
-      groups: [],
-      group_detail: [],
-      quick_shots: [],
-      quickshot_detail: [],
       presets: effectRows.map(([type, name, data], index) => ({
         id: `${index + 1}`,
         category: 2,
@@ -147,8 +155,7 @@ describe('Desktop library import', () => {
         data: JSON.stringify(data),
         update_time: 1000 + index,
       })),
-    };
-    const read = (_database: string, sql: string) => rows[sql.split(' FROM ')[1]];
+    });
     const report = planDesktopImport('unused', { ...config, lights: [desk, light] }, 'Desktop', read);
     expect(report.errors).toEqual([]);
     const presets = report.plan.entries.filter((item) => item.collection === 'presets');
@@ -175,14 +182,8 @@ describe('Desktop library import', () => {
     expect(presets[10].entry.states.desk).toMatchObject({ palette: 1 });
   });
   it('keeps duplicate Desktop names and rejects unrepresentable effect records', () => {
-    const rows: Record<string, unknown[]> = {
+    const { read } = createDesktopTableReader({
       fixtures: [{ uuid: 'aa', mac_address: light.mac, code: '400J5' }],
-      scenes: [],
-      scene_detail: [],
-      groups: [],
-      group_detail: [],
-      quick_shots: [],
-      quickshot_detail: [],
       presets: [
         {
           id: 'a1',
@@ -203,8 +204,7 @@ describe('Desktop library import', () => {
         { id: 'a3', category: 2, type: 3, name: 'Club', data: '{}', update_time: 3 },
         { id: 'a4', category: 1, type: 1, name: 'Color', data: '{}', update_time: 4 },
       ],
-    };
-    const read = (_database: string, sql: string) => rows[sql.split(' FROM ')[1]];
+    });
     const report = planDesktopImport('unused', config, 'Imported', read);
     expect(report.plan.entries.map((item) => item.entry.name)).toEqual(['Imported: Effect', 'Imported: Effect (2)']);
     expect(report.errors).toEqual([expect.stringContaining('Unsupported Desktop effect type 3')]);

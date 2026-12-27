@@ -52,7 +52,9 @@ describe('rotateServiceLogs', () => {
   });
 
   it('never throws for descriptors that are not files', () => {
-    expect(() => rotateServiceLogs({ fds: [999_999], maxBytes: 10, candidates: [] })).not.toThrow();
+    const dirFd = openSync(dir, 'r');
+    open.push(dirFd);
+    expect(rotateServiceLogs({ fds: [dirFd, 999_999], maxBytes: 10, candidates: [] })).toEqual([]);
   });
 
   it('lists the launchd and systemd service log paths', () => {

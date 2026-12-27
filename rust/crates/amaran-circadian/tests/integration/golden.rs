@@ -385,7 +385,7 @@ fn parse_helpers_match_typescript() {
         assert_eq!(parsed, expected, "{case}");
     }
     for case in ny()["interpolate"].as_array().unwrap() {
-        let Some(MaxLux::Map(points)) = max_lux(&case["map"]).or(Some(MaxLux::Map(vec![]))) else {
+        let Some(MaxLux::Map(points)) = max_lux(&case["map"]) else {
             unreachable!()
         };
         assert_num(

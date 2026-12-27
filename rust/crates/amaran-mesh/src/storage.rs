@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -259,23 +260,49 @@ pub fn to_json_text<T: Serialize + ?Sized>(data: &T) -> Result<String> {
     Ok(text)
 }
 
-/// Atomically replaces `filename` with pretty JSON: writes
-/// `<filename>.<pid>.tmp` (mode 0600, must not exist), fsyncs it, renames
-/// it over the target and fsyncs the directory. Parent directories are
-/// created with mode 0700.
-pub fn atomic_json<T: Serialize + ?Sized>(filename: &Path, data: &T) -> Result<()> {
-    let directory = filename.parent().unwrap_or(Path::new("."));
-    create_dir_private(directory)?;
-    let mut temporary = filename.as_os_str().to_owned();
-    temporary.push(format!(".{}.tmp", std::process::id()));
-    let temporary = PathBuf::from(temporary);
-    let text = to_json_text(data)?;
-    {
-        let mut file = create_new_private(&temporary)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
+fn parent_dir(filename: &Path) -> &Path {
+    match filename.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
     }
+}
+
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Atomically replaces `filename` with pretty JSON: writes a unique
+/// `<filename>.<pid>.<seq>.tmp` (mode 0600, must not exist), fsyncs it,
+/// renames it over the target and fsyncs the directory. Parent directories
+/// are created with mode 0700.
+pub fn atomic_json<T: Serialize + ?Sized>(filename: &Path, data: &T) -> Result<()> {
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let directory = parent_dir(filename);
+    create_dir_private(directory)?;
+    let text = to_json_text(data)?;
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut temporary = filename.as_os_str().to_owned();
+    temporary.push(format!(".{}.{}.tmp", std::process::id(), seq));
+    let temporary = PathBuf::from(temporary);
+    let mut file = create_new_private(&temporary)?;
+    let mut guard = TempFileGuard(Some(temporary.clone()));
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
     fs::rename(&temporary, filename)?;
+    guard.disarm();
     File::open(directory)?.sync_all()?;
     Ok(())
 }
@@ -310,7 +337,8 @@ enum PidStatus {
 #[cfg(unix)]
 fn probe_pid(pid: u64) -> std::io::Result<PidStatus> {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
-        return Err(std::io::Error::from(ErrorKind::InvalidInput));
+        // Any value above pid_t::MAX cannot identify a live OS process.
+        return Ok(PidStatus::Missing);
     };
     // SAFETY: kill with signal 0 only checks that the process exists.
     if unsafe { libc::kill(pid, 0) } == 0 {
@@ -367,18 +395,25 @@ impl SequenceStore {
         create_dir_private(directory)?;
         let filename = directory.join(SEQUENCE_FILE);
         let lock = directory.join(LOCK_FILE);
-        if lock.exists() {
-            let text = read_lock_text(&lock)?;
-            if let Some(pid) = lock_pid(&text) {
-                match probe_pid(pid)? {
-                    PidStatus::Alive => {}
-                    PidStatus::Missing => {
-                        if read_lock_text(&lock)? == text {
-                            fs::remove_file(&lock)?;
-                        }
+        match read_lock_text(&lock) {
+            Ok(text) => {
+                if let Some(pid) = lock_pid(&text)
+                    && matches!(probe_pid(pid)?, PidStatus::Missing)
+                {
+                    match read_lock_text(&lock) {
+                        Ok(current) if current == text => match fs::remove_file(&lock) {
+                            Ok(()) => {}
+                            Err(err) if err.kind() == ErrorKind::NotFound => {}
+                            Err(err) => return Err(err.into()),
+                        },
+                        Ok(_) => {}
+                        Err(err) if err.kind() == ErrorKind::NotFound => {}
+                        Err(err) => return Err(err.into()),
                     }
                 }
             }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
         }
         let mut file = create_new_private(&lock).map_err(|_| Error::Locked(lock.clone()))?;
         let mut store = Self {
@@ -466,5 +501,17 @@ impl SequenceStore {
 impl Drop for SequenceStore {
     fn drop(&mut self) {
         let _ = self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parent_dir_falls_back_to_dot_for_bare_relative_paths() {
+        assert_eq!(parent_dir(Path::new("mesh.json")), Path::new("."));
+        assert_eq!(parent_dir(Path::new("")), Path::new("."));
+        assert_eq!(parent_dir(Path::new("sub/mesh.json")), Path::new("sub"));
     }
 }

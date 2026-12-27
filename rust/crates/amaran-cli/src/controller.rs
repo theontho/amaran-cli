@@ -45,13 +45,6 @@ impl Controller {
         }
     }
 
-    pub fn desktop(&self) -> Option<&Desktop> {
-        match self {
-            Self::Ble(_) => None,
-            Self::Desktop(c) => Some(c),
-        }
-    }
-
     delegate! {
         get_node_config(node_id: &str);
         turn_light_on(node_id: &str);
@@ -106,6 +99,13 @@ impl Controller {
         match self {
             Self::Ble(c) => c.get_state(node_id).await,
             Self::Desktop(c) => c.get_cct(node_id).await,
+        }
+    }
+
+    pub async fn get_dashboard_status(&self) -> Result<Option<Value>, String> {
+        match self {
+            Self::Ble(c) => c.get_dashboard_status().await,
+            Self::Desktop(_) => Ok(None),
         }
     }
 

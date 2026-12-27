@@ -245,6 +245,9 @@ impl Provisioner {
 
     /// Accepts the device confirmation and returns Provisioning Random.
     pub fn on_confirmation(&mut self, pdu: &[u8]) -> Result<Vec<u8>> {
+        if self.confirmation_key.is_none() || self.ecdh.is_none() {
+            return Err(Error::invalid("Provisioning exchange is out of order"));
+        }
         let params = expect(pdu, PDU_CONFIRMATION, 16)?;
         let mut value = [0u8; 16];
         value.copy_from_slice(params);
@@ -325,6 +328,7 @@ pub fn segment_device_access(
     destination: u16,
     iv: u32,
 ) -> Result<Vec<Vec<u8>>> {
+    crate::crypto::check_sequence(seq_auth)?;
     let upper = encrypt(
         device_key,
         &nonce(2, 0, seq_auth, source, destination, iv),
@@ -553,5 +557,19 @@ mod tests {
             &vendor,
             &[0x80, 0x3e, 0, 12, 0, 0, 0, 0x11, 0x02, 0, 0]
         ));
+    }
+
+    #[test]
+    fn rejects_out_of_order_confirmation_and_oversized_seq_auth() {
+        let mut provisioner = Provisioner::new();
+        provisioner.invite(0);
+        let err = provisioner
+            .on_confirmation(&[PDU_CONFIRMATION; 17])
+            .unwrap_err();
+        assert_eq!(err.to_string(), "Provisioning exchange is out of order");
+
+        let err =
+            segment_device_access(&[0x11; 16], &[0x80, 0x08, 0], 0x100_0000, 1, 2, 0).unwrap_err();
+        assert_eq!(err.to_string(), "Mesh sequence number exceeds 24 bits");
     }
 }

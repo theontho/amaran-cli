@@ -10,12 +10,6 @@ describe('BleHttpController', () => {
   let server: http.Server;
   let baseUrl: string;
   const requests: Array<{ method?: string; url?: string; body: unknown; authorization?: string }> = [];
-  const waitForRequests = async (count: number) => {
-    const deadline = Date.now() + 1000;
-    while (requests.length < count && Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-  };
 
   beforeEach(async () => {
     requests.length = 0;
@@ -71,6 +65,7 @@ describe('BleHttpController', () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await new Promise<void>((resolve, reject) => {
       server.close((error) => (error ? reject(error) : resolve()));
     });
@@ -138,9 +133,8 @@ describe('BleHttpController', () => {
     const controller = await BleHttpController.connect(baseUrl, 'test-key');
 
     await controller.setCCTAndIntensityForAllLights(5600, 750);
-    controller.setIntensity('key', 250);
-    controller.turnLightOff('key');
-    await waitForRequests(5);
+    await commandCallbackResult((callback) => controller.setIntensity('key', 250, callback));
+    await commandCallbackResult((callback) => controller.turnLightOff('key', callback));
 
     expect(requests).toContainEqual({
       method: 'POST',
@@ -251,19 +245,16 @@ describe('BleHttpController', () => {
   });
 
   it('surfaces a friendly error when the BLE backend fetch fails', async () => {
-    const fetchSpy = vi.spyOn(global, 'fetch').mockRejectedValue(new TypeError('fetch failed'));
+    vi.spyOn(global, 'fetch').mockRejectedValue(new TypeError('fetch failed'));
     const controller = new BleHttpController(baseUrl);
 
-    await new Promise<void>((resolve) => {
-      controller.getDeviceList((success, message) => {
-        expect(success).toBe(false);
-        expect(message).toContain('Unable to reach BLE backend');
-        expect(message).toContain('Make sure the BLE service is running');
-        resolve();
-      });
+    const result = await new Promise<{ success: boolean; message: string }>((resolve) => {
+      controller.getDeviceList((success, message) => resolve({ success, message }));
     });
 
-    fetchSpy.mockRestore();
+    expect(result.success).toBe(false);
+    expect(result.message).toContain('Unable to reach BLE backend');
+    expect(result.message).toContain('Make sure the BLE service is running');
   });
 });
 

@@ -98,6 +98,7 @@ export class NativeGroups {
     const group = this.library.group(key);
     if (!group.native) throw new Error('Group is not native');
     if (!this.config.lights.some((light) => light.key === member)) throw new Error(`Unknown fixture ${member}`);
+    if (remove && !group.members.includes(member)) throw new Error(`${member} is not in ${group.name}`);
     this.library.setNativeGroup(group.id, { ...group.native, status: 'pending' });
     this.library.updateGroup(group.id, member, remove);
     return this.sync(group.id);

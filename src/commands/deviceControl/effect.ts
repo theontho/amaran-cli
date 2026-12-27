@@ -9,7 +9,9 @@ import {
   getLightDevices,
   requireBleController,
   runDeviceAction,
+  runJsonCommand,
 } from '../cmdUtils.js';
+import { parseStrictNumber } from '../parseUtils.js';
 
 export function registerEffect(program: Command, deps: CommandDeps) {
   const effect = program
@@ -41,16 +43,9 @@ export function registerEffect(program: Command, deps: CommandDeps) {
     })
   );
   addStandardOptions(effect.command('list').description('List native effects; availability varies by fixture')).action(
-    deps.asyncCommand(async (options: CommandOptions) => {
-      const controller = await deps.createController(options.url, options.clientId, options.debug, options.backend);
-      try {
-        console.log(
-          JSON.stringify(await commandCallbackResult((callback) => controller.getSystemEffectList(callback)), null, 2)
-        );
-      } finally {
-        await controller.disconnect();
-      }
-    })
+    deps.asyncCommand((options: CommandOptions) =>
+      runJsonCommand(deps, options, (controller, callback) => controller.getSystemEffectList(callback))
+    )
   );
   addStandardOptions(
     effect
@@ -62,7 +57,7 @@ export function registerEffect(program: Command, deps: CommandDeps) {
       const intensity =
         options.intensity === undefined
           ? undefined
-          : numberInRange(Number(options.intensity), 'brightness', 0, 100) * 10;
+          : numberInRange(parseStrictNumber(String(options.intensity), 'brightness'), 'brightness', 0, 100) * 10;
       await runDeviceAction(
         { deps, options, deviceQuery, actionName: `set ${name}` },
         async (device, controller) => {
@@ -111,7 +106,7 @@ export function registerEffect(program: Command, deps: CommandDeps) {
       .description('Set native animation speed (0-10) for lightning, faulty-bulb or pulsing')
   ).action(
     deps.asyncCommand(async (deviceQuery: string, value: string, options: CommandOptions) => {
-      const speed = numberInRange(Number(value), 'animation speed', 0, 10);
+      const speed = numberInRange(parseStrictNumber(value, 'animation speed'), 'animation speed', 0, 10);
       await runDeviceAction(
         { deps, options, deviceQuery, actionName: 'set effect animation speed' },
         async (device, controller) => {
@@ -120,9 +115,12 @@ export function registerEffect(program: Command, deps: CommandDeps) {
           );
         },
         async (controller) => {
-          for (const light of getLightDevices(controller.getDevices()))
+          const ble = requireBleController(controller);
+          const lights = getLightDevices(controller.getDevices()).filter((light) => Boolean(light.node_id));
+          if (lights.length === 0) throw new Error('No lights available for effect animation speed');
+          for (const light of lights)
             await commandCallbackResult((callback) =>
-              requireBleController(controller).setEffectAnimationSpeed(light.node_id as string, speed, callback)
+              ble.setEffectAnimationSpeed(light.node_id as string, speed, callback)
             );
         }
       );
@@ -143,7 +141,12 @@ export function registerEffect(program: Command, deps: CommandDeps) {
       const number =
         control === 'stop'
           ? 0
-          : numberInRange(Number(value), control, control === 'speed' ? 1 : 0, control === 'speed' ? 10 : 1000);
+          : numberInRange(
+              parseStrictNumber(value ?? '', control),
+              control,
+              control === 'speed' ? 1 : 0,
+              control === 'speed' ? 10 : 1000
+            );
       const apply = async (id: string, controller: Parameters<typeof requireBleController>[0]) => {
         await commandCallbackResult((callback) =>
           control === 'stop'
@@ -163,8 +166,9 @@ export function registerEffect(program: Command, deps: CommandDeps) {
             );
             return;
           }
-          for (const light of getLightDevices(controller.getDevices()))
-            await apply(light.node_id as string, controller);
+          const lights = getLightDevices(controller.getDevices()).filter((light) => Boolean(light.node_id));
+          if (lights.length === 0) throw new Error(`No lights available for effect ${control}`);
+          for (const light of lights) await apply(light.node_id as string, controller);
         }
       );
       console.log(chalk.green(`Effect ${control} applied to ${deviceQuery}`));

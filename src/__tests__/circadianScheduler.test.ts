@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { BleUnavailableError } from '../ble/availability.js';
 import { CircadianScheduler, type CircadianSchedulerDeps } from '../ble/circadianScheduler.js';
 import type { MeshLight } from '../ble/storage.js';
 import type { Config } from '../config.js';
@@ -9,8 +10,22 @@ const lights: MeshLight[] = [
 ];
 
 type Calculate = NonNullable<CircadianSchedulerDeps['calculate']>;
-const target = (cct: number, percent: number) =>
-  vi.fn(async () => ({ result: { cct }, percent }) as unknown as Awaited<ReturnType<Calculate>>);
+type CalculateResult = Awaited<ReturnType<Calculate>>;
+
+const makeCalculateResult = (cct: number, percent: number): CalculateResult => ({
+  lat: 37.77,
+  lon: -122.41,
+  source: 'test',
+  time: new Date('2026-12-07T18:00:00.000Z'),
+  curveType: 'HANN',
+  result: { cct, intensity: percent * 10 },
+  percent,
+  modeDescription: 'Test',
+  weatherSource: 'none',
+  warnings: [],
+});
+
+const target = (cct: number, percent: number) => vi.fn<Calculate>(async () => makeCalculateResult(cct, percent));
 
 function harness(config: Config, overrides: Partial<CircadianSchedulerDeps> = {}) {
   const timers: Array<{ callback: () => void; ms: number }> = [];
@@ -78,9 +93,9 @@ describe('CircadianScheduler', () => {
   });
 
   it('records a calculation failure without throwing or touching lights', async () => {
-    const calculate = vi.fn(async () => {
+    const calculate = vi.fn<Calculate>(async () => {
       throw new Error('Latitude and longitude are required');
-    }) as unknown as Calculate;
+    });
     const { scheduler, automaticCct, log } = harness({ circadianDaemon: { enabled: true } }, { calculate });
 
     await scheduler.runOnce();
@@ -91,12 +106,14 @@ describe('CircadianScheduler', () => {
   });
 
   it('logs only when the outcome changes', async () => {
-    const calculate = target(2400, 40);
+    const firstTarget = makeCalculateResult(2400, 40);
+    const secondTarget = makeCalculateResult(2500, 42);
+    const calculate = vi.fn<Calculate>().mockResolvedValue(firstTarget);
     const { scheduler, log } = harness({ circadianDaemon: { enabled: true } }, { calculate });
 
     await scheduler.runOnce();
     await scheduler.runOnce();
-    calculate.mockResolvedValueOnce({ result: { cct: 2500 }, percent: 42 } as never);
+    calculate.mockResolvedValueOnce(secondTarget);
     await scheduler.runOnce();
 
     expect(log.mock.calls.map(([line]) => line)).toEqual([
@@ -177,5 +194,48 @@ describe('CircadianScheduler', () => {
     expect(timers[2].ms).toBe(90_000);
     expect(automaticCct).toHaveBeenCalledTimes(2);
     expect(log).toHaveBeenLastCalledWith('Circadian run failed: Failed to load config: Unexpected end of JSON input');
+  });
+
+  it('orders lights by reachability while keeping config order in state', async () => {
+    const orderKeys = vi.fn(() => ['back', 'desk']);
+    const calls: string[] = [];
+    const { scheduler } = harness(
+      { circadianDaemon: { enabled: true } },
+      {
+        controller: {
+          orderKeys,
+          automaticCct: vi.fn(async (key: string) => {
+            calls.push(key);
+            return { skipped: false as const, strategy: 'cct' };
+          }),
+        },
+      }
+    );
+    await scheduler.runOnce();
+    expect(orderKeys).toHaveBeenCalledWith(['desk', 'back']);
+    expect(calls).toEqual(['back', 'desk']);
+    expect(scheduler.state().lastLights?.map((l) => l.key)).toEqual(['desk', 'back']);
+  });
+
+  it('executes ordered lights first and short-circuits on BleUnavailableError', async () => {
+    const calls: string[] = [];
+    const automaticCct = vi.fn(async (key: string) => {
+      calls.push(key);
+      if (key === 'back') throw new BleUnavailableError('No powered mesh proxy', 5000);
+      return { skipped: false as const, strategy: 'cct' };
+    });
+    const { scheduler } = harness(
+      { circadianDaemon: { enabled: true } },
+      { controller: { orderKeys: () => ['back', 'desk'], automaticCct } }
+    );
+
+    await scheduler.runOnce();
+
+    expect(calls).toEqual(['back']);
+    expect(scheduler.state().lastError).toBe('No powered mesh proxy');
+    expect(scheduler.state().lastLights).toMatchObject([
+      { key: 'desk', outcome: 'skipped (offline)' },
+      { key: 'back', outcome: 'skipped (offline)' },
+    ]);
   });
 });

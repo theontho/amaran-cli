@@ -1,9 +1,9 @@
-import { readdirSync, writeFileSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
-import { MeshCrypto } from '../src/ble/crypto.js';
-import { loadMeshConfig, meshDirectory, SequenceStore } from '../src/ble/storage.js';
+import { isColorModel } from '../src/ble/controller.js';
+import { loadMeshConfig } from '../src/ble/storage.js';
 import { cctPacket, type FixtureState, powerPacket } from '../src/ble/telink.js';
-import { MeshTransport } from '../src/ble/transport.js';
+import { withMeshTransport, writeArtifactJson } from './ble-script-utils.js';
 import { type CameraRegion, captureWebcam, imagePixels, regionsFile } from './webcam.js';
 
 function locateLight(dark: Buffer, lit: Buffer, name: string): CameraRegion {
@@ -75,78 +75,69 @@ if (process.argv.includes('--reuse')) {
   const prefix = `artifacts/webcam/${capture.replace(/-off\.png$/, '')}`;
   const dark = imagePixels(`${prefix}-off.png`);
   const regions = config.lights.map((light) => locateLight(dark, imagePixels(`${prefix}-${light.key}.png`), light.key));
-  writeFileSync(
-    regionsFile,
-    JSON.stringify(
-      { cameraIndex: process.env.AMARAN_CAMERA_INDEX ?? '0', capturedAt: new Date().toISOString(), regions },
-      null,
-      2
-    ),
-    { mode: 0o600 }
-  );
+  writeArtifactJson(regionsFile, {
+    cameraIndex: process.env.AMARAN_CAMERA_INDEX ?? '0',
+    capturedAt: new Date().toISOString(),
+    regions,
+  });
   console.log(prefix, regions);
   process.exit(0);
 }
-const crypto = new MeshCrypto(config.netKey, config.appKey);
-const sequence = new SequenceStore(meshDirectory(), crypto.networkId.toString('hex'), config.source);
-const transport = new MeshTransport(config, sequence);
 const original = new Map<number, FixtureState>();
 const regions: CameraRegion[] = [];
 const errors: unknown[] = [];
-try {
-  await transport.connect();
-  for (const light of config.lights) {
-    const state = await transport.readState(light.address);
-    if (state.mode !== 'cct')
-      throw new Error('Camera calibration currently requires CCT mode so all settings can be restored');
-    original.set(light.address, state);
-  }
-  for (const light of config.lights) await transport.send(light.address, powerPacket(false));
-  await delay(300);
-  const stamp = Date.now();
-  const dark = imagePixels(captureWebcam(`calibration-${stamp}-off`));
-  for (const light of config.lights) {
-    await transport.send(light.address, cctPacket(3200, 10, 0));
-    await delay(300);
-    const frame = captureWebcam(`calibration-${stamp}-${light.key}`);
-    regions.push(locateLight(dark, imagePixels(frame), light.key));
-    await transport.send(light.address, powerPacket(false));
-    await delay(300);
-  }
-  writeFileSync(
-    regionsFile,
-    JSON.stringify(
-      { cameraIndex: process.env.AMARAN_CAMERA_INDEX ?? '0', capturedAt: new Date().toISOString(), regions },
-      null,
-      2
-    ),
-    { mode: 0o600 }
-  );
-  console.log('Identified fixture regions:', regions);
-} catch (error) {
-  errors.push(error);
-} finally {
-  for (const light of config.lights) {
-    const state = original.get(light.address);
-    if (!state) continue;
+await withMeshTransport(
+  async ({ transport }) => {
     try {
-      await transport.send(light.address, cctPacket(state.cct ?? 3200, state.intensity, state.gm ?? 0));
-      await delay(200);
-      await transport.send(light.address, powerPacket(!state.sleep));
-      const actual = await transport.readState(light.address);
-      if (
-        actual.cct !== state.cct ||
-        actual.intensity !== state.intensity ||
-        actual.sleep !== state.sleep ||
-        (light.model === '150c' && actual.gm !== state.gm)
-      )
-        errors.push(new Error(`Failed to restore ${light.key}`));
+      for (const light of config.lights) {
+        const state = await transport.readState(light.address);
+        if (state.mode !== 'cct')
+          throw new Error('Camera calibration currently requires CCT mode so all settings can be restored');
+        original.set(light.address, state);
+      }
+      for (const light of config.lights) await transport.send(light.address, powerPacket(false));
+      await delay(300);
+      const stamp = Date.now();
+      const dark = imagePixels(captureWebcam(`calibration-${stamp}-off`, { skipCalibrationCheck: true }));
+      for (const light of config.lights) {
+        await transport.send(light.address, cctPacket(3200, 10, 0));
+        await delay(300);
+        const frame = captureWebcam(`calibration-${stamp}-${light.key}`, { skipCalibrationCheck: true });
+        regions.push(locateLight(dark, imagePixels(frame), light.key));
+        await transport.send(light.address, powerPacket(false));
+        await delay(300);
+      }
+      writeArtifactJson(regionsFile, {
+        cameraIndex: process.env.AMARAN_CAMERA_INDEX ?? '0',
+        capturedAt: new Date().toISOString(),
+        regions,
+      });
+      console.log('Identified fixture regions:', regions);
     } catch (error) {
       errors.push(error);
+    } finally {
+      for (const light of config.lights) {
+        const state = original.get(light.address);
+        if (!state) continue;
+        try {
+          await transport.send(light.address, cctPacket(state.cct ?? 3200, state.intensity, state.gm ?? 0));
+          await delay(200);
+          await transport.send(light.address, powerPacket(!state.sleep));
+          const actual = await transport.readState(light.address);
+          if (
+            actual.cct !== state.cct ||
+            actual.intensity !== state.intensity ||
+            actual.sleep !== state.sleep ||
+            (isColorModel(light.model) && actual.gm !== state.gm)
+          )
+            errors.push(new Error(`Failed to restore ${light.key}`));
+        } catch (error) {
+          errors.push(error);
+        }
+      }
     }
-  }
-  await transport.disconnect();
-  sequence.close();
-}
+  },
+  { config }
+);
 if (errors.length) throw new AggregateError(errors, 'Camera calibration failed');
 process.exit(0);

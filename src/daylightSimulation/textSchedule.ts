@@ -1,6 +1,7 @@
+import { stripVTControlCharacters } from 'node:util';
 import chalk from 'chalk';
 import { CURVE_METADATA, SPECIAL_TIME_CONFIG } from './constants.js';
-import { formatCoordinate, formatSource } from './privacyUtil.js';
+import { formatLocation } from './privacyUtil.js';
 import type { Schedule } from './scheduleMaker.js';
 
 export interface TextScheduleOptions {
@@ -10,17 +11,18 @@ export interface TextScheduleOptions {
   stripAnsi?: boolean;
 }
 
-// Helper function to get color and emoji for a special time
+const ALL_SPECIAL_TIME_CONFIG = [...SPECIAL_TIME_CONFIG, { key: 'nadir', color: chalk.blue, emoji: 'NA' }] as const;
+
 function getSpecialTimeStyling(
   currentTime: Date,
   times: Record<string, Date | null | undefined>
 ): { color: (text: string) => string; emoji: string } {
   const isSpecialTime = (specialTime: Date | null | undefined) => {
     if (!specialTime || Number.isNaN(specialTime.getTime())) return false;
-    return Math.abs(currentTime.getTime() - specialTime.getTime()) < 30000; // 30 seconds
+    return Math.abs(currentTime.getTime() - specialTime.getTime()) < 30000;
   };
 
-  for (const config of SPECIAL_TIME_CONFIG) {
+  for (const config of ALL_SPECIAL_TIME_CONFIG) {
     if (isSpecialTime(times[config.key])) {
       return { color: config.color, emoji: config.emoji };
     }
@@ -36,22 +38,16 @@ const formatTitle = (key: string): string => {
     .trim();
 };
 
-const stripAnsiCodes = (message: string) => {
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional use for ANSI stripping
-  return message.replace(/\u001b\[\d+m/g, '');
-};
-
 export function textSchedule(schedule: Schedule, options: TextScheduleOptions = {}): string {
   const lines: string[] = [];
   const privacyOff = options.privacyOff === true;
   const { csv, interval, stripAnsi } = options;
 
   const push = (message: string) => {
-    lines.push(stripAnsi ? stripAnsiCodes(message) : message);
+    lines.push(stripAnsi ? stripVTControlCharacters(message) : message);
   };
 
   if (csv) {
-    // CSV Output
     const header = ['DateTime', 'Location', 'Event'];
     schedule.curves.forEach((c) => {
       header.push(`${c}_CCT`, `${c}_Intensity`, `${c}_Lux`);
@@ -75,16 +71,11 @@ export function textSchedule(schedule: Schedule, options: TextScheduleOptions = 
       push(row.join(','));
     }
   } else {
-    // Standard Output
     push(chalk.blue('\n═══════════════════════════════════════════════════════════'));
     push(chalk.blue('               Auto-CCT Schedule Preview'));
     push(chalk.blue('═══════════════════════════════════════════════════════════\n'));
 
-    push(
-      chalk.cyan(
-        `Location: ${formatCoordinate(schedule.lat, privacyOff)}°, ${formatCoordinate(schedule.lon, privacyOff)}° (${formatSource(schedule.source, privacyOff)})`
-      )
-    );
+    push(chalk.cyan(`Location: ${formatLocation(schedule.lat, schedule.lon, schedule.source, privacyOff)}`));
     push(
       chalk.cyan(
         `Date: ${schedule.date.toLocaleDateString(undefined, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}`
@@ -95,19 +86,16 @@ export function textSchedule(schedule: Schedule, options: TextScheduleOptions = 
       chalk.cyan(
         schedule.curves.length > 1
           ? `Curve: Multiple curves selected\n`
-          : `Curve: ${schedule.curves[0].toLowerCase()}\n`
+          : `Curve: ${(schedule.curves[0] ?? '').toLowerCase()}\n`
       )
     );
 
-    const allSpecialTimes = [
-      ...SPECIAL_TIME_CONFIG.map((conf) => ({
-        key: conf.key,
-        emoji: conf.emoji,
-        color: conf.color,
-        time: schedule.times[conf.key],
-      })),
-      { key: 'nadir', emoji: 'NA', color: chalk.blue, time: schedule.times.nadir },
-    ].filter((item) => item.time && !Number.isNaN(item.time.getTime()));
+    const allSpecialTimes = ALL_SPECIAL_TIME_CONFIG.map((conf) => ({
+      key: conf.key,
+      emoji: conf.emoji,
+      color: conf.color,
+      time: schedule.times[conf.key],
+    })).filter((item) => item.time && !Number.isNaN(item.time.getTime()));
 
     const halfLength = Math.ceil(allSpecialTimes.length / 2);
     for (let i = 0; i < halfLength; i++) {
@@ -159,12 +147,13 @@ export function textSchedule(schedule: Schedule, options: TextScheduleOptions = 
       push(chalk.blue(`${'─'.repeat(totalWidth)}\n`));
     } else {
       const singleCurveWidth = 31;
+      const singleCurve = schedule.curves[0];
       push(chalk.blue('─'.repeat(singleCurveWidth)));
       push(chalk.blue('Time           CCT/Intensity'));
       push(chalk.blue('─'.repeat(singleCurveWidth)));
 
       for (const point of schedule.points) {
-        const val = point.values.get(schedule.curves[0]);
+        const val = singleCurve ? point.values.get(singleCurve) : undefined;
         const timeStr = point.time.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
         const valStr = val ? `${val.cct}K/${(val.intensity / 10).toFixed(0)}%`.padEnd(18) : '';
         const { color, emoji } = getSpecialTimeStyling(point.time, schedule.times);

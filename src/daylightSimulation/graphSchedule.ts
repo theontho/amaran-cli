@@ -1,3 +1,5 @@
+import type { ChartConfiguration } from 'chart.js/auto';
+import { ALL_CURVE_TYPES_ORDERED } from './constants.js';
 import type { Schedule } from './scheduleMaker.js';
 
 export interface GraphScheduleOptions {
@@ -96,11 +98,12 @@ export async function graphSchedule(schedule: Schedule, options: GraphScheduleOp
     }
   });
 
+  const isAllCurves = ALL_CURVE_TYPES_ORDERED.every((c) => schedule.curves.includes(c));
   const titleCurve =
-    schedule.curves.length > 1 ? (schedule.curves.length === 7 ? 'All Curves' : 'Multiple Curves') : schedule.curves[0];
+    schedule.curves.length > 1 ? (isAllCurves ? 'All Curves' : 'Multiple Curves') : (schedule.curves[0] ?? 'None');
 
-  const configuration = {
-    type: 'line' as const,
+  const configuration: ChartConfiguration<'line'> = {
+    type: 'line',
     data: { labels, datasets },
     options: {
       plugins: {
@@ -143,6 +146,5 @@ export async function graphSchedule(schedule: Schedule, options: GraphScheduleOp
     },
   };
 
-  // biome-ignore lint/suspicious/noExplicitAny: Chart.js configuration type is complex
-  return await canvas.renderToBuffer(configuration as any);
+  return await canvas.renderToBuffer(configuration);
 }

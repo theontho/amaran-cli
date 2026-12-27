@@ -1,3 +1,5 @@
+import { telinkFieldReader, verifyTelinkChecksum } from './packets.js';
+
 export interface ProductInfo {
   driverSoftware: number;
   driverHardware: number;
@@ -11,10 +13,8 @@ export interface ProductInfo {
 
 export function decodeProductInfo(data: Buffer): ProductInfo | undefined {
   if (data.length !== 10 || (data[9] & 127) !== 0) return undefined;
-  if ((data.subarray(1).reduce((sum, byte) => sum + byte, 0) & 255) !== data[0])
-    throw new Error('Invalid product information checksum');
-  const bits = data.readBigUInt64LE() | (BigInt(data[8]) << 64n);
-  const field = (offset: bigint, mask: bigint) => Number((bits >> offset) & mask);
+  verifyTelinkChecksum(data, 'Invalid product information checksum');
+  const field = telinkFieldReader(data);
   return {
     driverSoftware: field(10n, 63n),
     driverHardware: field(16n, 63n),

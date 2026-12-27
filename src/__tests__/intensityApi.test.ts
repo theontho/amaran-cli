@@ -1,127 +1,43 @@
-import { Command } from 'commander';
-import registerCommands from '../commands.js';
-import type { Config, Device, LightController } from '../deviceControl/types.js';
+import type { Device } from '../deviceControl/types.js';
+import { createTestProgram } from './cliTestUtils.js';
 
 interface CaptureData {
   intensityForAll?: number;
-  intensityOne?: { nodeId: string; intensity: number };
   cctForAll?: { cct: number; intensity?: number };
   hsiForAll?: { h: number; s: number; i: number };
   colorForAll?: { color: string; intensity?: number };
 }
 
-interface MockController {
-  setIntensityForAllLights: (intensity: number, cb?: (success: boolean, message: string) => void) => Promise<void>;
-  setIntensity: (nodeId: string, intensity: number, cb?: (success: boolean, message: string) => void) => void;
-  setCCTAndIntensityForAllLights: (
-    cct: number,
-    intensity?: number,
-    cb?: (success: boolean, message: string) => void
-  ) => Promise<void>;
-  setHSIForAllLights: (
-    h: number,
-    s: number,
-    i: number,
-    c?: number,
-    g?: number,
-    cb?: (success: boolean, message: string) => void
-  ) => Promise<void>;
-  setColorForAllLights: (
-    color: string,
-    intensity?: number,
-    cb?: (success: boolean, message: string) => void
-  ) => Promise<void>;
-  disconnect: () => Promise<void>;
-  getDevices: () => Array<{ node_id: string; device_name: string }>;
-  turnOnAllLights: () => Promise<void>;
-  turnOffAllLights: () => Promise<void>;
-  toggleAllLights: () => Promise<void>;
-}
-
 describe('CLI intensity API usage (0-100 -> 0-1000)', () => {
   function buildProgram(capture: CaptureData) {
-    const program = new Command();
-    program.exitOverride();
-
-    const mockController: MockController = {
-      setIntensityForAllLights: async (intensity: number, cb?: (success: boolean, message: string) => void) => {
-        capture.intensityForAll = intensity;
-        if (cb) {
-          cb(true, 'ok');
-        }
+    const { program } = createTestProgram(
+      {
+        setIntensityForAllLights: async (intensity, cb) => {
+          capture.intensityForAll = intensity;
+          cb?.(true, 'ok');
+        },
+        setCCTAndIntensityForAllLights: async (cct, intensity, cb) => {
+          capture.cctForAll = { cct, intensity };
+          cb?.(true, 'ok');
+        },
+        setHSIForAllLights: async (h, s, i, _c, _g, cb) => {
+          capture.hsiForAll = { h, s, i };
+          cb?.(true, 'ok');
+        },
+        setColorForAllLights: async (color, intensity, cb) => {
+          capture.colorForAll = { color, intensity };
+          cb?.(true, 'ok');
+        },
+        disconnect: async () => undefined,
       },
-      setIntensity: (nodeId: string, intensity: number, cb?: (success: boolean, message: string) => void) => {
-        capture.intensityOne = { nodeId, intensity };
-        if (cb) {
-          cb(true, 'ok');
-        }
-      },
-      setCCTAndIntensityForAllLights: async (
-        cct: number,
-        intensity?: number,
-        cb?: (success: boolean, message: string) => void
-      ) => {
-        capture.cctForAll = { cct, intensity };
-        if (cb) {
-          cb(true, 'ok');
-        }
-      },
-      setHSIForAllLights: async (
-        h: number,
-        s: number,
-        i: number,
-        _c?: number,
-        _g?: number,
-        cb?: (success: boolean, message: string) => void
-      ) => {
-        capture.hsiForAll = { h, s, i };
-        if (cb) {
-          cb(true, 'ok');
-        }
-      },
-      setColorForAllLights: async (
-        color: string,
-        intensity?: number,
-        cb?: (success: boolean, message: string) => void
-      ) => {
-        capture.colorForAll = { color, intensity };
-        if (cb) {
-          cb(true, 'ok');
-        }
-      },
-      disconnect: async () => {
-        // No-op for tests
-      },
-      getDevices: () => [{ node_id: 'DEV-1', device_name: 'Mock Light' }],
-      turnOnAllLights: async () => {
-        // No-op for tests
-      },
-      turnOffAllLights: async () => {
-        // No-op for tests
-      },
-      toggleAllLights: async () => {
-        // No-op for tests
-      },
-    };
-
-    const deps = {
-      createController: async () => mockController as unknown as LightController,
-      findDevice: (_controller: unknown, _query: string): Device | null => ({
-        node_id: 'DEV-1',
-        device_name: 'Mock Light',
-      }),
-      asyncCommand:
-        <T extends unknown[]>(fn: (...args: T) => Promise<void>) =>
-        (...args: T) =>
-          fn(...args),
-      saveWsUrl: undefined,
-      loadConfig: () => ({}) as Config,
-      saveConfig: () => {
-        // Mock saveConfig for tests
-      },
-    };
-
-    registerCommands(program, deps);
+      {
+        findDevice: (): Device | null => ({
+          node_id: 'DEV-1',
+          device_name: 'Mock Light',
+        }),
+        saveConfig: () => undefined,
+      }
+    );
     return program;
   }
 

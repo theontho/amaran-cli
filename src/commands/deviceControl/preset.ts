@@ -1,7 +1,16 @@
 import chalk from 'chalk';
 import type { Command } from 'commander';
 import type { CommandDeps, CommandOptions, Device } from '../../deviceControl/types.js';
-import { addStandardOptions, commandCallbackResult, requireBleController, runDeviceAction } from '../cmdUtils.js';
+import {
+  addStandardOptions,
+  commandCallbackResult,
+  requireBleController,
+  runBleJsonCommand,
+  runDeviceAction,
+  runLibraryListCommand,
+  runWithController,
+} from '../cmdUtils.js';
+import { parseFadeSeconds } from '../parseUtils.js';
 
 export function registerPreset(program: Command, deps: CommandDeps) {
   const { asyncCommand } = deps;
@@ -12,47 +21,25 @@ export function registerPreset(program: Command, deps: CommandDeps) {
       .option('--name <name>', 'New name')
       .description('Replace a local preset with its fixture current state')
   ).action(
-    asyncCommand(async (id: string, options: CommandOptions) => {
-      const controller = await deps.createController(options.url, options.clientId, options.debug, options.backend);
-      try {
-        console.log(
-          JSON.stringify(
-            await commandCallbackResult((cb) =>
-              requireBleController(controller).updateSaved(
-                'presets',
-                id,
-                typeof options.name === 'string' ? options.name : undefined,
-                cb
-              )
-            ),
-            null,
-            2
-          )
-        );
-      } finally {
-        await controller.disconnect();
-      }
+    asyncCommand((id: string, options: CommandOptions) => {
+      const name = typeof options.name === 'string' ? options.name : undefined;
+      return runBleJsonCommand(deps, options, (ble, cb) => ble.updateSaved('presets', id, name, cb), true);
     })
   );
 
   addStandardOptions(preset.command('list').description('List all available presets')).action(
-    asyncCommand(handlePresetList(deps))
+    asyncCommand((options: CommandOptions) =>
+      runLibraryListCommand(deps, options, (controller, cb) => controller.getPresetList(cb), {
+        errorPrefix: 'Error getting preset list',
+        header: 'Available Presets:',
+        jsonOnly: true,
+      })
+    )
   );
   addStandardOptions(preset.command('show <id>').description('Show the stored fixture, fan and effect state')).action(
-    asyncCommand(async (id: string, options: CommandOptions) => {
-      const controller = await deps.createController(options.url, options.clientId, options.debug, options.backend);
-      try {
-        console.log(
-          JSON.stringify(
-            await commandCallbackResult((cb) => requireBleController(controller).getSaved('presets', id, cb)),
-            null,
-            2
-          )
-        );
-      } finally {
-        await controller.disconnect();
-      }
-    })
+    asyncCommand((id: string, options: CommandOptions) =>
+      runBleJsonCommand(deps, options, (ble, cb) => ble.getSaved('presets', id, cb), true)
+    )
   );
 
   addStandardOptions(
@@ -92,42 +79,20 @@ export function registerPreset(program: Command, deps: CommandDeps) {
     })
   );
   addStandardOptions(preset.command('delete <id>').description('Delete a local BLE preset')).action(
-    asyncCommand(async (id: string, options: CommandOptions) => {
-      const controller = await deps.createController(options.url, options.clientId, options.debug, options.backend);
-      try {
+    asyncCommand((id: string, options: CommandOptions) =>
+      runWithController(deps, options, async (controller) => {
         await commandCallbackResult((callback) =>
           requireBleController(controller).deleteSaved('presets', id, callback)
         );
         console.log(`Preset ${id} deleted`);
-      } finally {
-        await controller.disconnect();
-      }
-    })
+      })
+    )
   );
-}
-
-function handlePresetList(deps: CommandDeps) {
-  const { createController } = deps;
-  return async (options: CommandOptions) => {
-    const controller = await createController(options.url, options.clientId, options.debug, options.backend);
-
-    controller.getPresetList((success, message, data) => {
-      if (success) {
-        // biome-ignore lint/suspicious/noExplicitAny: API response data structure varies
-        const presets = (data as { data: any }).data;
-        console.log(chalk.blue('Available Presets:'));
-        console.log(JSON.stringify(presets, null, 2));
-      } else {
-        process.exitCode = 1;
-        console.error(chalk.red(`Error getting preset list: ${message}`));
-      }
-      controller.disconnect();
-    });
-  };
 }
 
 function handlePresetRecall(deps: CommandDeps) {
   return async (deviceQuery: string, presetId: string, options: CommandOptions) => {
+    const seconds = options.fade === undefined ? undefined : parseFadeSeconds(options.fade);
     return runDeviceAction(
       {
         deps,
@@ -138,18 +103,13 @@ function handlePresetRecall(deps: CommandDeps) {
       async (device: Device, controller) => {
         const nodeId = device.node_id as string;
         await commandCallbackResult((callback) =>
-          options.fade === undefined
+          seconds === undefined
             ? controller.recallPreset(nodeId, presetId, callback)
-            : requireBleController(controller).recallSaved(
-                'presets',
-                presetId,
-                { target: nodeId, seconds: Number(options.fade) },
-                callback
-              )
+            : requireBleController(controller).recallSaved('presets', presetId, { target: nodeId, seconds }, callback)
         );
         console.log(
           chalk.green(
-            `✓ Preset ${presetId} ${options.fade === undefined ? 'recalled' : 'transitioned'} on ${
+            `✓ Preset ${presetId} ${seconds === undefined ? 'recalled' : 'transitioned'} on ${
               device.device_name || 'device'
             }`
           )

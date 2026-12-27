@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Peripheral } from '@abandonware/noble';
 import { deadline } from './async.js';
+import { BleUnavailableError } from './availability.js';
 
 export interface UnprovisionedDevice {
   id: string;
@@ -23,9 +24,52 @@ export function clearScanCache(noble: unknown): void {
   const gap = (noble as { _bindings?: { _gap?: { _discoveries?: unknown } } } | undefined)?._bindings?._gap;
   if (gap && typeof gap._discoveries === 'object' && gap._discoveries !== null) gap._discoveries = {};
 }
+
+export async function ensureBluetoothPoweredOn(
+  noble: {
+    _state: string;
+    on(event: string, listener: (state: string) => void): unknown;
+    removeListener(event: string, listener: (state: string) => void): unknown;
+  },
+  signal?: AbortSignal
+): Promise<void> {
+  signal?.throwIfAborted();
+  if (noble._state === 'poweredOn') return;
+  if (['poweredOff', 'unauthorized', 'unsupported'].includes(noble._state)) {
+    throw new BleUnavailableError(`Bluetooth is ${noble._state}`);
+  }
+  let stateListener: ((state: string) => void) | undefined;
+  let abortListener: (() => void) | undefined;
+  try {
+    await deadline(
+      new Promise<void>((resolve, reject) => {
+        stateListener = (state) => {
+          if (state === 'poweredOn') resolve();
+          else if (state === 'unauthorized' || state === 'unsupported' || state === 'poweredOff')
+            reject(new BleUnavailableError(`Bluetooth is ${state}`));
+        };
+        if (signal) {
+          abortListener = () =>
+            reject(signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason)));
+          signal.addEventListener('abort', abortListener, { once: true });
+        }
+        noble.on('stateChange', stateListener);
+        if (noble._state === 'poweredOn') resolve();
+        else if (['poweredOff', 'unauthorized', 'unsupported'].includes(noble._state))
+          reject(new BleUnavailableError(`Bluetooth is ${noble._state}`));
+      }),
+      10_000,
+      'Bluetooth adapter initialization (check macOS Privacy & Security > Bluetooth permission for Node)'
+    );
+  } finally {
+    if (stateListener) noble.removeListener('stateChange', stateListener);
+    if (abortListener && signal) signal.removeEventListener('abort', abortListener);
+  }
+}
+
 export async function discoverUnprovisioned(): Promise<UnprovisionedDevice[]> {
   const { default: noble } = await import('@abandonware/noble');
-  if (noble._state !== 'poweredOn') throw new Error('Bluetooth must be powered on before discovery');
+  await ensureBluetoothPoweredOn(noble);
   const devices = new Map<string, UnprovisionedDevice>();
   const discover = (peripheral: Peripheral) => {
     for (const service of peripheral.advertisement.serviceData ?? []) {
@@ -40,16 +84,20 @@ export async function discoverUnprovisioned(): Promise<UnprovisionedDevice[]> {
       });
     }
   };
+  let scanning = false;
   noble.on('discover', discover);
   try {
     await deadline(noble.startScanningAsync(['1827'], true), 5000, 'Provisioning scan start');
+    scanning = true;
     await delay(5000);
   } finally {
     noble.removeListener('discover', discover);
-    try {
-      await deadline(noble.stopScanningAsync(), 3000, 'Provisioning scan stop');
-    } finally {
-      clearScanCache(noble);
+    if (scanning) {
+      try {
+        await deadline(noble.stopScanningAsync(), 3000, 'Provisioning scan stop');
+      } finally {
+        clearScanCache(noble);
+      }
     }
   }
   return [...devices.values()];

@@ -28,7 +28,6 @@ describe('calculateCCT', () => {
 
   describe('NYC circadian lighting tests', () => {
     let testDate: Date;
-    let _sunrise: Date;
     let sunset: Date;
     let solarNoon: Date;
     let nightEnd: Date;
@@ -38,7 +37,6 @@ describe('calculateCCT', () => {
       // Use a fixed date for consistent test results
       testDate = new Date('2024-06-21T12:00:00Z'); // Summer solstice
       const times = getTimes(testDate, NYC_LAT, NYC_LON);
-      _sunrise = times.sunrise;
       sunset = times.sunset;
       solarNoon = times.solarNoon;
       nightEnd = times.nightEnd;
@@ -67,7 +65,7 @@ describe('calculateCCT', () => {
         cctMaxK: MAX_CCT,
       });
 
-      // At the exact nightEnd moment, should be at minimum for empirical curves
+      // At the exact nightEnd moment, should be at minimum
       expect(result.cct).toBe(MIN_CCT);
       expect(result.intensity).toBe(MIN_INTENSITY_API);
     });
@@ -169,12 +167,17 @@ describe('calculateCCT', () => {
     });
 
     it('should use default options when none provided', () => {
-      const result = calculateCCT(NYC_LAT, NYC_LON, new Date('2024-06-21T12:00:00Z'));
+      const date = new Date('2024-06-21T12:00:00Z');
+      const result = calculateCCT(NYC_LAT, NYC_LON, date);
 
-      expect(result.cct).toBeGreaterThanOrEqual(MIN_CCT);
-      expect(result.cct).toBeLessThanOrEqual(MAX_CCT);
-      expect(result.intensity).toBeGreaterThanOrEqual(MIN_INTENSITY_API); // 5% minimum
-      expect(result.intensity).toBeLessThanOrEqual(MAX_INTENSITY_API);
+      expect(result).toEqual(
+        calculateCCT(NYC_LAT, NYC_LON, date, {
+          cctMinK: CCT_DEFAULTS.cctMinK,
+          cctMaxK: CCT_DEFAULTS.cctMaxK,
+          intensityMinPct: CCT_DEFAULTS.intensityMinPct,
+          intensityMaxPct: CCT_DEFAULTS.intensityMaxPct,
+        })
+      );
     });
 
     it('should use default date if not provided', () => {
@@ -197,22 +200,21 @@ describe('calculateCCT', () => {
     });
 
     it('should have correct properties', () => {
-      const testDate = new Date('2024-06-21T12:00:00Z');
+      const testDate = new Date('2024-06-21T16:00:00Z');
       const result = calculateCCT(NYC_LAT, NYC_LON, testDate);
 
-      expect(result).toHaveProperty('cct');
-      expect(result).toHaveProperty('intensity');
-      expect(result).toHaveProperty('lightOutput');
-      expect(typeof result.cct).toBe('number');
-      expect(typeof result.intensity).toBe('number');
-      expect(typeof result.lightOutput).toBe('number');
+      expect(Number.isFinite(result.cct)).toBe(true);
+      expect(Number.isFinite(result.intensity)).toBe(true);
+      expect(Number.isFinite(result.lightOutput)).toBe(true);
+      expect(result.cct).toBeGreaterThan(MIN_CCT);
+      expect(result.cct).toBeLessThanOrEqual(MAX_CCT);
+      expect(result.intensity).toBeGreaterThan(MIN_INTENSITY_API);
+      expect(result.intensity).toBeLessThanOrEqual(MAX_INTENSITY_API);
+      expect(result.lightOutput).toBeGreaterThan(50000);
     });
   });
 
   describe('Intensity ranges', () => {
-    const NYC_LAT = 40.7128;
-    const NYC_LON = -74.006;
-
     it(`intensity stays within [${MIN_INTENSITY_API}, ${MAX_INTENSITY_API}] across a whole day (hourly samples)`, () => {
       const base = new Date('2024-06-21T00:00:00Z'); // summer solstice
       for (let hour = 0; hour < 24; hour++) {
@@ -255,23 +257,20 @@ describe('calculateCCT', () => {
 
     it('should respect intensityMinPct even when maxLux scaling would go below it', () => {
       const noon = new Date('2024-06-21T16:00:00Z');
-      // lightOutput at noon in NYC is roughly 15000-20000 lux.
-      // If we set maxLux to 1,000,000, scaling factor is ~0.02 (2%).
-      // If intensityMinPct is 10%, result should be 100 (10%).
+      // lightOutput at noon in NYC is ~104,000 lux.
+      // With maxLux = 2,000,000, un-clamped scaling is ~5.2% (52), so intensityMinPct = 10 clamps to 100.
       const result = calculateCCT(NYC_LAT, NYC_LON, noon, {
         intensityMinPct: 10,
-        maxLux: 1000000,
+        maxLux: 2_000_000,
       });
 
-      expect(result.intensity).toBeGreaterThanOrEqual(100);
-      expect(result.intensity).toBeLessThan(150);
+      expect(result.intensity).toBe(100);
     });
 
     it('should respect intensityMaxPct even when maxLux scaling would go above it', () => {
       const noon = new Date('2024-06-21T16:00:00Z');
-      // lightOutput at noon NYC is ~15000-20000 lux.
-      // If we set maxLux to 5000, scaling factor is ~3-4 (300-400%).
-      // If intensityMaxPct is 80%, result should be 800 (80%).
+      // lightOutput at noon in NYC is ~104,000 lux.
+      // With maxLux = 5,000, un-clamped scaling exceeds 100%, so intensityMaxPct = 80 clamps to 800.
       const result = calculateCCT(NYC_LAT, NYC_LON, noon, {
         intensityMaxPct: 80,
         maxLux: 5000,

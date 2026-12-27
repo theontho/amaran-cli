@@ -8,6 +8,7 @@ import {
   type DaemonCircadianState,
   daemonCircadianSettings,
 } from '../daylightSimulation/daemonCircadianSettings.js';
+import { BleUnavailableError } from './availability.js';
 import { capabilities } from './controller.js';
 import type { MeshLight } from './storage.js';
 
@@ -20,6 +21,7 @@ type AutomaticResult = { skipped: true; reason: string } | { skipped: false; str
 export interface CircadianSchedulerDeps {
   controller: {
     automaticCct(key: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<AutomaticResult>;
+    orderKeys?(keys: string[]): string[];
   };
   lights: MeshLight[];
   loadConfig: () => Config | null;
@@ -126,16 +128,26 @@ export class CircadianScheduler {
         { time: now, curve: this.status.curve },
         { loadConfig: () => config }
       );
-      const results: CircadianLightResult[] = [];
+      const byKey = new Map(this.deps.lights.map((light) => [light.key, light]));
+      const orderedKeys =
+        this.deps.controller.orderKeys?.(this.deps.lights.map((light) => light.key)) ??
+        this.deps.lights.map((light) => light.key);
+      const outcomes = new Map<string, CircadianLightResult>();
       const failures: string[] = [];
-      for (const light of this.deps.lights) {
-        abort.signal.throwIfAborted();
+      const targetFor = (light: MeshLight) => {
         const caps = capabilities(light);
         const kelvin = automaticCctForDevice(calculation.result.cct, 'ble', caps.cct_min, caps.cct_max, config);
         const brightness = Math.min(calculation.percent, config.circadianMaxByLight?.[light.key] ?? 100);
+        return { kelvin, brightness };
+      };
+      for (let index = 0; index < orderedKeys.length; index++) {
+        const light = byKey.get(orderedKeys[index]);
+        if (!light) continue;
+        abort.signal.throwIfAborted();
+        const { kelvin, brightness } = targetFor(light);
         try {
           const result = await this.deps.controller.automaticCct(light.key, { kelvin, brightness }, abort.signal);
-          results.push({
+          outcomes.set(light.key, {
             key: light.key,
             kelvin,
             brightness,
@@ -143,11 +155,30 @@ export class CircadianScheduler {
           });
         } catch (error) {
           if (abort.signal.aborted) throw error;
+          if (error instanceof BleUnavailableError) {
+            failures.push(error.message);
+            for (const remainingKey of orderedKeys.slice(index)) {
+              const remaining = byKey.get(remainingKey);
+              if (!remaining) continue;
+              const remTarget = targetFor(remaining);
+              outcomes.set(remaining.key, {
+                key: remaining.key,
+                kelvin: remTarget.kelvin,
+                brightness: remTarget.brightness,
+                outcome: 'skipped (offline)',
+              });
+            }
+            break;
+          }
           const message = (error as Error).message;
           failures.push(`${light.key}: ${message}`);
-          results.push({ key: light.key, kelvin, brightness, outcome: `failed (${message})` });
+          outcomes.set(light.key, { key: light.key, kelvin, brightness, outcome: `failed (${message})` });
         }
       }
+      const results: CircadianLightResult[] = this.deps.lights.flatMap((light) => {
+        const entry = outcomes.get(light.key);
+        return entry ? [entry] : [];
+      });
       this.status.lastRunAt = now.toISOString();
       this.status.lastTarget = { cct: calculation.result.cct, intensity: calculation.percent };
       this.status.lastLights = results;

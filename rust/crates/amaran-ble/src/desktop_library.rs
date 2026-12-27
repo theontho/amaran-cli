@@ -18,7 +18,7 @@ use amaran_mesh::effects::Effect;
 use amaran_mesh::util::{iso_from_millis, js_round};
 use amaran_mesh::{FixtureState, MeshConfig, MeshLight, Mode};
 
-use crate::desktop::desktop_rows;
+use crate::desktop::{compact_mac, desktop_rows};
 use crate::error::{BleError, Result};
 use crate::library::{
     Collection, ImportEntry, ImportGroup, LibraryEntry, LibraryImport, validate_saved_state,
@@ -476,14 +476,6 @@ fn named(path: &str, row: &Record) -> Result<Named> {
         name: string(path, row, "name")?,
         update_time: number(path, row, "update_time")?,
     })
-}
-
-fn compact_mac(value: &str) -> String {
-    value
-        .chars()
-        .filter(char::is_ascii_hexdigit)
-        .collect::<String>()
-        .to_uppercase()
 }
 
 /// `value.slice(0, length)` in UTF-16 code units (never splitting a character).

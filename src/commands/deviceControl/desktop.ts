@@ -58,18 +58,25 @@ function handleFirmwareUpdate(deps: CommandDeps) {
         actionName: 'update firmware through Amaran Desktop',
       },
       (device: Device, controller) => {
-        return new Promise((resolve) => {
-          controller.updateFirmware(device.node_id as string, (success, message, data) => {
-            if (success) {
-              console.log(chalk.green('Firmware update started through Amaran Desktop:'), data);
-            } else {
-              console.error(chalk.red(`Error starting firmware update through Amaran Desktop: ${message}`));
-            }
-            resolve();
-          });
+        return new Promise((resolve, reject) => {
+          try {
+            controller.updateFirmware(device.node_id as string, (success, message, data) => {
+              if (success) {
+                console.log(chalk.green('Firmware update started through Amaran Desktop:'), data);
+              } else {
+                process.exitCode = 1;
+                console.error(chalk.red(`Error starting firmware update through Amaran Desktop: ${message}`));
+              }
+              resolve();
+            });
+          } catch (error) {
+            reject(error);
+          }
         });
       },
-      () => Promise.resolve()
+      () => {
+        throw new Error('Firmware update requires a single device; "all" is not supported');
+      }
     );
   };
 }

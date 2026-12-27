@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
 import { z } from 'zod';
 import { FanStateSchema, FanStatesSchema } from '../src/ble/fan.js';
 import { SavedStateSchema } from '../src/ble/library.js';
 import { FAN_MODES, parseFanMode } from '../src/ble/telink.js';
+import { createDaemonRequest, DEFAULT_BLE_URL, writeArtifactJson } from './ble-script-utils.js';
 
-const base = process.env.AMARAN_BLE_URL ?? 'http://127.0.0.1:2708';
+const base = DEFAULT_BLE_URL;
 const run = Date.now();
 const records: unknown[] = [];
 const failures: string[] = [];
@@ -15,20 +15,7 @@ let group: string | undefined;
 let changed = false;
 const lights: Record<string, z.infer<typeof SavedStateSchema>> = {};
 
-async function request(route: string, body?: object, method = body ? 'POST' : 'GET') {
-  const response = await fetch(`${base}${route}`, {
-    method,
-    headers: { connection: 'close', ...(body ? { 'content-type': 'application/json' } : {}) },
-    ...(body ? { body: JSON.stringify(body) } : {}),
-    signal: AbortSignal.timeout(60_000),
-  });
-  const data = z
-    .object({ ok: z.boolean(), result: z.unknown().optional(), error: z.string().optional() })
-    .parse(await response.json());
-  if (!response.ok || !data.ok) throw new Error(`${route}: ${data.error ?? response.status}`);
-  records.push({ route, body, result: data.result });
-  return data.result;
-}
+const request = createDaemonRequest(base, records);
 function cli(...args: string[]) {
   const output = execFileSync(
     process.execPath,
@@ -118,12 +105,7 @@ try {
       failures.push(`Group cleanup: ${error}`);
     }
   }
-  mkdirSync('artifacts/fan-safety', { recursive: true });
-  writeFileSync(
-    `artifacts/fan-safety/live-${run}.json`,
-    JSON.stringify({ original, lights, records, failures }, null, 2),
-    { mode: 0o600 }
-  );
+  writeArtifactJson(`artifacts/fan-safety/live-${run}.json`, { original, lights, records, failures });
 }
 if (failures.length) throw new Error(failures.join('\n'));
 console.log(`Fan profiles, CLI groups/all, telemetry and restoration passed: artifacts/fan-safety/live-${run}.json`);

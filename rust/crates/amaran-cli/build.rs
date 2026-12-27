@@ -5,13 +5,17 @@
 use std::path::Path;
 
 fn main() {
-    let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set by Cargo");
     let package_json = Path::new(&manifest).join("../../../package.json");
-    println!("cargo:rerun-if-changed={}", package_json.display());
-    let version = std::fs::read_to_string(&package_json)
-        .ok()
-        .and_then(|text| npm_version(&text))
-        .unwrap_or_else(|| std::env::var("CARGO_PKG_VERSION").unwrap_or_default());
+    let version = if package_json.exists() {
+        println!("cargo:rerun-if-changed={}", package_json.display());
+        std::fs::read_to_string(&package_json)
+            .ok()
+            .and_then(|text| npm_version(&text))
+    } else {
+        None
+    }
+    .unwrap_or_else(|| std::env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION set by Cargo"));
     println!("cargo:rustc-env=AMARAN_CLI_VERSION={version}");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         let info_plist = Path::new(&manifest).join("Info.plist");
@@ -34,7 +38,7 @@ fn main() {
 /// build script needs no dependencies.
 fn npm_version(text: &str) -> Option<String> {
     let mut depth = 0usize;
-    let mut chars = text.char_indices().peekable();
+    let mut chars = text.char_indices();
     while let Some((index, c)) = chars.next() {
         match c {
             '{' | '[' => depth += 1,
@@ -53,9 +57,11 @@ fn npm_version(text: &str) -> Option<String> {
                         break;
                     }
                 }
-                if depth == 1 && &text[start..end] == "version" {
-                    let rest = text[end + 1..].trim_start().strip_prefix(':')?.trim_start();
-                    let value = rest.strip_prefix('"')?;
+                if depth == 1
+                    && &text[start..end] == "version"
+                    && let Some(rest) = text[end + 1..].trim_start().strip_prefix(':')
+                {
+                    let value = rest.trim_start().strip_prefix('"')?;
                     return Some(value[..value.find('"')?].to_string());
                 }
             }

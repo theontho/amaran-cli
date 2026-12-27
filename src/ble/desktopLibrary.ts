@@ -196,7 +196,7 @@ export function desktopState(
 }
 
 export function planDesktopImport(database: string, config: MeshConfig, prefix = 'Desktop', read = desktopRows) {
-  z.string().trim().min(1).max(30).parse(prefix);
+  const cleanPrefix = z.string().trim().min(1).max(30).parse(prefix);
   const fixtures = z
     .array(z.object({ uuid: Id, mac_address: z.string(), code: z.string() }))
     .parse(read(database, 'SELECT uuid, mac_address, code FROM fixtures'));
@@ -242,15 +242,19 @@ export function planDesktopImport(database: string, config: MeshConfig, prefix =
     'Desktop scenes are workspaces, not lighting snapshots; they are imported as local groups. Native subscriptions and fan profiles are not changed.',
   ];
   const plan: LibraryImport = { groups: [], entries: [] };
+  const groupNames = new Set<string>();
+  const quickshotNames = new Set<string>();
   const presetNames = new Set<string>();
-  const importedName = (name: string): string => {
-    const base = `${prefix}: ${name}`;
-    let candidate = base.slice(0, 80);
-    for (let duplicate = 2; presetNames.has(candidate.toLowerCase()); duplicate++) {
+  const importedName = (used: Set<string>, name: string): string => {
+    const trimmed = name.trim();
+    const base = trimmed ? `${cleanPrefix}: ${trimmed}` : cleanPrefix;
+    let candidate = base.slice(0, 80).trim();
+    for (let duplicate = 2; used.has(candidate.toLowerCase()); duplicate++) {
       const suffix = ` (${duplicate})`;
-      candidate = `${base.slice(0, 80 - suffix.length)}${suffix}`;
+      const head = base.slice(0, 80 - suffix.length).trimEnd();
+      candidate = `${head}${suffix}`.trim();
     }
-    presetNames.add(candidate.toLowerCase());
+    used.add(candidate.toLowerCase());
     return candidate;
   };
   const resolve = (names: string[]): string[] => [
@@ -266,7 +270,7 @@ export function planDesktopImport(database: string, config: MeshConfig, prefix =
     try {
       plan.groups.push({
         id: `group:desktop:scene:${scene.uuid}`,
-        name: `${prefix}: workspace ${scene.name}`,
+        name: importedName(groupNames, `workspace ${scene.name}`),
         members: resolve(sceneDetails.filter((item) => item.scene_uuid === scene.uuid).map((item) => item.node_name)),
       });
     } catch (error) {
@@ -283,7 +287,7 @@ export function planDesktopImport(database: string, config: MeshConfig, prefix =
       }
       plan.groups.push({
         id: `group:desktop:group:${group.uuid}`,
-        name: `${prefix}: ${workspace ? `${workspace.name} / ` : ''}${group.name}`,
+        name: importedName(groupNames, `${workspace ? `${workspace.name} / ` : ''}${group.name}`),
         members: resolve(members),
       });
     } catch (error) {
@@ -308,7 +312,7 @@ export function planDesktopImport(database: string, config: MeshConfig, prefix =
       }
       plan.entries.push({
         collection: 'quickshots',
-        entry: { id: `desktop:quickshot:${shot.uuid}`, name: `${prefix}: ${shot.name}`, states },
+        entry: { id: `desktop:quickshot:${shot.uuid}`, name: importedName(quickshotNames, shot.name), states },
       });
     } catch (error) {
       errors.push(`Quickshot ${shot.name}: ${(error as Error).message}`);
@@ -340,7 +344,7 @@ export function planDesktopImport(database: string, config: MeshConfig, prefix =
         collection: 'presets',
         entry: {
           id: `desktop:preset:${preset.id}`,
-          name: importedName(preset.name),
+          name: importedName(presetNames, preset.name),
           states: { [selected.light.key]: selected.state },
         },
       });

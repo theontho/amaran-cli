@@ -6,6 +6,7 @@ import path from 'node:path';
 import { aesBlock, cmac, encrypt, MeshCrypto, nonce } from '../../../../../src/ble/crypto.js';
 import { packet } from '../../../../../src/ble/packets.js';
 import * as telink from '../../../../../src/ble/telink.js';
+import type { FixtureState } from '../../../../../src/ble/telink.js';
 import { EFFECTS, effectPacket, effectName } from '../../../../../src/ble/effects.js';
 import { colorToHSI, kelvinToHSI, inferSimulatedKelvin } from '../../../../../src/ble/colors.js';
 import { interpolateState } from '../../../../../src/ble/transitions.js';
@@ -29,7 +30,11 @@ const hex = (b: Buffer) => b.toString('hex');
 function attempt<T>(f: () => T): { ok: T } | { error: string } {
   try { return { ok: f() }; } catch (e) { return { error: (e as Error).message }; }
 }
-function strip(s: any) { if (s && typeof s === 'object') { const { observedAt, ...rest } = s; return rest; } return s ?? null; }
+function strip(s: FixtureState | undefined) {
+  if (!s) return null;
+  const { observedAt: _observedAt, ...rest } = s;
+  return rest;
+}
 const write = (name: string, data: unknown) => writeFileSync(path.join(out, name), JSON.stringify(data) + '\n');
 
 // ---------- crypto ----------
@@ -142,7 +147,7 @@ for (let n = 0; n < 600; n++) {
   const t = [1, 2, 7, 0x81, 0x82, 0x87, 9, 0x89, 0, 3][n % 10];
   d[9] = t;
   if (t === 7 || t === 0x87) d[8] = [1, 2, 3, 5, 6, 7, 8, 9, 11, 13, 14, 4][ri(12)];
-  if (n % 5 === 0) { d[7] &= 0xef; d[7] &= 0xcf; } // more variant 0/1 effects
+  if (n % 5 === 0) d[7] &= 0x1f; // more variant 0/1 effects
   if (n % 3 !== 0) d[5] &= 0xfb; // clear extended-CCT bit 42 often
   if (n % 50 !== 0) d[0] = d.subarray(1).reduce((a, b) => a + b, 0) & 255;
   decodes.push({ data: hex(d), state: attempt(() => strip(telink.decodeState(d))), fan: attempt(() => { const f = telink.decodeFan(d); return f ? describeFan(f) : null; }), fanRaw: attempt(() => telink.decodeFan(d) ?? null), product: attempt(() => decodeProductInfo(d) ?? null) });
@@ -171,16 +176,16 @@ for (const [lo, hi] of ranges) {
 write('colors.json', { kelvins, colors, infers, kelvinErrors: [999, 20001, NaN].map((k) => ({ value: Number.isNaN(k) ? null : k, result: attempt(() => kelvinToHSI(k)) })) });
 
 // ---------- transitions ----------
-const randState = (): any => {
-  const mode = ['cct', 'hsi', 'effect'][ri(10) === 0 ? 2 : ri(2)];
-  const s: any = { sleep: ri(3) === 0, intensity: ri(1001), mode, observedAt: 'x' };
+const randState = (): FixtureState => {
+  const mode = (['cct', 'hsi', 'effect'] as const)[ri(10) === 0 ? 2 : ri(2)];
+  const s: FixtureState = { sleep: ri(3) === 0, intensity: ri(1001), mode, observedAt: 'x' };
   if (mode === 'cct') { if (ri(15)) s.cct = 2500 + ri(51) * 100; if (ri(3)) s.gm = (ri(21) - 10) * 10; }
   if (mode === 'hsi') { if (ri(15)) s.hue = ri(360); if (ri(15)) s.sat = ri(101); }
   if (mode === 'effect') { s.effect = 'fire'; }
   if (ri(5) === 0) { s.fan = { mode: 'smart' }; }
   return s;
 };
-const transitions = Array.from({ length: 600 }, () => { const a = randState(), b = randState(); const f = [0, 0.25, 0.5, 0.49999, 1][ri(5)] ?? rnd(); const fr = ri(2) ? f : rnd(); return { from: a, to: b, fraction: fr, result: attempt(() => strip(interpolateState(a, b, fr))) }; });
+const transitions = Array.from({ length: 600 }, () => { const a = randState(), b = randState(); const f = [0, 0.25, 0.5, 0.49999, 1][ri(5)]; const fr = ri(2) ? f : rnd(); return { from: a, to: b, fraction: fr, result: attempt(() => strip(interpolateState(a, b, fr))) }; });
 write('transitions.json', transitions);
 
 // ---------- configuration / product / proxy / media ----------

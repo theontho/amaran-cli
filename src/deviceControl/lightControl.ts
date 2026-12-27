@@ -29,7 +29,21 @@ import WebSocket from 'ws';
 import { LightControllerCommands } from './lightControlCommands.js';
 import type { Command, CommandArgs, CommandCallback, CommandType, Device, NodeConfig } from './types.js';
 
-const LIGHT_NODE_PATTERN = /^[A-Z0-9]+-[A-Z0-9]+$/i;
+export const LIGHT_NODE_PATTERN = /^[A-Z0-9]+-[A-Z0-9]+$/i;
+
+/**
+ * Normalizes Amaran API node capability payloads (maps product_cct_min/max to cct_min/max).
+ */
+export function normalizeNodeConfig(raw: Record<string, unknown>): NodeConfig {
+  const config: NodeConfig = { ...raw };
+  if (typeof config.product_cct_min === 'number' && config.cct_min === undefined) {
+    config.cct_min = config.product_cct_min;
+  }
+  if (typeof config.product_cct_max === 'number' && config.cct_max === undefined) {
+    config.cct_max = config.product_cct_max;
+  }
+  return config;
+}
 
 interface PendingCommand {
   nodeId: string | undefined;
@@ -52,6 +66,8 @@ class LightController extends LightControllerCommands {
   private commandCallbacks: Map<string, CommandCallback[]> = new Map();
   private pendingWaiters: Set<() => void> = new Set();
   private pendingQueue: PendingCommand[] = [];
+  private pendingInitNodeIds: Set<string> = new Set();
+  private hasInitialized = false;
   private onInitializedCallback?: () => void;
   private debug: boolean = false;
 
@@ -70,7 +86,7 @@ class LightController extends LightControllerCommands {
     this.ws.on('open', () => {
       this.log('Connected to WebSocket server');
       this.flushPending();
-      this.onConnectionOpen();
+      this.getDeviceList();
     });
 
     this.ws.on('message', (data) => this.handleMessage(data));
@@ -87,14 +103,11 @@ class LightController extends LightControllerCommands {
 
     this.ws.on('close', () => {
       this.log('Disconnected from WebSocket server');
+      this.failPendingCommands('WebSocket connection closed');
     });
   }
 
   // --- Initialization & Message Handling ---
-
-  private onConnectionOpen() {
-    this.getDeviceList();
-  }
 
   private handleMessage(data: WebSocket.Data) {
     try {
@@ -142,8 +155,11 @@ class LightController extends LightControllerCommands {
     }
   }
 
-  // biome-ignore lint/suspicious/noExplicitAny: Dynamic data from server needs flexible typing before validation
-  private processResponseType(type: string, data: any, nodeId?: string) {
+  private isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+  }
+
+  private processResponseType(type: string, data: unknown, nodeId?: string) {
     switch (type) {
       case 'get_device_list':
       case 'get_fixture_list':
@@ -160,56 +176,76 @@ class LightController extends LightControllerCommands {
     }
   }
 
-  private handleDeviceList(data: { data: Device[] }) {
-    this.deviceList = data.data;
+  private handleDeviceList(data: unknown) {
+    this.deviceList = this.isRecord(data) && Array.isArray(data.data) ? (data.data as Device[]) : [];
+    this.nodeConfigs.clear();
     this.log('Device List:', JSON.stringify(this.deviceList, null, 2));
-    this.getSceneList();
+    if (!this.hasInitialized) {
+      this.getSceneList();
+    }
   }
 
-  private handleSceneList(data: { data: unknown[] }) {
-    this.sceneList = data.data;
+  private handleSceneList(data: unknown) {
+    this.sceneList = this.isRecord(data) && Array.isArray(data.data) ? data.data : [];
     this.log('Scene List:', JSON.stringify(this.sceneList, null, 2));
-    this.getNodeConfigs();
+    if (!this.hasInitialized) {
+      this.getNodeConfigs();
+    }
   }
 
-  // biome-ignore lint/suspicious/noExplicitAny: Payload can be flat or nested from different server versions
-  private handleNodeConfig(payload: { node_id?: string; data: any }) {
-    const nodeId = payload.node_id || payload.data?.node_id;
+  private handleNodeConfig(payload: { node_id?: string; data: unknown }) {
+    const rawData = this.isRecord(payload.data) ? payload.data : undefined;
+    const nodeId = payload.node_id || (typeof rawData?.node_id === 'string' ? rawData.node_id : undefined);
     if (nodeId) {
-      let config = payload.data;
-      // If server returned nested data: { node_id, data: { ...config } }
-      if (config && typeof config === 'object' && 'data' in config && ('node_id' in config || 'id' in config)) {
-        config = config.data;
+      let configValue: unknown = payload.data;
+      if (this.isRecord(configValue) && 'data' in configValue && ('node_id' in configValue || 'id' in configValue)) {
+        configValue = configValue.data;
       }
 
-      // Normalize CCT range keys from Amaran API
-      if (config && typeof config === 'object') {
-        if (config.product_cct_min !== undefined && config.cct_min === undefined) {
-          config.cct_min = config.product_cct_min;
-        }
-        if (config.product_cct_max !== undefined && config.cct_max === undefined) {
-          config.cct_max = config.product_cct_max;
-        }
+      if (this.isRecord(configValue)) {
+        const config = normalizeNodeConfig(configValue);
+        this.nodeConfigs.set(nodeId, config);
+        this.log('Node Config:', JSON.stringify(config, null, 2));
+      } else {
+        this.nodeConfigs.set(nodeId, {});
+        this.log('Node Config:', JSON.stringify(configValue, null, 2));
       }
 
-      this.nodeConfigs.set(nodeId, config);
-      this.log('Node Config:', JSON.stringify(config, null, 2));
-
-      if (this.nodeConfigs.size === this.deviceList.length) {
-        this.log('All node configurations have been gathered');
-        if (this.onInitializedCallback) {
-          this.onInitializedCallback();
-        }
-      }
+      this.markNodeConfigDone(nodeId);
     }
   }
 
   private getNodeConfigs() {
-    this.deviceList.forEach((device) => {
-      if (device.node_id) {
-        this.getNodeConfig(device.node_id);
-      }
-    });
+    const nodeIds = this.deviceList
+      .map((device) => device.node_id)
+      .filter((id): id is string => typeof id === 'string' && id.length > 0);
+    this.pendingInitNodeIds = new Set(nodeIds);
+    if (nodeIds.length === 0) {
+      this.completeInitialization();
+      return;
+    }
+    for (const nodeId of nodeIds) {
+      this.getNodeConfig(nodeId, (success) => {
+        if (!success) {
+          this.markNodeConfigDone(nodeId);
+        }
+      });
+    }
+  }
+
+  private markNodeConfigDone(nodeId: string) {
+    if (this.hasInitialized) return;
+    this.pendingInitNodeIds.delete(nodeId);
+    if (this.pendingInitNodeIds.size === 0) {
+      this.completeInitialization();
+    }
+  }
+
+  private completeInitialization() {
+    if (this.hasInitialized) return;
+    this.hasInitialized = true;
+    this.log('All node configurations have been gathered');
+    this.onInitializedCallback?.();
   }
 
   // --- Utility & Infrastructure ---
@@ -219,8 +255,29 @@ class LightController extends LightControllerCommands {
       await this.waitForPendingCommands(5000);
       this.ws.close();
       this.log('WebSocket connection closed');
+    } else if (this.ws.readyState === WebSocket.CONNECTING) {
+      this.failPendingCommands('WebSocket connection closed before opening');
+      this.ws.terminate();
+      this.log('WebSocket connection terminated while connecting');
     } else {
-      console.error('WebSocket is not open or already closed');
+      this.log('WebSocket is already closing or closed');
+    }
+  }
+
+  private failPendingCommands(reason: string) {
+    if (this.pendingQueue.length > 0) {
+      const queued = [...this.pendingQueue];
+      this.pendingQueue.length = 0;
+      for (const item of queued) {
+        item.callback?.(false, reason);
+      }
+    }
+    if (this.commandCallbacks.size > 0) {
+      const pending = Array.from(this.commandCallbacks.values()).flat();
+      this.commandCallbacks.clear();
+      for (const cb of pending) {
+        cb(false, reason);
+      }
     }
   }
 
@@ -260,9 +317,6 @@ class LightController extends LightControllerCommands {
         args,
       };
 
-      // biome-ignore lint/suspicious/noExplicitAny: Backward compatibility for mock server
-      (command as any).request = { type };
-
       if (callback) {
         const callbackKey = nodeId ? `${type}_${nodeId}` : type;
         const callbacks = this.commandCallbacks.get(callbackKey) ?? [];
@@ -272,9 +326,12 @@ class LightController extends LightControllerCommands {
 
       this.ws.send(JSON.stringify(command));
       this.log(`Sent command: ${type}`);
-    } else {
+    } else if (this.ws.readyState === WebSocket.CONNECTING) {
       this.pendingQueue.push({ nodeId, type, args, callback });
       this.log(`Queued command (socket not open yet): ${type}`);
+    } else {
+      callback?.(false, 'WebSocket connection is closed');
+      this.log(`Cannot send command (socket closed): ${type}`);
     }
   }
 
@@ -321,20 +378,8 @@ class LightController extends LightControllerCommands {
     return this.ws;
   }
 
-  public setClientId(clientId: string) {
-    this.clientId = clientId;
-  }
-
   public getDevices(): Device[] {
     return this.deviceList;
-  }
-
-  public getScenes(): unknown[] {
-    return this.sceneList;
-  }
-
-  public getNode(nodeId: string) {
-    return this.nodeConfigs.get(nodeId);
   }
 }
 

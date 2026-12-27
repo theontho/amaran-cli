@@ -5,7 +5,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import chalk from 'chalk';
 import { Command } from 'commander';
-import registerCommands from './commands.js';
+import { parseBackendOption } from './commands/parseUtils.js';
+import { registerCommands } from './commands.js';
 import { loadConfig, saveConfig } from './config.js';
 import { rotateServiceLogs } from './daylightSimulation/serviceLog.js';
 import { handleAutostart } from './deviceControl/autostart.js';
@@ -151,7 +152,6 @@ program
       const commandPath = isRoot ? [] : [cmd.name()];
       let current = cmd.parent;
 
-      // Build the full command path
       while (current && current.name() !== 'amaran-cli') {
         commandPath.unshift(current.name());
         current = current.parent;
@@ -167,18 +167,15 @@ program
         '',
       ];
 
-      // Add command description if available
       if (cmd.description()) {
         sections.push(`${chalk.blue('Description:')} ${cmd.description()}`, '');
       }
 
-      // Add command usage pattern if available
       if (cmd.usage() && cmd.usage() !== '[options] [command]') {
         const usage = cmd.usage().replace(/^\s*/, '');
         sections.push(`${chalk.blue('Usage:')} ${cmd.name()} ${chalk.blue(usage)}`, '');
       }
 
-      // Add options
       const options = helper.visibleOptions(cmd);
       if (options.length > 0) {
         sections.push(chalk.blue('Options:'));
@@ -191,19 +188,20 @@ program
 
         sections.push(
           ...options.map((option) => {
-            // Split the flags and replace parameter placeholders with bright white
             const formattedFlags = option.flags
               .split(/\s+/)
               .map((part) => {
-                // Match parameter placeholders like <curve> or <date>
-                const match = part.match(/^(--?[\w-]+)(?:\s+(<[^>]+>))?/);
-                if (!match) return part;
-
-                const [_, flag, param] = match;
-                // Use blue for parameters and long options for better visibility in light mode
-                const isShortFlag = flag.startsWith('-') && !flag.startsWith('--');
-                const flagColor = isShortFlag ? chalk.cyan : chalk.blue;
-                return param ? `${flagColor(flag)} ${chalk.blue(param)}` : flagColor(flag);
+                const flagMatch = part.match(/^(--?[\w-]+)(,?)$/);
+                if (flagMatch) {
+                  const [, flag, comma] = flagMatch;
+                  const isShortFlag = flag.startsWith('-') && !flag.startsWith('--');
+                  const flagColor = isShortFlag ? chalk.cyan : chalk.blue;
+                  return `${flagColor(flag)}${comma}`;
+                }
+                if (/^(?:<[^>]+>|\[[^\]]+\])$/.test(part)) {
+                  return chalk.blue(part);
+                }
+                return part;
               })
               .join(' ');
 
@@ -216,12 +214,10 @@ program
         sections.push('');
       }
 
-      // Add commands
       const commands = helper.visibleCommands(cmd);
       if (commands.length > 0) {
         sections.push(chalk.blue('Commands:'));
 
-        // Get the max command + usage length for alignment
         const maxCommandWidth = Math.max(
           ...commands.map((c) => {
             const usage = c.usage() || '';
@@ -235,8 +231,10 @@ program
             const name = cmd.name();
             const usage = cmd.usage() || '';
             const desc = cmd.description() || '';
-            const _commandPart = usage ? `${name} ${chalk.blue(usage)}` : name;
-            return `  ${chalk.green(name)} ${chalk.blue(usage || '').padEnd(maxCommandWidth - name.length - 1)}  ${desc}`;
+            const rawWidth = name.length + (usage ? usage.length + 1 : 0);
+            const padding = ' '.repeat(Math.max(0, maxCommandWidth - rawWidth));
+            const formattedUsage = usage ? ` ${chalk.blue(usage)}` : '';
+            return `  ${chalk.green(name)}${formattedUsage}${padding}  ${desc}`;
           })
         );
         sections.push('');
@@ -281,12 +279,6 @@ function saveWsUrl(url: string) {
   saveCliConfig(current, [`WebSocket URL: ${url}`]);
 }
 
-function parseBackend(value: unknown): LightBackend | undefined {
-  if (value === undefined) return undefined;
-  if (value === 'ble' || value === 'desktop' || value === 'websocket') return value;
-  throw new Error('Backend must be "ble" or "desktop" ("websocket" remains an alias)');
-}
-
 // Create light controller with connection handling
 async function createController(
   wsUrl?: string,
@@ -310,26 +302,21 @@ async function createController(
 
   const connectWithUrl = (candidateUrl: string): Promise<LightController> => {
     return new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        reject(new Error('Connection timeout'));
-      }, 8000);
-
       let hasResolved = false;
       let hasRejected = false;
 
       const controller = new LightController(candidateUrl, id, undefined, debugMode);
 
-      // Set up error handling on the WebSocket to catch connection errors
+      const timeout = setTimeout(() => {
+        if (!hasResolved && !hasRejected) {
+          hasRejected = true;
+          void controller.disconnect().catch(() => undefined);
+          reject(new Error('Connection timeout'));
+        }
+      }, 8000);
+
       const ws = controller.getWebSocket();
       ws.on('error', (error: Error) => {
-        if (debugMode) {
-          console.error('WebSocket error:', error);
-        } else {
-          // Extract address and port from the error message for cleaner output
-          const addressMatch = error.message.match(/(\S+:\d+)/);
-          const addressPort = addressMatch ? addressMatch[1] : candidateUrl;
-          console.error(chalk.red(`WebSocket connection failed to ${addressPort}`));
-        }
         if (!hasResolved && !hasRejected) {
           hasRejected = true;
           clearTimeout(timeout);
@@ -343,10 +330,8 @@ async function createController(
 
         clearTimeout(timeout);
         if (!success) {
-          if (!hasRejected) {
-            hasRejected = true;
-            reject(new Error(message || 'Failed to fetch device list'));
-          }
+          hasRejected = true;
+          reject(new Error(message || 'Failed to fetch device list'));
           return;
         }
         if (!hasResolved) {
@@ -416,7 +401,7 @@ async function createController(
     // Provide appropriate error message based on what happened
     if (!autoStartEnabled) {
       console.log(chalk.yellow('Amaran desktop app is not running and autostart is disabled.'));
-      console.log(chalk.yellow('Enable autostart with: amaran config --auto-start-app true'));
+      console.log(chalk.yellow('Enable autostart with: amaran-cli config --auto-start-app true'));
     } else if (!autostartSuccess) {
       console.log(chalk.yellow('Could not start Amaran desktop app. Please ensure it is installed and try again.'));
     } else {
@@ -456,12 +441,9 @@ function findDevice(controller: LightController, deviceQuery: string): Device | 
   return device || null;
 }
 
-// (The 'config' command is registered centrally in src/commands/config.ts via registerCommands.)
-
-// Register all commands
 registerCommands(program, {
   createController: (wsUrl, clientId, debug, backend) =>
-    createController(wsUrl, clientId, debug, parseBackend(backend)),
+    createController(wsUrl, clientId, debug, backend === undefined ? undefined : parseBackendOption(String(backend))),
   findDevice,
   asyncCommand,
   saveWsUrl,

@@ -1,37 +1,111 @@
 import chalk from 'chalk';
 import type { Command } from 'commander';
-import type { CommandDeps, CommandOptions, Device } from '../../deviceControl/types.js';
-import { addStandardOptions, commandCallbackPromise, getLightDevices, runDeviceAction } from '../cmdUtils.js';
+import type {
+  CommandCallback,
+  CommandDeps,
+  CommandOptions,
+  Device,
+  LightController,
+} from '../../deviceControl/types.js';
+import {
+  addStandardOptions,
+  commandCallbackPromise,
+  deviceDisplayName,
+  getLightDevicesOrReport,
+  runDeviceAction,
+} from '../cmdUtils.js';
 
 export function registerPower(program: Command, deps: CommandDeps) {
   const { asyncCommand } = deps;
 
-  // on
   addStandardOptions(
     program.command('on [device]').description('Turn a light on or get status (or all lights if no device specified)')
   )
     .option('-g, --get', 'Get current status instead of turning on')
-    .action(asyncCommand(handleOn(deps)));
+    .action(
+      asyncCommand(
+        handlePowerAction(deps, {
+          allowGet: true,
+          actionName: 'turn on light',
+          verb: 'turned on',
+          single: (controller, nodeId, cb) => controller.turnLightOn(nodeId, cb),
+          all: (controller, cb) => controller.turnOnAllLights(cb),
+        })
+      )
+    );
 
-  // off
   addStandardOptions(
     program.command('off [device]').description('Turn a light off or get status (or all lights if no device specified)')
   )
     .option('-g, --get', 'Get current status instead of turning off')
-    .action(asyncCommand(handleOff(deps)));
+    .action(
+      asyncCommand(
+        handlePowerAction(deps, {
+          allowGet: true,
+          actionName: 'turn off light',
+          verb: 'turned off',
+          single: (controller, nodeId, cb) => controller.turnLightOff(nodeId, cb),
+          all: (controller, cb) => controller.turnOffAllLights(cb),
+        })
+      )
+    );
 
-  // toggle
   addStandardOptions(
     program.command('toggle [device]').description('Toggle a light on/off (or all lights if no device specified)')
-  ).action(asyncCommand(handleToggle(deps)));
+  ).action(
+    asyncCommand(
+      handlePowerAction(deps, {
+        allowGet: false,
+        actionName: 'toggle light',
+        verb: 'toggled',
+        single: (controller, nodeId, cb) => controller.toggleLight(nodeId, cb),
+        all: (controller, cb) => controller.toggleAllLights(cb),
+      })
+    )
+  );
 }
 
-async function getPowerStatus(
-  deps: CommandDeps,
-  deviceQuery: string | undefined,
-  options: CommandOptions,
-  _actionName: string
-) {
+function readSleepValue(data: unknown): boolean | undefined {
+  let state = data;
+  if (state && typeof state === 'object' && 'data' in state) {
+    state = (state as { data: unknown }).data;
+  }
+  if (typeof state === 'boolean') return state;
+  if (state && typeof state === 'object' && 'sleep' in state) {
+    const sleep = (state as { sleep?: unknown }).sleep;
+    return typeof sleep === 'boolean' ? sleep : undefined;
+  }
+  return undefined;
+}
+
+async function printPowerStatus(device: Device, controller: LightController): Promise<void> {
+  const nodeId = device.node_id;
+  if (!nodeId) return;
+
+  await new Promise<void>((resolve, reject) => {
+    try {
+      controller.getLightSleepStatus(nodeId, (success, message, data) => {
+        const displayName = deviceDisplayName(device);
+        if (!success) {
+          process.exitCode = 1;
+          console.error(chalk.red(`✗ ${displayName}: Failed to get status: ${message}`));
+          resolve();
+          return;
+        }
+
+        const sleepVal = readSleepValue(data);
+        // sleep = true means OFF, sleep = false means ON
+        const status = sleepVal === undefined ? 'Unknown' : sleepVal ? 'OFF' : 'ON';
+        console.log(chalk.green(`✓ ${displayName}: ${status}`));
+        resolve();
+      });
+    } catch (error) {
+      reject(error);
+    }
+  });
+}
+
+async function getPowerStatus(deps: CommandDeps, deviceQuery: string | undefined, options: CommandOptions) {
   return runDeviceAction(
     {
       deps,
@@ -39,167 +113,52 @@ async function getPowerStatus(
       deviceQuery,
       actionName: 'get power status',
     },
-    async (device, controller) => {
-      return new Promise((resolve) => {
-        controller.getLightSleepStatus(device.node_id as string, (success, message, data) => {
-          const displayName = device.device_name || device.name || device.id || device.node_id || 'Unknown';
-          if (!success) {
-            console.error(chalk.red(`✗ ${displayName}: Failed to get status: ${message}`));
-            resolve();
-            return;
-          }
-
-          // Handle potential nesting: { data: { data: false } } or { data: { sleep: false } }
-          let state = data;
-          if (state && typeof state === 'object' && 'data' in state) {
-            const innerData = (state as { data: unknown }).data;
-            if (typeof innerData === 'boolean') {
-              state = { sleep: innerData };
-            } else {
-              state = innerData;
-            }
-          }
-
-          // biome-ignore lint/suspicious/noExplicitAny: Data from server is dynamic
-          const s = state as any;
-          // sleep = true means OFF, sleep = false means ON
-          const sleepVal = typeof state === 'boolean' ? state : s?.sleep;
-          const status = sleepVal === undefined ? 'Unknown' : sleepVal ? 'OFF' : 'ON';
-
-          console.log(chalk.green(`✓ ${displayName}: ${status}`));
-          resolve();
-        });
-      });
-    },
+    (device, controller) => printPowerStatus(device, controller),
     async (controller) => {
-      const devices = controller.getDevices();
-      if (devices.length === 0) {
-        console.log(chalk.yellow('No devices found'));
-        return;
-      }
-
-      // Filter for light devices only, skipping groups like 'ALL'
-      const lightDevices = getLightDevices(devices);
-
-      if (lightDevices.length === 0) {
-        console.log(chalk.yellow('No light devices found'));
-        return;
-      }
+      const lightDevices = getLightDevicesOrReport(controller);
+      if (!lightDevices) return;
 
       for (const device of lightDevices) {
-        if (device.node_id) {
-          await new Promise<void>((resolve) => {
-            controller.getLightSleepStatus(device.node_id as string, (success, message, data) => {
-              const displayName = device.device_name || device.name || device.id || device.node_id || 'Unknown';
-              if (success) {
-                let state = data;
-                if (state && typeof state === 'object' && 'data' in state) {
-                  const innerData = (state as { data: unknown }).data;
-                  if (typeof innerData === 'boolean') {
-                    state = { sleep: innerData };
-                  } else {
-                    state = innerData;
-                  }
-                }
-                // biome-ignore lint/suspicious/noExplicitAny: Data from server is dynamic
-                const s = state as any;
-                const sleepVal = typeof state === 'boolean' ? state : s?.sleep;
-                const status = sleepVal === undefined ? 'Unknown' : sleepVal ? 'OFF' : 'ON';
-
-                console.log(chalk.green(`✓ ${displayName}: ${status}`));
-              } else {
-                console.error(chalk.red(`✗ ${displayName}: Failed to get status: ${message}`));
-              }
-              resolve();
-            });
-          });
-        }
+        await printPowerStatus(device, controller);
       }
     }
   );
 }
 
-function handleOn(deps: CommandDeps) {
+interface PowerActionConfig {
+  allowGet: boolean;
+  actionName: string;
+  verb: string;
+  single: (controller: LightController, nodeId: string, cb: CommandCallback) => void;
+  all: (controller: LightController, cb: CommandCallback) => Promise<void>;
+}
+
+function handlePowerAction(deps: CommandDeps, config: PowerActionConfig) {
   return async (deviceQuery: string | undefined, options: CommandOptions) => {
-    if (options.get) {
-      return getPowerStatus(deps, deviceQuery, options, 'get status');
+    if (config.allowGet && options.get) {
+      return getPowerStatus(deps, deviceQuery, options);
     }
     return runDeviceAction(
       {
         deps,
         options,
         deviceQuery,
-        actionName: 'turn on light',
-        onSuccess: (device: Device) =>
-          `✓ ${device.device_name || device.name || device.id || device.node_id || 'Unknown'} turned on`,
+        actionName: config.actionName,
+        onSuccess: (device: Device) => `✓ ${deviceDisplayName(device)} ${config.verb}`,
       },
       (device, controller) => {
-        return commandCallbackPromise((callback) => controller.turnLightOn(device.node_id as string, callback));
+        return commandCallbackPromise((callback) => config.single(controller, device.node_id as string, callback));
       },
       async (controller) => {
-        await controller.turnOnAllLights((success, message) => {
+        await config.all(controller, (success, message) => {
           if (!success) {
             process.exitCode = 1;
-            console.error(`✗ Failed to turn on light: ${message}`);
+            console.error(`✗ Failed to ${config.actionName}: ${message}`);
           }
         });
       }
     );
   };
-}
-
-function handleOff(deps: CommandDeps) {
-  return async (deviceQuery: string | undefined, options: CommandOptions) => {
-    if (options.get) {
-      return getPowerStatus(deps, deviceQuery, options, 'get status');
-    }
-    return runDeviceAction(
-      {
-        deps,
-        options,
-        deviceQuery,
-        actionName: 'turn off light',
-        onSuccess: (device: Device) =>
-          `✓ ${device.device_name || device.name || device.id || device.node_id || 'Unknown'} turned off`,
-      },
-      (device, controller) => {
-        return commandCallbackPromise((callback) => controller.turnLightOff(device.node_id as string, callback));
-      },
-      async (controller) => {
-        await controller.turnOffAllLights((success, message) => {
-          if (!success) {
-            process.exitCode = 1;
-            console.error(`✗ Failed to turn off light: ${message}`);
-          }
-        });
-      }
-    );
-  };
-}
-
-function handleToggle(deps: CommandDeps) {
-  return (deviceQuery: string | undefined, options: CommandOptions) =>
-    runDeviceAction(
-      {
-        deps,
-        options,
-        deviceQuery,
-        actionName: 'toggle light',
-        onSuccess: (device: Device) =>
-          `✓ ${device.device_name || device.name || device.id || device.node_id || 'Unknown'} toggled`,
-      },
-      (device, controller) => {
-        return commandCallbackPromise((callback) => controller.toggleLight(device.node_id as string, callback));
-      },
-      async (controller) => {
-        await controller.toggleAllLights((success, message) => {
-          if (!success) {
-            process.exitCode = 1;
-            console.error(`✗ Failed to toggle light: ${message}`);
-          }
-        });
-      }
-    );
 }
 
 export default registerPower;

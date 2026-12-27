@@ -63,7 +63,7 @@ export function measureRegion(rgb: Buffer, region: CameraRegion) {
   };
 }
 
-export function captureWebcam(label: string): string {
+export function captureWebcam(label: string, options: { skipCalibrationCheck?: boolean } = {}): string {
   if (!/^[a-zA-Z0-9_-]+$/.test(label)) throw new Error('Camera label must contain only letters, numbers, - or _');
   const directory = path.resolve('artifacts/webcam');
   mkdirSync(directory, { recursive: true });
@@ -98,11 +98,12 @@ export function captureWebcam(label: string): string {
   );
   chmodSync(output, 0o600);
   const rgb = imagePixels(output);
-  const calibration = existsSync(regionsFile)
-    ? z
-        .object({ cameraIndex: z.string(), regions: z.array(RegionSchema) })
-        .parse(JSON.parse(readFileSync(regionsFile, 'utf8')))
-    : undefined;
+  const calibration =
+    !options.skipCalibrationCheck && existsSync(regionsFile)
+      ? z
+          .object({ cameraIndex: z.string(), regions: z.array(RegionSchema) })
+          .parse(JSON.parse(readFileSync(regionsFile, 'utf8')))
+      : undefined;
   if (calibration && calibration.cameraIndex !== (process.env.AMARAN_CAMERA_INDEX ?? '0'))
     throw new Error('Camera calibration belongs to a different camera');
   const regions = (calibration?.regions ?? []).map((region) => measureRegion(rgb, region));

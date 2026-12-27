@@ -1,7 +1,5 @@
 import { decodeEffect, type EffectName } from './effects.js';
-import { numberInRange, packet } from './packets.js';
-
-export { numberInRange } from './packets.js';
+import { numberInRange, packet, telinkFieldReader, verifyTelinkChecksum } from './packets.js';
 
 export interface FixtureState {
   sleep: boolean;
@@ -44,14 +42,11 @@ export function hsiPacket(hue: number, saturation: number, intensity: number): B
 
 export function decodeState(data: Buffer): FixtureState | undefined {
   if (data.length !== 10) return undefined;
-  if ((data.subarray(1).reduce((sum, value) => sum + value, 0) & 255) !== data[0]) {
-    throw new Error('Invalid fixture state checksum');
-  }
+  verifyTelinkChecksum(data, 'Invalid fixture state checksum');
   const mode = data[9] & 127;
   if (mode === 7) return decodeEffect(data);
   if (mode !== 1 && mode !== 2) return undefined;
-  const bits = data.readBigUInt64LE() | (BigInt(data[8]) << 64n);
-  const field = (offset: bigint, mask: bigint) => Number((bits >> offset) & mask);
+  const field = telinkFieldReader(data);
   const state: FixtureState = {
     sleep: !(data[1] & 1),
     intensity: field(62n, 1023n),
@@ -122,8 +117,7 @@ export function fanPacket(mode: FanMode, rpm?: number): Buffer {
 
 export function decodeFan(data: Buffer): FanState | undefined {
   if (data.length !== 10 || (data[9] & 127) !== 9) return undefined;
-  if ((data.subarray(1).reduce((sum, value) => sum + value, 0) & 255) !== data[0])
-    throw new Error('Invalid fan status checksum');
+  verifyTelinkChecksum(data, 'Invalid fan status checksum');
   const bits = data.readBigUInt64LE();
   const flag = (bit: number) => Boolean((bits >> BigInt(bit)) & 1n);
   return {

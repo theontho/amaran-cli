@@ -88,9 +88,10 @@ pub fn parse_amaran_ports(lsof_output: &str) -> Vec<Candidate> {
 
 /// `probeWebSocket`: whether a WebSocket handshake succeeds within the timeout.
 pub async fn probe_websocket(url: &str) -> bool {
-    match tokio::time::timeout(PROBE_TIMEOUT, super::open_socket(url)).await {
+    let deadline = tokio::time::Instant::now() + PROBE_TIMEOUT;
+    match tokio::time::timeout_at(deadline, super::open_socket(url)).await {
         Ok(Ok(mut socket)) => {
-            let _ = socket.send(Message::Close(None)).await;
+            let _ = tokio::time::timeout_at(deadline, socket.send(Message::Close(None))).await;
             true
         }
         _ => false,
@@ -106,12 +107,12 @@ fn candidates_value(candidates: &[Candidate]) -> Value {
     )
 }
 
-/// Runs `lsof -i -P -n`, failing (like `exec`) on a non-zero exit status.
+/// Runs `lsof -i -P -n`, failing on a non-zero exit status.
 fn run_lsof() -> Result<String, String> {
     let output = std::process::Command::new("lsof")
         .args(["-i", "-P", "-n"])
         .output()
-        .map_err(|e| format!("Error: /bin/sh: lsof: {e}"))?;
+        .map_err(|e| format!("Error: lsof: {e}"))?;
     if !output.status.success() {
         return Err(format!(
             "Error: Command failed: lsof -i -P -n\n{}",
@@ -123,7 +124,11 @@ fn run_lsof() -> Result<String, String> {
 
 /// `discoverLocalWebSocket('127.0.0.1', debug)`.
 pub async fn discover_local_websocket(debug: bool) -> Option<DiscoveryResult> {
-    match run_lsof() {
+    let lsof = tokio::task::spawn_blocking(run_lsof)
+        .await
+        .map_err(|e| format!("Error: lsof task failed: {e}"))
+        .and_then(|res| res);
+    match lsof {
         Ok(stdout) => {
             let candidates = parse_amaran_ports(&stdout);
             if debug {
@@ -133,7 +138,12 @@ pub async fn discover_local_websocket(debug: bool) -> Option<DiscoveryResult> {
                 );
             }
             for candidate in candidates {
-                let url = format!("ws://127.0.0.1:{}", candidate.port);
+                let host = if candidate.iface == "::1" {
+                    "[::1]"
+                } else {
+                    candidate.iface
+                };
+                let url = format!("ws://{host}:{}", candidate.port);
                 if probe_websocket(&url).await {
                     return Some(DiscoveryResult {
                         url,

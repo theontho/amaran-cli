@@ -13,11 +13,8 @@ export interface Location {
 }
 
 export function getLocationFromIP(ip?: string): Location | null {
-  // If no IP provided, use public IP via external service or fallback to localhost
   // geoip-lite works best with public IPs
   if (!ip || ip === '127.0.0.1' || ip === '::1') {
-    // Try to get public IP via external service
-    // For now, fallback to null
     return null;
   }
   geoip ??= require('geoip-lite') as typeof geoipLite;

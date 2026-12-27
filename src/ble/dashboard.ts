@@ -117,7 +117,10 @@ export class DashboardStore {
   }
 
   updateSettings(value: unknown, fixtureKeys: string[]): DashboardSettings {
-    const next = DashboardSettingsSchema.parse({ ...this.settings, ...(value as object), version: 1 });
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw new Error('Expected a settings object');
+    }
+    const next = DashboardSettingsSchema.parse({ ...this.settings, ...value, version: 1 });
     const allowed = new Set(fixtureKeys);
     if (next.fixtureOrder.some((key) => !allowed.has(key))) throw new Error('Fixture order contains an unknown key');
     if (new Set(next.fixtureOrder).size !== next.fixtureOrder.length)

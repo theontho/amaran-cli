@@ -209,7 +209,7 @@ pub fn update_circadian_dashboard_settings(
     match deps.platform {
         Some(Platform::Systemd) => update_systemd(&update, &curve, deps),
         Some(Platform::Launchd) => update_launchd(&update, &curve, deps),
-        None => Ok(()),
+        Some(Platform::Unsupported) | None => Ok(()),
     }
 }
 

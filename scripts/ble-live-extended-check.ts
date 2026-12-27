@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { z } from 'zod';
 import { SavedStateSchema } from '../src/ble/library.js';
 import { FAN_MODES, type FixtureState, parseFanMode } from '../src/ble/telink.js';
-import { captureWebcam, imagePixels, RegionSchema, regionsFile } from './webcam.js';
+import { createDaemonRequest, DEFAULT_BLE_URL, writeArtifactJson } from './ble-script-utils.js';
+import { captureWebcam, imagePixels, measureRegion, RegionSchema, regionsFile } from './webcam.js';
 
-const base = process.env.AMARAN_BLE_URL ?? 'http://127.0.0.1:2708';
+const base = DEFAULT_BLE_URL;
 const run = Date.now();
 const results: unknown[] = [];
 const errors: string[] = [];
@@ -16,19 +17,7 @@ const calibration = z.object({ regions: z.array(RegionSchema) }).parse(JSON.pars
 const keys = ['desk', 'front', 'back'];
 let changed = false;
 
-async function request(route: string, body?: object, method = body ? 'POST' : 'GET'): Promise<unknown> {
-  const response = await fetch(`${base}${route}`, {
-    method,
-    ...(body ? { body: JSON.stringify(body), headers: { 'content-type': 'application/json' } } : {}),
-    signal: AbortSignal.timeout(60_000),
-  });
-  const data = z
-    .object({ ok: z.boolean(), result: z.unknown().optional(), error: z.string().optional() })
-    .parse(await response.json());
-  if (!response.ok || !data.ok) throw new Error(`${route}: ${data.error ?? response.status}`);
-  results.push({ route, body, result: data.result });
-  return data.result;
-}
+const request = createDaemonRequest(base, results);
 async function light(key: string, action: string, body?: object) {
   return SavedStateSchema.parse(await request(`/lights/${key}/${action}`, body));
 }
@@ -80,13 +69,7 @@ function pulsingVideo(key: string) {
     .sort()
     .map((name) => {
       const pixels = imagePixels(`artifacts/webcam/${name}`);
-      let sum = 0;
-      for (let y = region.y; y < region.y + region.height; y++)
-        for (let x = region.x; x < region.x + region.width; x++) {
-          const offset = (y * 1280 + x) * 3;
-          sum += mean([...pixels.subarray(offset, offset + 3)]);
-        }
-      return sum / (region.width * region.height);
+      return mean(measureRegion(pixels, region).rgb);
     });
   assert.ok(levels.length >= 20, 'Need enough camera samples to observe pulsing');
   const settled = levels.slice(6);
@@ -107,9 +90,7 @@ try {
     assert.notEqual(fan.mode, FAN_MODES.manual, 'Cannot infer an original manual RPM setpoint for restoration');
     fans[key] = fan.mode;
   }
-  writeFileSync(`artifacts/extended-${run}-initial.json`, JSON.stringify({ states: initial, fans }, null, 2), {
-    mode: 0o600,
-  });
+  writeArtifactJson(`artifacts/extended-${run}-initial.json`, { states: initial, fans });
   assert.ok(
     Object.values(initial).every((state) => state.mode === 'cct'),
     'Begin hardware checks with all three fixtures in steady CCT mode'
@@ -197,9 +178,7 @@ try {
       }
     }
   }
-  writeFileSync(`artifacts/extended-${run}-results.json`, JSON.stringify({ results, errors }, null, 2), {
-    mode: 0o600,
-  });
+  writeArtifactJson(`artifacts/extended-${run}-results.json`, { results, errors });
 }
 if (errors.length) throw new Error(errors.join('\n'));
 console.log(`Extended live checks passed; results saved to artifacts/extended-${run}-results.json`);

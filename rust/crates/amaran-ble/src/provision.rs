@@ -123,12 +123,15 @@ fn open_transport(
 async fn connect(transport: &MeshTransport, attempts: u32) -> Result<()> {
     let mut last = None;
     for attempt in 0..attempts {
+        transport.wake();
         match transport.connect().await {
             Ok(()) => return Ok(()),
             Err(error) => {
                 eprintln!("Mesh connect attempt {} failed: {error}", attempt + 1);
                 last = Some(error);
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                if attempt + 1 < attempts {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
             }
         }
     }
@@ -924,9 +927,6 @@ mod tests {
 
     #[async_trait]
     impl BlePeripheral for FakeLight {
-        fn id(&self) -> String {
-            "light".into()
-        }
         fn state(&self) -> PeripheralState {
             PeripheralState::Connected
         }
