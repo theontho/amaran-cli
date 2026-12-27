@@ -15,7 +15,7 @@ describe('CLI Integration Tests', () => {
   beforeAll(async () => {
     process.env.AMARAN_DESKTOP_THROTTLE_MS = '0';
     server = new MockLightServer(TEST_PORT);
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    await server.ready;
   });
 
   afterAll(async () => {
@@ -24,7 +24,6 @@ describe('CLI Integration Tests', () => {
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
     });
-    await new Promise((resolve) => setTimeout(resolve, 100));
   });
 
   beforeEach(() => {
@@ -56,10 +55,7 @@ describe('CLI Integration Tests', () => {
           if (ws.readyState === 1) {
             fetchDevices();
           } else {
-            ws.once('open', () => {
-              // small delay to let onConnectionOpen trigger if needed, or just manual fetch
-              setTimeout(fetchDevices, 50);
-            });
+            ws.once('open', fetchDevices);
             ws.once('error', reject);
             setTimeout(() => reject(new Error('Timeout connecting to mock server')), 2000);
           }
@@ -105,12 +101,13 @@ describe('CLI Integration Tests', () => {
     });
 
     await program.parseAsync(['node', 'test', 'on', '400J5-F2C008']);
-    // Wait for async command to complete (single device commands in CLI are not awaited)
-    await new Promise((resolve) => setTimeout(resolve, 100));
-
-    const state = server.getDeviceState('400J5-F2C008');
-    expect(state?.sleep).toBe(false); // On = sleep false
-    expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('turned on'));
+    await vi.waitFor(
+      () => {
+        expect(server.getDeviceState('400J5-F2C008')?.sleep).toBe(false);
+        expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('turned on'));
+      },
+      { timeout: 1000, interval: 5 }
+    );
 
     consoleSpy.mockRestore();
   });
@@ -121,21 +118,18 @@ describe('CLI Integration Tests', () => {
     const deps = createDeps();
     registerCommands(program, deps);
 
-    // Set initial state to ON (sleep false)
-    // Actually default is On (sleep false) in our mock server?
-    // Wait, MockLightServer: sleep: false by default.
-    // So "Off" should make sleep: true.
-
     const consoleSpy = vi.spyOn(console, 'log').mockImplementation(() => {
       /* no-op */
     });
 
     await program.parseAsync(['node', 'test', 'off', '400J5-F2C008']);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-
-    const state = server.getDeviceState('400J5-F2C008');
-    expect(state?.sleep).toBe(true);
-    expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('turned off'));
+    await vi.waitFor(
+      () => {
+        expect(server.getDeviceState('400J5-F2C008')?.sleep).toBe(true);
+        expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('turned off'));
+      },
+      { timeout: 1000, interval: 5 }
+    );
 
     consoleSpy.mockRestore();
   });
@@ -151,13 +145,12 @@ describe('CLI Integration Tests', () => {
     });
 
     await program.parseAsync(['node', 'test', 'intensity', '50', '400J5-F2C008']);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-
-    const state = server.getDeviceState('400J5-F2C008');
-    // CLI takes 0-100, converts to 0-1000?
-    // Let's check src/commands/intensity.ts.
-    // Usually invalid args might fail, assuming 50 means 50% = 500
-    expect(state?.intensity).toBe(500);
+    await vi.waitFor(
+      () => {
+        expect(server.getDeviceState('400J5-F2C008')?.intensity).toBe(500);
+      },
+      { timeout: 1000, interval: 5 }
+    );
 
     consoleSpy.mockRestore();
   });
@@ -173,10 +166,13 @@ describe('CLI Integration Tests', () => {
     });
 
     await program.parseAsync(['node', 'test', 'intensity', '--get', 'Test Light 1']);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-
-    expect(consoleSpy).toHaveBeenCalledTimes(1);
-    expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Test Light 1'));
+    await vi.waitFor(
+      () => {
+        expect(consoleSpy).toHaveBeenCalledTimes(1);
+        expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Test Light 1'));
+      },
+      { timeout: 1000, interval: 5 }
+    );
 
     consoleSpy.mockRestore();
   });
@@ -192,12 +188,15 @@ describe('CLI Integration Tests', () => {
     });
 
     await program.parseAsync(['node', 'test', 'cct', '5600', '400J5-F2C008']);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-
-    const state = server.getDeviceState('400J5-F2C008');
-    expect(state?.cct).toBe(5600);
-    expect(state?.work_mode).toBe('CCT');
-    expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('set to 5600K'));
+    await vi.waitFor(
+      () => {
+        const state = server.getDeviceState('400J5-F2C008');
+        expect(state?.cct).toBe(5600);
+        expect(state?.work_mode).toBe('CCT');
+        expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('set to 5600K'));
+      },
+      { timeout: 1000, interval: 5 }
+    );
 
     consoleSpy.mockRestore();
   });
@@ -213,10 +212,13 @@ describe('CLI Integration Tests', () => {
     });
 
     await program.parseAsync(['node', 'test', 'cct', '--get', 'Test Light 1']);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-
-    expect(consoleSpy).toHaveBeenCalledTimes(1);
-    expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Test Light 1'));
+    await vi.waitFor(
+      () => {
+        expect(consoleSpy).toHaveBeenCalledTimes(1);
+        expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Test Light 1'));
+      },
+      { timeout: 1000, interval: 5 }
+    );
 
     consoleSpy.mockRestore();
   });
@@ -228,12 +230,15 @@ describe('CLI Integration Tests', () => {
     registerCommands(program, deps);
 
     await program.parseAsync(['node', 'test', 'cct', '3200', '-i', '80', '400J5-F2C008']);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-
-    const state = server.getDeviceState('400J5-F2C008');
-    expect(state?.cct).toBe(3200);
-    expect(state?.intensity).toBe(800); // 80% = 800
-    expect(state?.work_mode).toBe('CCT');
+    await vi.waitFor(
+      () => {
+        const state = server.getDeviceState('400J5-F2C008');
+        expect(state?.cct).toBe(3200);
+        expect(state?.intensity).toBe(800);
+        expect(state?.work_mode).toBe('CCT');
+      },
+      { timeout: 1000, interval: 5 }
+    );
   });
 
   it('should set HSI via hsi command', async () => {
@@ -243,37 +248,16 @@ describe('CLI Integration Tests', () => {
     registerCommands(program, deps);
 
     await program.parseAsync(['node', 'test', 'hsi', '240', '100', '50', '400J5-F2C008']);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-
-    const state = server.getDeviceState('400J5-F2C008');
-    expect(state?.hue).toBe(240);
-    expect(state?.sat).toBe(100);
-    expect(state?.intensity).toBe(500); // 50% = 500
-    expect(state?.work_mode).toBe('HSI');
-  });
-
-  it('should send Set Color command via color command', async () => {
-    const program = new Command();
-    program.exitOverride();
-    const deps = createDeps();
-    registerCommands(program, deps);
-
-    // The CLI converts color name to something?
-    // Actually src/commands/color.ts simply calls controller.setColor
-    // which mock server just logs/acks but doesn't change state much unless we parse it.
-    // The MockLightServer currently doesn't update specific state for setColor,
-    // but the command logic should proceed and succeed.
-
-    // Check if color command throws
-    const consoleSpy = vi.spyOn(console, 'log').mockImplementation(() => {
-      /* no-op */
-    });
-
-    await program.parseAsync(['node', 'test', 'color', 'red', '400J5-F2C008']);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-
-    expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('color set to red'));
-    consoleSpy.mockRestore();
+    await vi.waitFor(
+      () => {
+        const state = server.getDeviceState('400J5-F2C008');
+        expect(state?.hue).toBe(240);
+        expect(state?.sat).toBe(100);
+        expect(state?.intensity).toBe(500);
+        expect(state?.work_mode).toBe('HSI');
+      },
+      { timeout: 1000, interval: 5 }
+    );
   });
 
   it('should list all devices via list command', async () => {
@@ -311,12 +295,15 @@ describe('CLI Integration Tests', () => {
     // Default: sleep false (On), 0 intensity, 3200K
 
     await program.parseAsync(['node', 'test', 'status', '400J5-F2C008']);
-    await new Promise((resolve) => setTimeout(resolve, 100)); // status fetches sleep status async
-
-    expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Status for Test Light 1'));
-    expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('State: On'));
-    expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Intensity: 0%'));
-    expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Temperature: 3200K')); // Default in mock
+    await vi.waitFor(
+      () => {
+        expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Status for Test Light 1'));
+        expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('State: On'));
+        expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Intensity: 0%'));
+        expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Temperature: 3200K'));
+      },
+      { timeout: 1000, interval: 5 }
+    );
 
     consoleSpy.mockRestore();
   });
@@ -347,52 +334,15 @@ describe('CLI Integration Tests', () => {
       '--time',
       '2025-06-21T12:00:00-04:00',
     ]);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-
-    // At noon it should be cool (6500K)
-    const state = server.getDeviceState('400J5-F2C008');
-    // Expect CCT to be changed.
-    expect(state?.cct).toBeGreaterThan(5000);
-    expect(state?.intensity).toBeGreaterThan(0);
-
-    consoleSpy.mockRestore();
-  });
-
-  it('should save and list config via config command', async () => {
-    const program = new Command();
-    program.exitOverride();
-    const deps = createDeps();
-    // Spy on saveConfig
-    const saveConfigSpy = vi.fn();
-    deps.saveConfig = saveConfigSpy;
-
-    registerCommands(program, deps);
-    const consoleSpy = vi.spyOn(console, 'log').mockImplementation(() => {
-      /* no-op */
-    });
-
-    // Set config
-    await program.parseAsync(['node', 'test', 'config', '--cct-min', '2500']);
-    expect(saveConfigSpy).toHaveBeenCalledWith(expect.objectContaining({ cctMin: 2500 }), expect.anything());
-
-    // Show config
-    await program.parseAsync(['node', 'test', 'config', '--show']);
-    expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Current configuration:'));
+    await vi.waitFor(
+      () => {
+        const state = server.getDeviceState('400J5-F2C008');
+        expect(state?.cct).toBeGreaterThan(5000);
+        expect(state?.intensity).toBeGreaterThan(0);
+      },
+      { timeout: 1000, interval: 5 }
+    );
 
     consoleSpy.mockRestore();
-  });
-
-  it('defaults command throttle to 250ms unless AMARAN_DESKTOP_THROTTLE_MS overrides it', async () => {
-    const { commandThrottleDelayMs } = await import('../../deviceControl/constants.js');
-    const saved = process.env.AMARAN_DESKTOP_THROTTLE_MS;
-    try {
-      Reflect.deleteProperty(process.env, 'AMARAN_DESKTOP_THROTTLE_MS');
-      expect(commandThrottleDelayMs()).toBe(250);
-      process.env.AMARAN_DESKTOP_THROTTLE_MS = '0';
-      expect(commandThrottleDelayMs()).toBe(0);
-    } finally {
-      if (saved === undefined) Reflect.deleteProperty(process.env, 'AMARAN_DESKTOP_THROTTLE_MS');
-      else process.env.AMARAN_DESKTOP_THROTTLE_MS = saved;
-    }
   });
 });

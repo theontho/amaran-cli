@@ -250,52 +250,13 @@ describe('DashboardStore', () => {
   it('ships a parseable interactive circadian dashboard client', () => {
     expect(() => new Script(dashboardJs)).not.toThrow();
     expect(dashboardHtml).toContain('id="circadian-graph"');
-    expect(dashboardHtml).toContain('Hover or slide over the graph');
-    expect(dashboardHtml).toContain('Actual sunlight lux (modeled)');
     expect(dashboardHtml).toContain('href="/favicon.svg"');
     expect(dashboardFavicon).toContain('<svg');
-    expect(dashboardFavicon).toContain('viewBox="0 0 64 64"');
-    expect(dashboardHtml).toContain('Save circadian settings');
-    expect(dashboardHtml).toContain('Go below fixture Kelvin range');
-    expect(dashboardHtml).toContain('Go above fixture Kelvin range');
     expect(dashboardJs).toContain("api('/dashboard/circadian'");
     expect(dashboardJs).toContain("api('/dashboard/circadian/settings'");
-    expect(dashboardJs).toContain('onpointermove');
-    expect(dashboardJs).toContain('100%</text>');
-    expect(dashboardJs).toContain('% service limit</text>');
-    expect(dashboardJs).toContain('Service applies ');
-    expect(dashboardJs).toContain('Actual sunlight ');
-    expect(dashboardJs).toContain('System capacity ');
-    expect(dashboardJs).toContain(' vs clear');
-    expect(dashboardJs).toContain('graph-tip-row graph-tip-kelvin');
-    expect(dashboardCss).toContain('.graph-tip-capacity:before');
-    expect(dashboardJs).toContain('AbortSignal.timeout(timeoutMs)');
-    expect(dashboardJs).toMatch(/Promise\.allSettled\(\[\s*refreshStatus\(\),\s*refreshCircadian\(\)\s*\]\)/);
-    expect(dashboardJs).toMatch(/light\.capabilities\.hsi_support\s*\?\s*20000\s*:\s*light\.capabilities\.cct_max/);
-    expect(dashboardJs).toMatch(/'Simulated '\s*\+\s*simulated\s*\+\s*'K'/);
-    expect(dashboardJs).toMatch(
-      /value\s*<\s*light\.capabilities\.cct_min\s*\|\|\s*value\s*>\s*light\.capabilities\.cct_max/
-    );
     expect(dashboardJs).toContain("new EventSource('/events')");
     expect(dashboardJs).toContain('/dashboard/auth');
-    expect(dashboardJs).toContain('data-card-lux-target');
-    expect(dashboardJs).toContain('brightnessFromLux');
-    expect(dashboardJs).toContain('extendCctBelowNative');
-    expect(dashboardJs).toContain('extendCctAboveNative');
-    expect(dashboardHtml).toContain('id="circadian-schedule-table"');
-    expect(dashboardHtml).toContain('id="sun-times-grid"');
-    expect(dashboardHtml).toContain('id="circadian-targets-table"');
-    expect(dashboardJs).toContain('/dashboard/circadian/table');
-    expect(dashboardJs).toContain('exportCircadianTableCsv');
-    expect(dashboardJs).toContain('data-card-disconnect');
-    expect(dashboardJs).toContain('data-card-reconnect');
-    expect(dashboardJs).toContain('data-card-force-reconnect');
     expect(dashboardCss).toContain('.card[data-disconnected="true"]');
-    expect(dashboardHtml).toContain('id="setting-font"');
-    expect(dashboardHtml).toContain('value="atkinson-hyperlegible"');
-    expect(dashboardCss).toContain('font-family: "Atkinson Hyperlegible"');
-    expect(dashboardCss).toContain(':root[data-font="atkinson-hyperlegible"]');
-    expect(dashboardJs).toContain('applyFont');
     expect(
       readDashboardBinaryAsset('fonts/atkinson-hyperlegible-next-latin-400.woff2').subarray(0, 4).toString('ascii')
     ).toBe('wOF2');

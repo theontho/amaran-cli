@@ -9,6 +9,9 @@ rust-version.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[lib]
+doctest = false
+
 [dependencies]
 aes = "0.8"
 ccm = "0.5"

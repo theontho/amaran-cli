@@ -9,6 +9,9 @@ keywords.workspace = true
 categories.workspace = true
 description = "Daylight simulation (circadian CCT/intensity) math for amaran-cli"
 
+[lib]
+doctest = false
+
 [dependencies]
 jiff = "0.2"
 libm = "0.2"

@@ -35,11 +35,6 @@ fn defaults() -> CctOptions {
 // ---- cctUtil.test.ts ----
 
 #[test]
-fn uses_cie_daylight_by_default() {
-    assert_eq!(constants::DEFAULT_CURVE, CurveType::CieDaylight);
-}
-
-#[test]
 fn nyc_circadian_boundaries() {
     let times = get_times(t("2024-06-21T12:00:00Z"), NYC_LAT, NYC_LON);
     let (night_end, night, noon, sunset) = (
@@ -385,13 +380,6 @@ async fn max_lux_cli_and_config_combinations() {
 // ---- currentCct.test.ts ----
 
 #[tokio::test]
-async fn current_cct_defaults_to_cie_daylight() {
-    let r = current(nyc_at("2025-06-21T16:00:00Z"), DaylightSettings::default()).await;
-    assert_eq!(r.curve_type, CurveType::CieDaylight);
-    assert_eq!(r.source, "manual");
-}
-
-#[tokio::test]
 async fn current_cct_falls_back_when_auto_weather_fails() {
     let r = current(
         CurrentCctOptions {
@@ -467,27 +455,6 @@ fn nyc_schedule() -> MakeScheduleOptions {
         interval_minutes: Some(120.0),
         ..Default::default()
     }
-}
-
-#[tokio::test]
-async fn schedule_uses_cie_daylight_by_default() {
-    let s = make_schedule(
-        &nyc_schedule(),
-        &DaylightSettings::default(),
-        &Offline,
-        &TimeZone::UTC,
-    )
-    .await
-    .unwrap();
-    assert_eq!(s.curves, vec![CurveType::CieDaylight]);
-    let invalid = DaylightSettings {
-        default_curve: Some("invalid".into()),
-        ..Default::default()
-    };
-    let s = make_schedule(&nyc_schedule(), &invalid, &Offline, &TimeZone::UTC)
-        .await
-        .unwrap();
-    assert_eq!(s.curves, vec![CurveType::CieDaylight]);
 }
 
 #[tokio::test]

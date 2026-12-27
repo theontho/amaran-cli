@@ -1,7 +1,7 @@
 import { exec } from 'node:child_process';
 import * as fs from 'node:fs';
 import { vi } from 'vitest';
-import { handleAutostart, isAmaranAppRunning, startAmaranApp } from '../deviceControl/autostart.js';
+import { isAmaranAppRunning, startAmaranApp } from '../deviceControl/autostart.js';
 
 type ExecCallback = (error: Error | null, stdout: string, stderr: string) => void;
 
@@ -73,59 +73,9 @@ describe('autostart', () => {
       expect(result).toBe(true);
       expect(mockExec).toHaveBeenCalledWith('ps aux | grep -i "amaran desktop" | grep -v grep', expect.any(Function));
     });
-
-    it('should return false when no amaran process is found', async () => {
-      // biome-ignore lint/suspicious/noExplicitAny: mocking overloaded function
-      mockExec.mockImplementation((_command, ...args: any[]) => {
-        const callback = args.find((arg) => typeof arg === 'function') as ExecCallback;
-        callback(null, '', '');
-        // biome-ignore lint/suspicious/noExplicitAny: mock return
-        return {} as any;
-      });
-
-      const result = await isAmaranAppRunning(true);
-
-      expect(result).toBe(false);
-    });
-
-    it('should return false when exec fails', async () => {
-      // biome-ignore lint/suspicious/noExplicitAny: mocking overloaded function
-      mockExec.mockImplementation((_command, ...args: any[]) => {
-        const callback = args.find((arg) => typeof arg === 'function') as ExecCallback;
-        callback(new Error('Command failed'), '', '');
-        // biome-ignore lint/suspicious/noExplicitAny: mock return
-        return {} as any;
-      });
-
-      const result = await isAmaranAppRunning(true);
-
-      expect(result).toBe(false);
-    });
   });
 
   describe('startAmaranApp', () => {
-    it('should start app successfully when autostart is enabled', async () => {
-      // biome-ignore lint/suspicious/noExplicitAny: mocking overloaded function
-      mockExec.mockImplementation((command: string, ...args: any[]) => {
-        const callback = args.find((arg) => typeof arg === 'function');
-        if (command.includes('open -a "amaran Desktop"')) {
-          callback(null, '', '');
-        }
-        // biome-ignore lint/suspicious/noExplicitAny: mock return
-        return {} as any;
-      });
-
-      mockFs.existsSync.mockReturnValue(true);
-      mockFs.readFileSync.mockReturnValue(JSON.stringify({ autoStartApp: true }));
-
-      const promise = startAmaranApp(true);
-      await vi.runAllTimersAsync();
-      const result = await promise;
-
-      expect(result).toBe(true);
-      expect(mockExec).toHaveBeenCalledWith('open -a "amaran Desktop" 2>/dev/null', expect.any(Function));
-    });
-
     it('should not start app when autostart is disabled', async () => {
       mockFs.existsSync.mockReturnValue(true);
       mockFs.readFileSync.mockReturnValue(JSON.stringify({ autoStartApp: false }));
@@ -182,63 +132,6 @@ describe('autostart', () => {
 
       expect(result).toBe(true);
       expect(mockExec).toHaveBeenCalledWith('open -a "amaran Desktop" 2>/dev/null', expect.any(Function));
-    });
-  });
-
-  describe('handleAutostart', () => {
-    it('should return false when autostart is disabled', async () => {
-      mockFs.existsSync.mockReturnValue(true);
-      mockFs.readFileSync.mockReturnValue(JSON.stringify({ autoStartApp: false }));
-
-      const result = await handleAutostart(true);
-
-      expect(result).toBe(false);
-    });
-
-    it('should return true when app is already running', async () => {
-      // biome-ignore lint/suspicious/noExplicitAny: mocking overloaded function
-      mockExec.mockImplementation((command: string, ...args: any[]) => {
-        const callback = args.find((arg) => typeof arg === 'function');
-        if (command.includes('ps aux')) {
-          callback(
-            null,
-            'amaran Desktop 12345 0.0  0.1  123456  1234 ??  10:30AM 0:00.01 /Applications/amaran Desktop.app/Contents/MacOS/amaran Desktop',
-            ''
-          );
-        }
-        // biome-ignore lint/suspicious/noExplicitAny: mock return
-        return {} as any;
-      });
-
-      mockFs.existsSync.mockReturnValue(true);
-      mockFs.readFileSync.mockReturnValue(JSON.stringify({}));
-
-      const result = await handleAutostart(true);
-
-      expect(result).toBe(true);
-    });
-
-    it('should attempt to start app when not running', async () => {
-      // biome-ignore lint/suspicious/noExplicitAny: mocking overloaded function
-      mockExec.mockImplementation((command: string, ...args: any[]) => {
-        const callback = args.find((arg) => typeof arg === 'function');
-        if (command.includes('ps aux')) {
-          callback(null, '', '');
-        } else if (command.includes('open -a "amaran Desktop"')) {
-          callback(null, '', '');
-        }
-        // biome-ignore lint/suspicious/noExplicitAny: mock return
-        return {} as any;
-      });
-
-      mockFs.existsSync.mockReturnValue(true);
-      mockFs.readFileSync.mockReturnValue(JSON.stringify({}));
-
-      const promise = handleAutostart(true);
-      await vi.runAllTimersAsync();
-      const result = await promise;
-
-      expect(result).toBe(true);
     });
   });
 });

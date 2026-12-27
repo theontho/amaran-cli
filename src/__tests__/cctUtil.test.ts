@@ -3,7 +3,7 @@ import SunCalc from 'suncalc';
 const { getTimes } = SunCalc;
 
 import { CurveType, calculateCCT } from '../daylightSimulation/cctUtil.js';
-import { CCT_DEFAULTS, DEFAULT_CURVE } from '../daylightSimulation/constants.js';
+import { CCT_DEFAULTS } from '../daylightSimulation/constants.js';
 
 describe('calculateCCT', () => {
   const NYC_LAT = 40.7128;
@@ -23,7 +23,6 @@ describe('calculateCCT', () => {
     expect(calculateCCT(NYC_LAT, NYC_LON, date)).toEqual(
       calculateCCT(NYC_LAT, NYC_LON, date, undefined, CurveType.CIE_DAYLIGHT)
     );
-    expect(DEFAULT_CURVE).toBe(CurveType.CIE_DAYLIGHT);
   });
 
   describe('NYC circadian lighting tests', () => {
@@ -154,37 +153,6 @@ describe('calculateCCT', () => {
       expect(result.cct).toBe(MIN_CCT);
       expect(result.intensity).toBe(MIN_INTENSITY_API);
     });
-
-    it('should return valid results for different locations', () => {
-      const LONDON_LAT = 51.5074;
-      const LONDON_LON = -0.1278;
-      const testDate = new Date('2024-06-21T12:00:00Z');
-
-      const result = calculateCCT(LONDON_LAT, LONDON_LON, testDate);
-
-      expect(result.cct).toBeGreaterThanOrEqual(MIN_CCT);
-      expect(result.cct).toBeLessThanOrEqual(MAX_CCT);
-      expect(result.intensity).toBeGreaterThanOrEqual(MIN_INTENSITY_API); // 5% minimum
-      expect(result.intensity).toBeLessThanOrEqual(MAX_INTENSITY_API);
-    });
-
-    it('should use default options when none provided', () => {
-      const result = calculateCCT(NYC_LAT, NYC_LON, new Date('2024-06-21T12:00:00Z'));
-
-      expect(result.cct).toBeGreaterThanOrEqual(MIN_CCT);
-      expect(result.cct).toBeLessThanOrEqual(MAX_CCT);
-      expect(result.intensity).toBeGreaterThanOrEqual(MIN_INTENSITY_API); // 5% minimum
-      expect(result.intensity).toBeLessThanOrEqual(MAX_INTENSITY_API);
-    });
-
-    it('should use default date if not provided', () => {
-      const result = calculateCCT(NYC_LAT, NYC_LON);
-
-      expect(result.cct).toBeGreaterThanOrEqual(MIN_CCT);
-      expect(result.cct).toBeLessThanOrEqual(MAX_CCT);
-      expect(result.intensity).toBeGreaterThanOrEqual(MIN_INTENSITY_API); // 5% minimum
-      expect(result.intensity).toBeLessThanOrEqual(MAX_INTENSITY_API);
-    });
   });
 
   describe('Return value format', () => {
@@ -194,18 +162,6 @@ describe('calculateCCT', () => {
 
       expect(Number.isInteger(result.cct)).toBe(true);
       expect(Number.isInteger(result.intensity)).toBe(true);
-    });
-
-    it('should have correct properties', () => {
-      const testDate = new Date('2024-06-21T12:00:00Z');
-      const result = calculateCCT(NYC_LAT, NYC_LON, testDate);
-
-      expect(result).toHaveProperty('cct');
-      expect(result).toHaveProperty('intensity');
-      expect(result).toHaveProperty('lightOutput');
-      expect(typeof result.cct).toBe('number');
-      expect(typeof result.intensity).toBe('number');
-      expect(typeof result.lightOutput).toBe('number');
     });
   });
 

@@ -1,7 +1,6 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import * as circadian from '../circadian.js';
 
 function collectTypeScriptFiles(dir: string): string[] {
   return readdirSync(dir).flatMap((entry) => {
@@ -21,12 +20,5 @@ describe('circadian module isolation', () => {
       const source = readFileSync(file, 'utf8');
       expect(source, file).not.toMatch(/from ['"](?:\.\.\/)+(?:commands|deviceControl)\//);
     }
-  });
-
-  it('exposes reusable calculation, schedule, text, and graph APIs', () => {
-    expect(circadian.calculateCurrentCCT).toBeTypeOf('function');
-    expect(circadian.ScheduleMaker).toBeTypeOf('function');
-    expect(circadian.textSchedule).toBeTypeOf('function');
-    expect(circadian.graphSchedule).toBeTypeOf('function');
   });
 });

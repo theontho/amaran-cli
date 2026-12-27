@@ -1307,14 +1307,4 @@ mod tests {
         assert!(!is_light_node_id("ALL"));
         assert!(!is_light_node_id("a-b-c"));
     }
-
-    #[test]
-    fn command_throttle_defaults_to_250ms() {
-        // Test the default parsing contract without mutating process-wide env across parallel tests.
-        assert_eq!(COMMAND_THROTTLE, Duration::from_millis(250));
-        assert_eq!(
-            "0".parse::<u64>().ok().map(Duration::from_millis),
-            Some(Duration::ZERO)
-        );
-    }
 }

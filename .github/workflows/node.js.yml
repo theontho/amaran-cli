@@ -53,13 +53,21 @@ jobs:
       with:
         node-version: ${{ matrix.node-version }}
         cache: 'npm'
-    - run: npm ci
+    - name: Cache node_modules
+      id: cache-node-modules
+      uses: actions/cache@v4
+      with:
+        path: node_modules
+        key: node-modules-${{ runner.os }}-${{ matrix.node-version }}-${{ hashFiles('package-lock.json') }}
+    - name: Install dependencies
+      if: steps.cache-node-modules.outputs.cache-hit != 'true'
+      run: npm ci --no-audit --no-fund
     - name: Run Biome check (Linting & Formatting)
       if: matrix.node-version == '22.x'
       run: npm run check
     - name: Run ESLint (Deprecations)
       if: matrix.node-version == '22.x'
-      run: npm run lint:deprecations
+      run: npm run lint:deprecations:fast
     - run: npm run build --if-present
     - name: Smoke test built CLI
       run: |

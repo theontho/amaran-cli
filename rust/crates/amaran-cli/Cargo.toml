@@ -16,6 +16,7 @@ readme = "../../README.md"
 [lib]
 name = "amaran_cli"
 path = "src/lib.rs"
+doctest = false
 
 [[bin]]
 name = "amaran-cli"

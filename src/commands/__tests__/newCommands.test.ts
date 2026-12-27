@@ -13,14 +13,13 @@ describe('New CLI Commands Integration Tests', () => {
 
   beforeAll(async () => {
     server = new MockLightServer(TEST_PORT);
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    await server.ready;
   });
 
   afterAll(async () => {
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
     });
-    await new Promise((resolve) => setTimeout(resolve, 100));
   });
 
   beforeEach(() => {
@@ -44,9 +43,7 @@ describe('New CLI Commands Integration Tests', () => {
           if (ws.readyState === 1) {
             fetchDevices();
           } else {
-            ws.once('open', () => {
-              setTimeout(fetchDevices, 50);
-            });
+            ws.once('open', fetchDevices);
             ws.once('error', reject);
             setTimeout(() => reject(new Error('Timeout connecting')), 2000);
           }
@@ -86,10 +83,12 @@ describe('New CLI Commands Integration Tests', () => {
     });
 
     await program.parseAsync(['node', 'test', 'scene', 'list']);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-
-    // Mock server returns empty list by default, so "No scenes found"
-    expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('No scenes found'));
+    await vi.waitFor(
+      () => {
+        expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('No scenes found'));
+      },
+      { timeout: 1000, interval: 5 }
+    );
     consoleSpy.mockRestore();
   });
 
@@ -104,9 +103,12 @@ describe('New CLI Commands Integration Tests', () => {
     });
 
     await program.parseAsync(['node', 'test', 'scene', 'save', 'MyScene']);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-
-    expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Scene "MyScene" saved successfully'));
+    await vi.waitFor(
+      () => {
+        expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Scene "MyScene" saved successfully'));
+      },
+      { timeout: 1000, interval: 5 }
+    );
     consoleSpy.mockRestore();
   });
 
@@ -121,9 +123,12 @@ describe('New CLI Commands Integration Tests', () => {
     });
 
     await program.parseAsync(['node', 'test', 'scene', 'recall', 'scene-123']);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-
-    expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Scene scene-123 recalled successfully'));
+    await vi.waitFor(
+      () => {
+        expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Scene scene-123 recalled successfully'));
+      },
+      { timeout: 1000, interval: 5 }
+    );
     consoleSpy.mockRestore();
   });
 
@@ -138,9 +143,12 @@ describe('New CLI Commands Integration Tests', () => {
     });
 
     await program.parseAsync(['node', 'test', 'group', 'create', 'A']);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-
-    expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Group "A" created successfully'));
+    await vi.waitFor(
+      () => {
+        expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Group "A" created successfully'));
+      },
+      { timeout: 1000, interval: 5 }
+    );
     consoleSpy.mockRestore();
   });
 
@@ -154,14 +162,14 @@ describe('New CLI Commands Integration Tests', () => {
       /* no-op */
     });
 
-    await program.parseAsync(['node', 'test', 'fan', 'mode', '400J5-F2C008', '1']); // Mode 1
-    await new Promise((resolve) => setTimeout(resolve, 100));
-
-    expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Fan mode set to 1'));
-
-    // Verify state in mock server
-    const state = server.getDeviceState('400J5-F2C008');
-    expect(state?.fan_mode).toBe(1); // Args are typically strings via CLI, mock handles appropriately
+    await program.parseAsync(['node', 'test', 'fan', 'mode', '400J5-F2C008', '1']);
+    await vi.waitFor(
+      () => {
+        expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Fan mode set to 1'));
+        expect(server.getDeviceState('400J5-F2C008')?.fan_mode).toBe(1);
+      },
+      { timeout: 1000, interval: 5 }
+    );
 
     consoleSpy.mockRestore();
   });
@@ -177,13 +185,15 @@ describe('New CLI Commands Integration Tests', () => {
     });
 
     await program.parseAsync(['node', 'test', 'effect', 'set', '400J5-F2C008', 'fire']);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-
-    expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Effect fire set'));
-
-    const state = server.getDeviceState('400J5-F2C008');
-    expect(state?.work_mode).toBe('EFFECT');
-    expect(state?.effect_type).toBe('fire');
+    await vi.waitFor(
+      () => {
+        expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Effect fire set'));
+        const state = server.getDeviceState('400J5-F2C008');
+        expect(state?.work_mode).toBe('EFFECT');
+        expect(state?.effect_type).toBe('fire');
+      },
+      { timeout: 1000, interval: 5 }
+    );
 
     consoleSpy.mockRestore();
   });
@@ -199,11 +209,14 @@ describe('New CLI Commands Integration Tests', () => {
     });
 
     await program.parseAsync(['node', 'test', 'desktop', 'firmware', 'update', '400J5-F2C008']);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-
-    expect(consoleSpy).toHaveBeenCalledWith(
-      expect.stringContaining('Firmware update started through Amaran Desktop:'),
-      expect.anything()
+    await vi.waitFor(
+      () => {
+        expect(consoleSpy).toHaveBeenCalledWith(
+          expect.stringContaining('Firmware update started through Amaran Desktop:'),
+          expect.anything()
+        );
+      },
+      { timeout: 1000, interval: 5 }
     );
 
     consoleSpy.mockRestore();
@@ -220,9 +233,12 @@ describe('New CLI Commands Integration Tests', () => {
     });
 
     await program.parseAsync(['node', 'test', 'quickshot', 'set', 'qs-999']);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-
-    expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Quickshot qs-999 applied'));
+    await vi.waitFor(
+      () => {
+        expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Quickshot qs-999 applied'));
+      },
+      { timeout: 1000, interval: 5 }
+    );
     consoleSpy.mockRestore();
   });
 
@@ -237,9 +253,12 @@ describe('New CLI Commands Integration Tests', () => {
     });
 
     await program.parseAsync(['node', 'test', 'preset', 'recall', '400J5-F2C008', 'p1']);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-
-    expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Preset p1 recalled'));
+    await vi.waitFor(
+      () => {
+        expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Preset p1 recalled'));
+      },
+      { timeout: 1000, interval: 5 }
+    );
     consoleSpy.mockRestore();
   });
 });
