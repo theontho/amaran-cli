@@ -3,7 +3,7 @@
 //! Talks to the daemon over loopback HTTP (`/health`, `/dashboard/status`, `/lights/:key/*`),
 //! so it automatically inherits verified BLE readback, circadian overrides and cooling safety.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,18 +11,21 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use rumqttc::{AsyncClient, Event, Incoming, LastWill, MqttOptions, QoS, Transport};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, Notify, Semaphore, mpsc, watch};
+use tokio::sync::{Mutex, Notify, Semaphore, watch};
 use tokio::time::Instant;
 
-use crate::ble_http::{BleHttp, DEFAULT_BLE_URL, SseConnectError};
+use crate::ble_http::{BatchPostError, BleHttp, DEFAULT_BLE_URL, SseConnectError};
 
 const SSE_RECONNECT_BASE: Duration = Duration::from_millis(500);
 const SSE_RECONNECT_MAX: Duration = Duration::from_secs(5);
 const SSE_INITIAL_RECONCILE_GRACE: Duration = Duration::from_millis(150);
 const SSE_MAX_LINE_BYTES: usize = 1_048_576;
 const SSE_MAX_DATA_LINES: usize = 1024;
-const MQTT_MAX_CONCURRENT_COMMANDS: usize = 12;
+const MQTT_MAX_CONCURRENT_COMMANDS: usize = 6;
 const MQTT_MAX_PENDING_PER_LIGHT: usize = 8;
+const MQTT_BATCH_WINDOW: Duration = Duration::from_millis(18);
+const MQTT_MAX_BATCH_TARGETS: usize = 64;
+const SELF_CHANGED_GRACE: Duration = Duration::from_millis(250);
 
 /// Parsed Server-Sent Event frame from `/events`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -360,6 +363,65 @@ pub fn plan_daemon_command(payload: &Value, light: &BridgeLight) -> Result<Plann
     bail!("MQTT command had no actionable state, brightness, color_temp, or color fields")
 }
 
+#[derive(Default)]
+struct SelfChangedState {
+    in_flight: usize,
+    expected: usize,
+    last_done_at: Option<Instant>,
+}
+
+/// Tracks in-flight and recently-completed local MQTT commands so self-triggered
+/// `event: changed { topic: "status" }` echoes do not trigger a full fleet
+/// `GET /dashboard/status` BLE read storm, while external changes still sync immediately.
+#[derive(Default)]
+struct SelfChangedTracker(std::sync::Mutex<SelfChangedState>);
+
+impl SelfChangedTracker {
+    fn prune(st: &mut SelfChangedState, now: Instant) {
+        if st.in_flight == 0
+            && st
+                .last_done_at
+                .is_some_and(|at| now.saturating_duration_since(at) > SELF_CHANGED_GRACE)
+        {
+            st.expected = 0;
+        }
+    }
+
+    fn begin(&self) {
+        let mut st = self.0.lock().unwrap();
+        Self::prune(&mut st, Instant::now());
+        st.in_flight += 1;
+        st.expected += 1;
+    }
+
+    fn end(&self, failed: bool) {
+        let mut st = self.0.lock().unwrap();
+        st.in_flight = st.in_flight.saturating_sub(1);
+        if failed {
+            st.expected = st.expected.saturating_sub(1);
+        } else {
+            st.last_done_at = Some(Instant::now());
+        }
+    }
+
+    fn consume(&self) -> bool {
+        let mut st = self.0.lock().unwrap();
+        let now = Instant::now();
+        Self::prune(&mut st, now);
+        if st.expected > 0
+            && (st.in_flight > 0
+                || st
+                    .last_done_at
+                    .is_some_and(|at| now.saturating_duration_since(at) <= SELF_CHANGED_GRACE))
+        {
+            st.expected -= 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 struct StatePublisher {
     client: AsyncClient,
     daemon: Arc<BleHttp>,
@@ -367,10 +429,28 @@ struct StatePublisher {
     lights_by_key: Arc<HashMap<String, BridgeLight>>,
     last_published: Arc<Mutex<HashMap<String, String>>>,
     last_command_at: Arc<Mutex<HashMap<String, Instant>>>,
+    self_changed: Arc<SelfChangedTracker>,
+    changed_notify: Arc<Notify>,
     sync_lock: Mutex<()>,
 }
 
 impl StatePublisher {
+    async fn publish_verified_state(&self, key: &str, verified: &Value, done_at: Instant) {
+        let payload = state_payload(verified).to_string();
+        {
+            let mut times = self.last_command_at.lock().await;
+            times.insert(key.to_owned(), done_at);
+        }
+        {
+            let mut cache = self.last_published.lock().await;
+            cache.insert(key.to_owned(), payload.clone());
+        }
+        let topic = format!("{}/{key}/state", self.prefix);
+        let _ = self
+            .client
+            .publish(topic, QoS::AtLeastOnce, true, payload)
+            .await;
+    }
     async fn publish_lighting(
         &self,
         lighting: &serde_json::Map<String, Value>,
@@ -483,7 +563,7 @@ async fn run_sse_state_loop(
     let mut last_fallback_poll: Option<Instant> = None;
 
     // Single-flight background sync trigger for SSE `changed` events.
-    let changed_notify = Arc::new(Notify::new());
+    let changed_notify = publisher.changed_notify.clone();
     let synced_on_stream = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let changed_task = {
         let publisher = publisher.clone();
@@ -563,7 +643,7 @@ async fn run_sse_state_loop(
                                                 .ok()
                                                 .and_then(|v| v.get("topic").and_then(Value::as_str).map(str::to_owned))
                                                 .is_none_or(|topic| topic == "status");
-                                            if is_status {
+                                            if is_status && !publisher.self_changed.consume() {
                                                 changed_notify.notify_one();
                                             }
                                         }
@@ -658,6 +738,11 @@ where
         .and_then(|f| f.get("events"))
         .and_then(Value::as_bool)
         .unwrap_or(true);
+    let supports_batch = health
+        .get("features")
+        .and_then(|f| f.get("batch"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let lights: Vec<BridgeLight> = health
         .get("lights")
         .and_then(Value::as_array)
@@ -697,8 +782,15 @@ where
     let last_published: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
     let last_command_at: Arc<Mutex<HashMap<String, Instant>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let self_changed = Arc::new(SelfChangedTracker::default());
+    let changed_notify = Arc::new(Notify::new());
     let cmd_semaphore = Arc::new(Semaphore::new(MQTT_MAX_CONCURRENT_COMMANDS));
-    let mut per_light_tx: HashMap<String, mpsc::Sender<PlannedDaemonCall>> = HashMap::new();
+    let pending_per_light: Arc<std::sync::Mutex<HashMap<String, usize>>> =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let mut light_tails: HashMap<String, watch::Receiver<bool>> = HashMap::new();
+    let mut pending_batch: Vec<(String, PlannedDaemonCall)> = Vec::new();
+    let mut pending_batch_keys: HashSet<String> = HashSet::new();
+    let mut batch_deadline: Option<Instant> = None;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (connected_tx, connected_rx) = watch::channel(false);
 
@@ -709,6 +801,8 @@ where
         lights_by_key: lights_by_key.clone(),
         last_published: last_published.clone(),
         last_command_at: last_command_at.clone(),
+        self_changed: self_changed.clone(),
+        changed_notify: changed_notify.clone(),
         sync_lock: Mutex::new(()),
     });
 
@@ -724,6 +818,192 @@ where
     let mut announced_connect = false;
     tokio::pin!(shutdown);
 
+    struct DoneGuard(watch::Sender<bool>);
+    impl Drop for DoneGuard {
+        fn drop(&mut self) {
+            let _ = self.0.send(true);
+        }
+    }
+
+    let decrement_pending = |pending: &Arc<std::sync::Mutex<HashMap<String, usize>>>,
+                             keys: &[String]| {
+        let mut map = pending.lock().unwrap();
+        for key in keys {
+            if let Some(count) = map.get_mut(key) {
+                if *count <= 1 {
+                    map.remove(key);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    };
+
+    let execute_single_cmd =
+        |publisher: Arc<StatePublisher>, key: String, cmd: PlannedDaemonCall| async move {
+            publisher.self_changed.begin();
+            match publisher
+                .daemon
+                .post_light_action(&key, cmd.action, cmd.body)
+                .await
+            {
+                Ok(Some(verified)) => {
+                    publisher.self_changed.end(false);
+                    publisher
+                        .publish_verified_state(&key, &verified, Instant::now())
+                        .await;
+                }
+                Ok(None) => {
+                    publisher.self_changed.end(false);
+                }
+                Err(err) => {
+                    publisher.self_changed.end(true);
+                    eprintln!("MQTT command failed for {key}: {err}");
+                }
+            }
+        };
+
+    let dispatch_single = |light_tails: &mut HashMap<String, watch::Receiver<bool>>,
+                           key: String,
+                           cmd: PlannedDaemonCall| {
+        let (done_tx, done_rx) = watch::channel(false);
+        let prev = light_tails.insert(key.clone(), done_rx);
+        let publisher = publisher.clone();
+        let semaphore = cmd_semaphore.clone();
+        let pending = pending_per_light.clone();
+        let stop = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let _done = DoneGuard(done_tx);
+            if let Some(mut dep) = prev {
+                let _ = dep.wait_for(|&finished| finished).await;
+            }
+            if *stop.borrow() {
+                decrement_pending(&pending, &[key]);
+                return;
+            }
+            let Ok(_permit) = semaphore.acquire_owned().await else {
+                decrement_pending(&pending, &[key]);
+                return;
+            };
+            if !*stop.borrow() {
+                execute_single_cmd(publisher, key.clone(), cmd).await;
+            }
+            decrement_pending(&pending, &[key]);
+        });
+    };
+
+    let dispatch_batch = |light_tails: &mut HashMap<String, watch::Receiver<bool>>,
+                          items: Vec<(String, PlannedDaemonCall)>| {
+        let keys: Vec<String> = items.iter().map(|(k, _)| k.clone()).collect();
+        let (done_tx, done_rx) = watch::channel(false);
+        let mut deps = Vec::new();
+        for key in &keys {
+            if let Some(prev) = light_tails.insert(key.clone(), done_rx.clone()) {
+                deps.push(prev);
+            }
+        }
+        let publisher = publisher.clone();
+        let semaphore = cmd_semaphore.clone();
+        let pending = pending_per_light.clone();
+        let stop = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let _done = DoneGuard(done_tx);
+            for mut dep in deps {
+                let _ = dep.wait_for(|&finished| finished).await;
+            }
+            if *stop.borrow() {
+                decrement_pending(&pending, &keys);
+                return;
+            }
+            let Ok(_permit) = semaphore.acquire_owned().await else {
+                decrement_pending(&pending, &keys);
+                return;
+            };
+            if !*stop.borrow() {
+                let action = items[0].1.action;
+                let args = items[0].1.body.clone();
+                publisher.self_changed.begin();
+                match publisher
+                    .daemon
+                    .post_batch(&keys, action, args, false)
+                    .await
+                {
+                    Ok(Some(result)) => {
+                        publisher.self_changed.end(false);
+                        let done_at = Instant::now();
+                        if let Some(states) = result.get("states").and_then(Value::as_object) {
+                            for (k, state) in states {
+                                if publisher.lights_by_key.contains_key(k) {
+                                    publisher.publish_verified_state(k, state, done_at).await;
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        publisher.self_changed.end(false);
+                    }
+                    Err(BatchPostError::PartialOrInterrupted(err)) => {
+                        publisher.self_changed.end(true);
+                        eprintln!("MQTT batch command failed for {}: {err}", keys.join(","));
+                        publisher.changed_notify.notify_one();
+                    }
+                    Err(BatchPostError::PreDelivery(_)) => {
+                        publisher.self_changed.end(true);
+                        for (k, cmd) in items {
+                            if *stop.borrow() {
+                                break;
+                            }
+                            execute_single_cmd(publisher.clone(), k, cmd).await;
+                        }
+                    }
+                    Err(BatchPostError::Unavailable(err)) => {
+                        publisher.self_changed.end(true);
+                        eprintln!("MQTT batch command failed for {}: {err}", keys.join(","));
+                    }
+                }
+            }
+            decrement_pending(&pending, &keys);
+        });
+    };
+
+    let flush_pending_batch =
+        |pending_batch: &mut Vec<(String, PlannedDaemonCall)>,
+         pending_batch_keys: &mut HashSet<String>,
+         batch_deadline: &mut Option<Instant>,
+         light_tails: &mut HashMap<String, watch::Receiver<bool>>| {
+            *batch_deadline = None;
+            if pending_batch.is_empty() {
+                return;
+            }
+            let wave = std::mem::take(pending_batch);
+            pending_batch_keys.clear();
+
+            let mut group_order: Vec<(&'static str, String)> = Vec::new();
+            let mut groups: HashMap<(&'static str, String), Vec<(String, PlannedDaemonCall)>> =
+                HashMap::new();
+            for (key, call) in wave {
+                let sig = (call.action, call.body.to_string());
+                if !groups.contains_key(&sig) {
+                    group_order.push(sig.clone());
+                }
+                groups.entry(sig).or_default().push((key, call));
+            }
+            for sig in group_order {
+                if let Some(mut items) = groups.remove(&sig) {
+                    while !items.is_empty() {
+                        let take = items.len().min(MQTT_MAX_BATCH_TARGETS);
+                        let chunk: Vec<_> = items.drain(..take).collect();
+                        if chunk.len() == 1 {
+                            let (k, c) = chunk.into_iter().next().unwrap();
+                            dispatch_single(light_tails, k, c);
+                        } else {
+                            dispatch_batch(light_tails, chunk);
+                        }
+                    }
+                }
+            }
+        };
+
     loop {
         tokio::select! {
             () = &mut shutdown => {
@@ -735,6 +1015,14 @@ where
                 .await;
                 let _ = tokio::time::timeout(Duration::from_secs(2), client.disconnect()).await;
                 break;
+            }
+            () = tokio::time::sleep_until(batch_deadline.unwrap_or_else(Instant::now)), if batch_deadline.is_some() => {
+                flush_pending_batch(
+                    &mut pending_batch,
+                    &mut pending_batch_keys,
+                    &mut batch_deadline,
+                    &mut light_tails,
+                );
             }
             event = eventloop.poll() => {
                 match event {
@@ -757,63 +1045,38 @@ where
                         };
                         match plan_daemon_command(&parsed, light) {
                             Ok(call) => {
-                                let tx = per_light_tx.entry(key.to_owned()).or_insert_with(|| {
-                                    let (tx, mut rx) = mpsc::channel::<PlannedDaemonCall>(
-                                        MQTT_MAX_PENDING_PER_LIGHT,
-                                    );
-                                    let daemon = daemon.clone();
-                                    let client = client.clone();
-                                    let last_published = last_published.clone();
-                                    let last_command_at = last_command_at.clone();
-                                    let semaphore = cmd_semaphore.clone();
-                                    let worker_key = key.to_owned();
-                                    let state_topic = format!("{prefix}/{worker_key}/state");
-                                    tokio::spawn(async move {
-                                        while let Some(cmd) = rx.recv().await {
-                                            let Ok(_permit) = semaphore.clone().acquire_owned().await
-                                            else {
-                                                break;
-                                            };
-                                            match daemon
-                                                .post_light_action(&worker_key, cmd.action, cmd.body)
-                                                .await
-                                            {
-                                                Ok(Some(verified)) => {
-                                                    let done_at = Instant::now();
-                                                    let payload =
-                                                        state_payload(&verified).to_string();
-                                                    {
-                                                        let mut times =
-                                                            last_command_at.lock().await;
-                                                        times.insert(worker_key.clone(), done_at);
-                                                    }
-                                                    {
-                                                        let mut cache = last_published.lock().await;
-                                                        cache.insert(
-                                                            worker_key.clone(),
-                                                            payload.clone(),
-                                                        );
-                                                    }
-                                                    let _ = client
-                                                        .publish(
-                                                            &state_topic,
-                                                            QoS::AtLeastOnce,
-                                                            true,
-                                                            payload,
-                                                        )
-                                                        .await;
-                                                }
-                                                Ok(None) => {}
-                                                Err(err) => eprintln!(
-                                                    "MQTT command failed for {worker_key}: {err}"
-                                                ),
-                                            }
-                                        }
-                                    });
-                                    tx
-                                });
-                                if let Err(err) = tx.try_send(call) {
-                                    eprintln!("MQTT command queue full for {key}: {err}");
+                                {
+                                    let mut map = pending_per_light.lock().unwrap();
+                                    let count = map.entry(key.to_owned()).or_insert(0);
+                                    if *count >= MQTT_MAX_PENDING_PER_LIGHT {
+                                        eprintln!("MQTT command queue full for {key}; dropping command");
+                                        continue;
+                                    }
+                                    *count += 1;
+                                }
+                                if !supports_batch {
+                                    dispatch_single(&mut light_tails, key.to_owned(), call);
+                                } else {
+                                    if pending_batch_keys.contains(key) {
+                                        flush_pending_batch(
+                                            &mut pending_batch,
+                                            &mut pending_batch_keys,
+                                            &mut batch_deadline,
+                                            &mut light_tails,
+                                        );
+                                    }
+                                    pending_batch.push((key.to_owned(), call));
+                                    pending_batch_keys.insert(key.to_owned());
+                                    if pending_batch.len() >= MQTT_MAX_BATCH_TARGETS {
+                                        flush_pending_batch(
+                                            &mut pending_batch,
+                                            &mut pending_batch_keys,
+                                            &mut batch_deadline,
+                                            &mut light_tails,
+                                        );
+                                    } else if batch_deadline.is_none() {
+                                        batch_deadline = Some(Instant::now() + MQTT_BATCH_WINDOW);
+                                    }
                                 }
                             }
                             Err(err) => eprintln!("MQTT ignored command for {key}: {err}"),
@@ -1207,8 +1470,17 @@ mod tests {
         health_calls: AtomicUsize,
         status_calls: AtomicUsize,
         events_calls: AtomicUsize,
+        single_calls: AtomicUsize,
+        batch_calls: AtomicUsize,
+        in_flight: AtomicUsize,
+        peak_in_flight: AtomicUsize,
         support_events: bool,
+        support_batch: bool,
+        emit_changed_on_post: bool,
+        post_delay: Duration,
         slow_light: Option<(String, Duration)>,
+        batch_failure_mode: std::sync::Mutex<String>,
+        action_log: std::sync::Mutex<Vec<(String, String)>>,
         sse_tx: broadcast::Sender<String>,
         drop_sse_tx: broadcast::Sender<()>,
     }
@@ -1242,11 +1514,70 @@ mod tests {
                 health_calls: AtomicUsize::new(0),
                 status_calls: AtomicUsize::new(0),
                 events_calls: AtomicUsize::new(0),
+                single_calls: AtomicUsize::new(0),
+                batch_calls: AtomicUsize::new(0),
+                in_flight: AtomicUsize::new(0),
+                peak_in_flight: AtomicUsize::new(0),
                 support_events,
+                support_batch: false,
+                emit_changed_on_post: false,
+                post_delay: Duration::ZERO,
                 slow_light: None,
+                batch_failure_mode: std::sync::Mutex::new(String::new()),
+                action_log: std::sync::Mutex::new(Vec::new()),
                 sse_tx,
                 drop_sse_tx,
             })
+        }
+
+        fn apply_action(entry: &mut Value, action: &str, payload: &Value) {
+            match action {
+                "off" => entry["sleep"] = json!(true),
+                "on" => entry["sleep"] = json!(false),
+                "brightness" => {
+                    if let Some(v) = payload.get("value").and_then(Value::as_f64) {
+                        entry["intensity"] = json!((v * 10.0).round() as u64);
+                        entry["sleep"] = json!(false);
+                    }
+                }
+                "cct" => {
+                    entry["sleep"] = json!(false);
+                    entry["mode"] = json!("cct");
+                    if let Some(k) = payload.get("kelvin").and_then(Value::as_f64) {
+                        entry["cct"] = json!(k.round() as u64);
+                    }
+                    if let Some(b) = payload.get("brightness").and_then(Value::as_f64) {
+                        entry["intensity"] = json!((b * 10.0).round() as u64);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn record_in_flight_enter(&self) {
+            let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut prev = self.peak_in_flight.load(Ordering::SeqCst);
+            while cur > prev {
+                match self.peak_in_flight.compare_exchange_weak(
+                    prev,
+                    cur,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => prev = actual,
+                }
+            }
+        }
+
+        fn record_in_flight_exit(&self) {
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        }
+
+        fn emit_changed(&self) {
+            let _ = self
+                .sse_tx
+                .send("event: changed\ndata: {\"topic\":\"status\"}\n\n".to_owned());
         }
 
         async fn status_json(&self) -> Value {
@@ -1314,7 +1645,8 @@ mod tests {
                             "connected": true,
                             "features": {
                                 "verifiedCommands": true,
-                                "events": state.support_events
+                                "events": state.support_events,
+                                "batch": state.support_batch
                             },
                             "lights": state.lights,
                             "groups": []
@@ -1378,34 +1710,167 @@ mod tests {
                             body
                         );
                         let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if method == "POST" && path == "/batch" {
+                        state.batch_calls.fetch_add(1, Ordering::SeqCst);
+                        state.record_in_flight_enter();
+                        if !state.post_delay.is_zero() {
+                            tokio::time::sleep(state.post_delay).await;
+                        }
+                        let mode = state.batch_failure_mode.lock().unwrap().clone();
+                        let payload: Value =
+                            serde_json::from_slice(body_bytes).unwrap_or_else(|_| json!({}));
+                        let (status_line, body) = if mode == "partial" {
+                            {
+                                let mut map = state.lighting.lock().await;
+                                if let Some(entry) = map.get_mut("light-0") {
+                                    entry["intensity"] = json!(910);
+                                    entry["sleep"] = json!(false);
+                                }
+                            }
+                            if state.emit_changed_on_post {
+                                state.emit_changed();
+                            }
+                            (
+                                "400 Bad Request",
+                                json!({
+                                    "ok": false,
+                                    "error": "Partial batch failure (other lights may have changed): light-1 timeout"
+                                })
+                                .to_string(),
+                            )
+                        } else if mode == "disconnected" || mode == "pre_delivery_fail" {
+                            (
+                                "400 Bad Request",
+                                json!({
+                                    "ok": false,
+                                    "error": "Fixture light-1 is marked disconnected (away)"
+                                })
+                                .to_string(),
+                            )
+                        } else if mode == "unavailable" {
+                            (
+                                "503 Service Unavailable",
+                                json!({
+                                    "ok": false,
+                                    "error": "Bluetooth is offline"
+                                })
+                                .to_string(),
+                            )
+                        } else {
+                            let action = payload
+                                .get("action")
+                                .and_then(Value::as_str)
+                                .unwrap_or("off");
+                            let args = payload.get("args").cloned().unwrap_or_else(|| json!({}));
+                            let targets: Vec<String> = payload
+                                .get("targets")
+                                .and_then(Value::as_array)
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|v| v.as_str().map(str::to_owned))
+                                .collect();
+                            let mut states = serde_json::Map::new();
+                            {
+                                let mut map = state.lighting.lock().await;
+                                for key in targets {
+                                    let entry = map.entry(key.clone()).or_insert_with(|| {
+                                        json!({"sleep": false, "intensity": 500, "mode": "cct", "cct": 4500})
+                                    });
+                                    MockDaemonState::apply_action(entry, action, &args);
+                                    state
+                                        .action_log
+                                        .lock()
+                                        .unwrap()
+                                        .push((key.clone(), action.to_owned()));
+                                    states.insert(key, entry.clone());
+                                }
+                            }
+                            if state.emit_changed_on_post {
+                                state.emit_changed();
+                            }
+                            (
+                                "200 OK",
+                                json!({
+                                    "ok": true,
+                                    "verified": true,
+                                    "result": {
+                                        "delivery": "batched-unicast",
+                                        "states": Value::Object(states)
+                                    }
+                                })
+                                .to_string(),
+                            )
+                        };
+                        state.record_in_flight_exit();
+                        let resp = format!(
+                            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
                     } else if method == "POST"
                         && let Some(rest) = path.strip_prefix("/lights/")
                         && let Some((key, action)) = rest.split_once('/')
                     {
+                        state.single_calls.fetch_add(1, Ordering::SeqCst);
+                        state.record_in_flight_enter();
+                        if !state.post_delay.is_zero() {
+                            tokio::time::sleep(state.post_delay).await;
+                        }
                         if let Some((slow_key, delay)) = &state.slow_light
                             && slow_key == key
                         {
                             tokio::time::sleep(*delay).await;
                         }
-                        let payload: Value =
-                            serde_json::from_slice(body_bytes).unwrap_or_else(|_| json!({}));
-                        let updated = {
-                            let mut map = state.lighting.lock().await;
-                            let entry = map
-                                .entry(key.to_owned())
-                                .or_insert_with(|| json!({"sleep": false, "intensity": 500, "mode": "cct", "cct": 4500}));
-                            if action == "brightness"
-                                && let Some(v) = payload.get("value").and_then(Value::as_f64)
-                            {
-                                entry["intensity"] = json!((v * 10.0).round() as u64);
-                                entry["sleep"] = json!(false);
+                        let mode = state.batch_failure_mode.lock().unwrap().clone();
+                        let (status_line, body) = if (mode == "disconnected" && key == "light-1")
+                            || mode == "pre_delivery_fail"
+                        {
+                            (
+                                "400 Bad Request",
+                                json!({
+                                    "ok": false,
+                                    "error": format!("Fixture {key} is marked disconnected (away)")
+                                })
+                                .to_string(),
+                            )
+                        } else if mode == "single_error" {
+                            (
+                                "503 Service Unavailable",
+                                json!({
+                                    "ok": false,
+                                    "error": "Bluetooth is offline"
+                                })
+                                .to_string(),
+                            )
+                        } else {
+                            let payload: Value =
+                                serde_json::from_slice(body_bytes).unwrap_or_else(|_| json!({}));
+                            let updated = {
+                                let mut map = state.lighting.lock().await;
+                                let entry = map
+                                    .entry(key.to_owned())
+                                    .or_insert_with(|| json!({"sleep": false, "intensity": 500, "mode": "cct", "cct": 4500}));
+                                MockDaemonState::apply_action(entry, action, &payload);
+                                state
+                                    .action_log
+                                    .lock()
+                                    .unwrap()
+                                    .push((key.to_owned(), action.to_owned()));
+                                entry.clone()
+                            };
+                            if state.emit_changed_on_post {
+                                state.emit_changed();
                             }
-                            entry.clone()
+                            (
+                                "200 OK",
+                                json!({ "ok": true, "verified": true, "result": updated })
+                                    .to_string(),
+                            )
                         };
-                        let body =
-                            json!({ "ok": true, "verified": true, "result": updated }).to_string();
+                        state.record_in_flight_exit();
                         let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                             body.len(),
                             body
                         );
@@ -1617,6 +2082,304 @@ mod tests {
             )
             .await;
         assert!(state.status_calls.load(Ordering::SeqCst) >= 1);
+
+        let _ = stop_tx.send(());
+        bridge.await.unwrap().unwrap();
+        daemon_task.abort();
+    }
+
+    #[tokio::test]
+    async fn mqtt_bridge_coalesces_bursts_bounds_concurrency_preserves_order_and_suppresses_self_changed()
+     {
+        let mut broker = MockBroker::start().await;
+        let mut raw = Arc::try_unwrap(MockDaemonState::new(24, true))
+            .ok()
+            .unwrap();
+        raw.support_batch = true;
+        raw.emit_changed_on_post = true;
+        raw.post_delay = Duration::from_millis(10);
+        let state = Arc::new(raw);
+        let (daemon_port, daemon_task) = spawn_mock_daemon(state.clone()).await;
+
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let opts = MqttBridgeOptions {
+            broker: format!("127.0.0.1:{}", broker.port),
+            username: None,
+            password: None,
+            client_id: "test-batch-burst".into(),
+            topic_prefix: "amaran".into(),
+            discovery_prefix: "homeassistant".into(),
+            poll_seconds: 60,
+            ble_url: format!("http://127.0.0.1:{daemon_port}"),
+            ble_api_key: None,
+        };
+        let bridge = tokio::spawn(run_mqtt_bridge_until(opts, async move {
+            let _ = stop_rx.await;
+        }));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while broker.sub_count.load(Ordering::SeqCst) < 24 {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Drain initial SSE state publishes.
+        let mut init_seen = HashSet::new();
+        while init_seen.len() < 24 {
+            let (topic, _) = broker
+                .wait_publish(|t, _| t.ends_with("/state"), Duration::from_secs(5))
+                .await;
+            init_seen.insert(topic);
+        }
+
+        // 1. 20-light room-off burst coalesces into 1 POST /batch with 0 /dashboard/status storms!
+        for i in 0..20 {
+            broker.send_publish(&format!("amaran/light-{i}/set"), r#"{"state":"OFF"}"#);
+        }
+        let mut off_seen = HashSet::new();
+        while off_seen.len() < 20 {
+            let (topic, _) = broker
+                .wait_publish(
+                    |t, p| t.ends_with("/state") && p.contains("\"state\":\"OFF\""),
+                    Duration::from_secs(5),
+                )
+                .await;
+            off_seen.insert(topic);
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(state.batch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state.single_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(state.status_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Heterogeneous 24-light burst stays bounded at <= 6 concurrent HTTP calls & 0 status storms!
+        state.peak_in_flight.store(0, Ordering::SeqCst);
+        for i in 0..24 {
+            broker.send_publish(
+                &format!("amaran/light-{i}/set"),
+                &format!(
+                    r#"{{"state":"ON","color_temp_kelvin":{},"brightness":{}}}"#,
+                    2700 + i * 150,
+                    20 + i * 3
+                ),
+            );
+        }
+        let mut hetero_seen = HashSet::new();
+        while hetero_seen.len() < 24 {
+            let (topic, _) = broker
+                .wait_publish(
+                    |t, p| t.ends_with("/state") && p.contains("\"state\":\"ON\""),
+                    Duration::from_secs(5),
+                )
+                .await;
+            hetero_seen.insert(topic);
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            state.peak_in_flight.load(Ordering::SeqCst) <= MQTT_MAX_CONCURRENT_COMMANDS,
+            "peak_in_flight exceeded limit: {}",
+            state.peak_in_flight.load(Ordering::SeqCst)
+        );
+        assert_eq!(state.status_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Duplicate commands to same light within 18ms preserve strict FIFO order!
+        state.action_log.lock().unwrap().clear();
+        broker.send_publish(
+            "amaran/light-0/set",
+            r#"{"state":"ON","color_temp_kelvin":3200,"brightness":70}"#,
+        );
+        broker.send_publish("amaran/light-0/set", r#"{"state":"OFF"}"#);
+        broker
+            .wait_publish(
+                |t, p| t == "amaran/light-0/state" && p.contains("\"state\":\"OFF\""),
+                Duration::from_secs(5),
+            )
+            .await;
+        let light0_actions: Vec<String> = state
+            .action_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| k == "light-0")
+            .map(|(_, a)| a.clone())
+            .collect();
+        assert_eq!(light0_actions, vec!["cct", "off"]);
+        assert_eq!(state.status_calls.load(Ordering::SeqCst), 0);
+
+        // 4. External `changed` while idle still triggers immediate /dashboard/status sync!
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        {
+            let mut map = state.lighting.lock().await;
+            map["light-2"]["intensity"] = json!(840);
+        }
+        state.emit_changed();
+        broker
+            .wait_publish(
+                |t, p| t == "amaran/light-2/state" && p.contains("\"brightness\":84"),
+                Duration::from_secs(5),
+            )
+            .await;
+        assert_eq!(state.status_calls.load(Ordering::SeqCst), 1);
+
+        // 5. Partial batch failure reconciles via /dashboard/status!
+        *state.batch_failure_mode.lock().unwrap() = "partial".into();
+        broker.send_publish("amaran/light-0/set", r#"{"brightness":91}"#);
+        broker.send_publish("amaran/light-1/set", r#"{"brightness":91}"#);
+        broker
+            .wait_publish(
+                |t, p| t == "amaran/light-0/state" && p.contains("\"brightness\":91"),
+                Duration::from_secs(5),
+            )
+            .await;
+        assert!(state.status_calls.load(Ordering::SeqCst) >= 2);
+
+        // 6. Pre-delivery batch rejection (disconnected light) falls back per-light so light-0 succeeds!
+        *state.batch_failure_mode.lock().unwrap() = "disconnected".into();
+        broker.send_publish("amaran/light-0/set", r#"{"brightness":42}"#);
+        broker.send_publish("amaran/light-1/set", r#"{"brightness":42}"#);
+        broker
+            .wait_publish(
+                |t, p| t == "amaran/light-0/state" && p.contains("\"brightness\":42"),
+                Duration::from_secs(5),
+            )
+            .await;
+
+        let _ = stop_tx.send(());
+        bridge.await.unwrap().unwrap();
+        daemon_task.abort();
+    }
+
+    #[test]
+    fn self_changed_tracker_drops_credit_and_preserves_grace_on_failure() {
+        let tracker = SelfChangedTracker::default();
+        tracker.begin();
+        tracker.end(true);
+        assert!(
+            !tracker.consume(),
+            "failed command must not leave a phantom suppression credit"
+        );
+
+        // A concurrent failure alongside a succeeding command must leave only 1 credit.
+        tracker.begin();
+        tracker.begin();
+        tracker.end(true);
+        tracker.end(false);
+        assert!(tracker.consume());
+        assert!(!tracker.consume());
+    }
+
+    #[tokio::test]
+    async fn mqtt_bridge_syncs_external_changed_immediately_after_failed_commands() {
+        let mut broker = MockBroker::start().await;
+        let mut raw = Arc::try_unwrap(MockDaemonState::new(4, true)).ok().unwrap();
+        raw.support_batch = true;
+        raw.emit_changed_on_post = true;
+        let state = Arc::new(raw);
+        let (daemon_port, daemon_task) = spawn_mock_daemon(state.clone()).await;
+
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let opts = MqttBridgeOptions {
+            broker: format!("127.0.0.1:{}", broker.port),
+            username: None,
+            password: None,
+            client_id: "test-fail-sync".into(),
+            topic_prefix: "amaran".into(),
+            discovery_prefix: "homeassistant".into(),
+            poll_seconds: 60,
+            ble_url: format!("http://127.0.0.1:{daemon_port}"),
+            ble_api_key: None,
+        };
+        let bridge = tokio::spawn(run_mqtt_bridge_until(opts, async move {
+            let _ = stop_rx.await;
+        }));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while broker.sub_count.load(Ordering::SeqCst) < 4 {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut init_seen = HashSet::new();
+        while init_seen.len() < 4 {
+            let (topic, _) = broker
+                .wait_publish(|t, _| t.ends_with("/state"), Duration::from_secs(5))
+                .await;
+            init_seen.insert(topic);
+        }
+        assert_eq!(state.status_calls.load(Ordering::SeqCst), 0);
+
+        // 1. Single-command HTTP 503 failure -> external `changed` within 50ms MUST sync.
+        *state.batch_failure_mode.lock().unwrap() = "single_error".into();
+        broker.send_publish("amaran/light-0/set", r#"{"brightness":33}"#);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while state.single_calls.load(Ordering::SeqCst) < 1
+            || state.in_flight.load(Ordering::SeqCst) > 0
+        {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        {
+            let mut map = state.lighting.lock().await;
+            map["light-2"]["intensity"] = json!(770);
+        }
+        state.emit_changed();
+        broker
+            .wait_publish(
+                |t, p| t == "amaran/light-2/state" && p.contains("\"brightness\":77"),
+                Duration::from_secs(3),
+            )
+            .await;
+        assert_eq!(state.status_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Batch `Unavailable` (503) failure -> external `changed` within 50ms MUST sync.
+        let batches_before = state.batch_calls.load(Ordering::SeqCst);
+        *state.batch_failure_mode.lock().unwrap() = "unavailable".into();
+        broker.send_publish("amaran/light-0/set", r#"{"state":"OFF"}"#);
+        broker.send_publish("amaran/light-1/set", r#"{"state":"OFF"}"#);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while state.batch_calls.load(Ordering::SeqCst) <= batches_before
+            || state.in_flight.load(Ordering::SeqCst) > 0
+        {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        {
+            let mut map = state.lighting.lock().await;
+            map["light-2"]["intensity"] = json!(660);
+        }
+        state.emit_changed();
+        broker
+            .wait_publish(
+                |t, p| t == "amaran/light-2/state" && p.contains("\"brightness\":66"),
+                Duration::from_secs(3),
+            )
+            .await;
+        assert_eq!(state.status_calls.load(Ordering::SeqCst), 2);
+
+        // 3. Batch `PreDelivery` (400) failure with failing per-light fallbacks -> external `changed` within 50ms MUST sync.
+        let singles_before = state.single_calls.load(Ordering::SeqCst);
+        *state.batch_failure_mode.lock().unwrap() = "pre_delivery_fail".into();
+        broker.send_publish("amaran/light-0/set", r#"{"brightness":44}"#);
+        broker.send_publish("amaran/light-1/set", r#"{"brightness":44}"#);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while state.single_calls.load(Ordering::SeqCst) < singles_before + 2
+            || state.in_flight.load(Ordering::SeqCst) > 0
+        {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        {
+            let mut map = state.lighting.lock().await;
+            map["light-2"]["intensity"] = json!(580);
+        }
+        state.emit_changed();
+        broker
+            .wait_publish(
+                |t, p| t == "amaran/light-2/state" && p.contains("\"brightness\":58"),
+                Duration::from_secs(3),
+            )
+            .await;
+        assert_eq!(state.status_calls.load(Ordering::SeqCst), 3);
 
         let _ = stop_tx.send(());
         bridge.await.unwrap().unwrap();

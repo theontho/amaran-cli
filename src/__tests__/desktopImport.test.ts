@@ -570,4 +570,28 @@ describe('Desktop library import', () => {
     expect(repeatNames[repeatNames.length - 1]).toBe('Desktop: Repeat (151)');
     expect(new Set(presetEntries.map((e) => e.entry.name.toLowerCase())).size).toBe(presetEntries.length);
   });
+
+  it('skips non-effect preset blobs in SQLite while preserving byte-identical import output', () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'amaran-desktop-blobs-'));
+    try {
+      const dbPath = path.join(dir, 'desktop.db');
+      const hugeNonEffect = JSON.stringify({ thumb: 'X'.repeat(65_536) });
+      createSqliteDatabase(dbPath, [
+        SCHEMA_SQL,
+        `INSERT INTO mesh VALUES ('${config.netKey}', '${config.appKey}')`,
+        `INSERT INTO fixtures VALUES ('aa01', '${light.mac}', '400J5', ${light.address}, '${'a'.repeat(32)}')`,
+        `INSERT INTO presets VALUES ('ee01', 2, 4, 'Flash', '{"sleep":false,"intensity":50,"frequency":5,"cct":3200,"gm":100}', 1000)`,
+        `INSERT INTO presets VALUES ('ee02', 1, 1, 'LargeColorBlob', '${hugeNonEffect}', 1001)`,
+        `INSERT INTO presets VALUES ('ee03', 3, 1, 'InvalidJsonNonEffect', 'not-json-at-all', 1002)`,
+      ]);
+      const report = planDesktopImport(dbPath, config, 'Desktop');
+      expect(report.errors).toEqual([]);
+      expect(report.plan.entries).toHaveLength(1);
+      expect(report.plan.entries[0].entry.name).toBe('Desktop: Flash');
+      expect(report.warnings.some((w) => w.includes('LargeColorBlob'))).toBe(true);
+      expect(report.warnings.some((w) => w.includes('InvalidJsonNonEffect'))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -37,6 +37,27 @@ pub enum SseConnectError {
     Transient(String),
 }
 
+/// Outcome of a `POST /batch` call used by the MQTT bridge for fine-grained fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchPostError {
+    /// Some lights may already have changed on the mesh (`Partial batch failure` or delivery interrupted).
+    PartialOrInterrupted(String),
+    /// Rejected before mesh delivery (e.g. a single fixture disconnected or invalid for action).
+    PreDelivery(String),
+    /// Daemon unavailable, timed out, or queue full.
+    Unavailable(String),
+}
+
+impl std::fmt::Display for BatchPostError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PartialOrInterrupted(m) | Self::PreDelivery(m) | Self::Unavailable(m) => {
+                f.write_str(m)
+            }
+        }
+    }
+}
+
 pub const DEFAULT_BLE_URL: &str = "http://localhost:2708";
 const REQUEST_TIMEOUT_MS: u64 = 60_000;
 pub const UNSUPPORTED_MESSAGE: &str = "Command is not supported by the BLE backend";
@@ -181,13 +202,13 @@ impl BleHttp {
             .await
     }
 
-    async fn request_with_timeout(
+    async fn request_with_status(
         &self,
         path: &str,
         method: Method,
         body: Option<&Value>,
         timeout_ms: u64,
-    ) -> Result<Value, String> {
+    ) -> Result<(u16, Value), (Option<u16>, String)> {
         let url = format!("{}{}", self.base_url, path);
         let mut builder = self.client.request(method, &url);
         if let Some(body) = body {
@@ -208,46 +229,65 @@ impl BleHttp {
             .await
         {
             Err(_) => {
-                return Err(format!(
-                    "BLE backend request timed out after {timeout_ms}ms: {url}"
+                return Err((
+                    None,
+                    format!("BLE backend request timed out after {timeout_ms}ms: {url}"),
                 ));
             }
             Ok(Err(error)) if error.is_builder() => {
-                return Err(format!(
-                    "Unable to reach BLE backend at {url}: Failed to parse URL from {url}"
+                return Err((
+                    None,
+                    format!("Unable to reach BLE backend at {url}: Failed to parse URL from {url}"),
                 ));
             }
             Ok(Err(_)) => {
-                return Err(format!(
-                    "Unable to reach BLE backend at {url}. Make sure the BLE service is running."
+                return Err((
+                    None,
+                    format!(
+                        "Unable to reach BLE backend at {url}. Make sure the BLE service is running."
+                    ),
                 ));
             }
             Ok(Ok(pair)) => pair,
         };
-        let raw = if status.as_u16() == 204 && raw.is_empty() {
+        let code = status.as_u16();
+        let raw = if code == 204 && raw.is_empty() {
             "{\"ok\":true}".to_string()
         } else {
             raw
         };
         if raw.is_empty() {
-            return Err(format!(
-                "Empty JSON response from BLE backend ({}) at {url}",
-                status.as_u16()
+            return Err((
+                Some(code),
+                format!("Empty JSON response from BLE backend ({code}) at {url}"),
             ));
         }
         let data = js::parse_json(&raw).map_err(|error| {
-            format!(
-                "Invalid JSON response from BLE backend ({}) at {url}: {error}",
-                status.as_u16()
+            (
+                Some(code),
+                format!("Invalid JSON response from BLE backend ({code}) at {url}: {error}"),
             )
         })?;
         if !status.is_success() {
-            return Err(error_or(
-                &data,
-                &format!("BLE backend HTTP {}", status.as_u16()),
+            return Err((
+                Some(code),
+                error_or(&data, &format!("BLE backend HTTP {code}")),
             ));
         }
-        Ok(data)
+        Ok((code, data))
+    }
+
+    async fn request_with_timeout(
+        &self,
+        path: &str,
+        method: Method,
+        body: Option<&Value>,
+        timeout_ms: u64,
+    ) -> Result<Value, String> {
+        self.request_with_status(path, method, body, timeout_ms)
+            .await
+            .map(|(_, data)| data)
+            .map_err(|(_, msg)| msg)
     }
 
     async fn refresh_devices(&mut self) -> Result<(), String> {
@@ -560,6 +600,51 @@ impl BleHttp {
             return Err(error_or(&response, "BLE backend returned an error"));
         }
         Ok(response.get("result").cloned())
+    }
+
+    pub async fn post_batch(
+        &self,
+        targets: &[String],
+        action: &str,
+        args: Value,
+        broadcast: bool,
+    ) -> Result<Data, BatchPostError> {
+        let body = json!({
+            "targets": targets,
+            "action": action,
+            "args": args,
+            "broadcast": broadcast,
+        });
+        match self
+            .request_with_status("/batch", Method::POST, Some(&body), REQUEST_TIMEOUT_MS)
+            .await
+        {
+            Ok((_, response)) => {
+                if !ok_true(&response) {
+                    let msg = error_or(&response, "BLE backend returned an error");
+                    if msg.contains("Partial batch failure")
+                        || msg.contains("Batch delivery interrupted")
+                    {
+                        return Err(BatchPostError::PartialOrInterrupted(msg));
+                    }
+                    return Err(BatchPostError::PreDelivery(msg));
+                }
+                Ok(response.get("result").cloned())
+            }
+            Err((status, msg)) => {
+                if msg.contains("Partial batch failure")
+                    || msg.contains("Batch delivery interrupted")
+                {
+                    Err(BatchPostError::PartialOrInterrupted(msg))
+                } else if matches!(status, Some(400 | 404 | 405))
+                    && !msg.contains("BLE command queue is full")
+                {
+                    Err(BatchPostError::PreDelivery(msg))
+                } else {
+                    Err(BatchPostError::Unavailable(msg))
+                }
+            }
+        }
     }
 
     pub async fn disconnect_light(&self, node_id: &str) -> CmdResult {

@@ -5,7 +5,6 @@
 //! TypeScript implementation, which may use the same directory during the
 //! migration.
 
-use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -183,33 +182,100 @@ impl MeshConfig {
 
     /// Re-runs every schema rule on an in-memory config (e.g. after edits).
     pub fn validate(&self) -> Result<()> {
-        let value = serde_json::to_value(self)?;
-        Self::from_json(&value).map(|_| ())
+        let mut issues = Vec::new();
+        if !is_hex_key(&self.net_key) {
+            issues.push("netKey: Invalid".to_owned());
+        }
+        if !is_hex_key(&self.app_key) {
+            issues.push("appKey: Invalid".to_owned());
+        }
+        if !(2..=0x7fff).contains(&self.source) {
+            issues.push("source: Number must be an integer between 2 and 32767".to_owned());
+        }
+        if self.lights.is_empty() {
+            issues.push("lights: Array must contain at least 1 element(s)".to_owned());
+        }
+        for (index, light) in self.lights.iter().enumerate() {
+            if !valid_light_key(&light.key) {
+                issues.push(format!("lights.{index}.key: Invalid"));
+            }
+            if light.name.is_empty() {
+                issues.push(format!(
+                    "lights.{index}.name: String must contain at least 1 character(s)"
+                ));
+            }
+            if light
+                .device_key
+                .as_deref()
+                .is_some_and(|key| !is_hex_key(key))
+            {
+                issues.push(format!("lights.{index}.deviceKey: Invalid"));
+            }
+            if !(2..=0x7fff).contains(&light.address) {
+                issues.push(format!(
+                    "lights.{index}.address: Number must be an integer between 2 and 32767"
+                ));
+            }
+        }
+        if !issues.is_empty() {
+            return Err(Error::Schema(issues));
+        }
+        self.check_addresses()
     }
 
     /// The overlap and duplicate rules (`superRefine` in TypeScript).
     fn check_addresses(&self) -> Result<()> {
         let mut issues = Vec::new();
-        let addresses: Vec<u32> = self
-            .lights
-            .iter()
-            .flat_map(|light| [u32::from(light.address), u32::from(light.address) + 1])
-            .collect();
-        if addresses.contains(&u32::from(self.source)) {
+        let source = u32::from(self.source);
+        if self.lights.iter().any(|light| {
+            let a = u32::from(light.address);
+            a == source || a + 1 == source
+        }) {
             issues.push("Controller source overlaps a fixture element".to_owned());
         }
-        if addresses.iter().collect::<HashSet<_>>().len() != addresses.len() {
-            issues.push("Overlapping fixture elements".to_owned());
-        }
-        if self
-            .lights
-            .iter()
-            .map(|light| light.key.as_str())
-            .collect::<HashSet<_>>()
-            .len()
-            != self.lights.len()
-        {
-            issues.push("Duplicate fixture keys".to_owned());
+        let n = self.lights.len();
+        if n <= 16 {
+            let mut overlap = false;
+            let mut dup_key = false;
+            for i in 0..n {
+                let ai = u32::from(self.lights[i].address);
+                let ki = self.lights[i].key.as_str();
+                for j in (i + 1)..n {
+                    let aj = u32::from(self.lights[j].address);
+                    if !overlap && (ai == aj || ai + 1 == aj || ai == aj + 1) {
+                        overlap = true;
+                    }
+                    if !dup_key && ki == self.lights[j].key.as_str() {
+                        dup_key = true;
+                    }
+                    if overlap && dup_key {
+                        break;
+                    }
+                }
+                if overlap && dup_key {
+                    break;
+                }
+            }
+            if overlap {
+                issues.push("Overlapping fixture elements".to_owned());
+            }
+            if dup_key {
+                issues.push("Duplicate fixture keys".to_owned());
+            }
+        } else {
+            let mut addresses: Vec<u16> = self.lights.iter().map(|light| light.address).collect();
+            addresses.sort_unstable();
+            if addresses
+                .windows(2)
+                .any(|pair| u32::from(pair[1]) <= u32::from(pair[0]) + 1)
+            {
+                issues.push("Overlapping fixture elements".to_owned());
+            }
+            let mut keys: Vec<&str> = self.lights.iter().map(|light| light.key.as_str()).collect();
+            keys.sort_unstable();
+            if keys.windows(2).any(|pair| pair[0] == pair[1]) {
+                issues.push("Duplicate fixture keys".to_owned());
+            }
         }
         if issues.is_empty() {
             Ok(())

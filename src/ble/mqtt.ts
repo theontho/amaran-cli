@@ -9,7 +9,52 @@ export interface SseEvent {
 
 const SSE_MAX_LINE_BYTES = 1_048_576;
 const SSE_MAX_DATA_LINES = 1024;
+const MQTT_MAX_CONCURRENT_COMMANDS = 6;
 const MQTT_MAX_PENDING_PER_LIGHT = 8;
+const MQTT_BATCH_WINDOW_MS = 18;
+const MQTT_MAX_BATCH_TARGETS = 64;
+const SELF_CHANGED_GRACE_MS = 250;
+
+class DaemonHttpError extends Error {
+  constructor(
+    message: string,
+    readonly status: number
+  ) {
+    super(message);
+  }
+}
+
+class AsyncSemaphore {
+  private available: number;
+  private waiters: Array<() => void> = [];
+
+  constructor(permits: number) {
+    this.available = permits;
+  }
+
+  async acquire(): Promise<() => void> {
+    if (this.available > 0) {
+      this.available--;
+    } else {
+      await new Promise<void>((resolve) => this.waiters.push(resolve));
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = this.waiters.shift();
+      if (next) next();
+      else this.available++;
+    };
+  }
+}
+
+function canonicalActionKey(cmd: PlannedDaemonCall): string {
+  const keys = Object.keys(cmd.body).sort();
+  const canonical: Record<string, unknown> = {};
+  for (const k of keys) canonical[k] = cmd.body[k];
+  return `${cmd.action}:${JSON.stringify(canonical)}`;
+}
 
 export class SseParser {
   private buffer = '';
@@ -91,6 +136,7 @@ export interface MqttBridgeOptions {
   signal?: AbortSignal;
   sseReconnectBaseMs?: number;
   sseReconnectMaxMs?: number;
+  batchWindowMs?: number;
 }
 
 export interface PlannedDaemonCall {
@@ -349,19 +395,19 @@ export async function runMqttBridge(opts: MqttBridgeOptions): Promise<void> {
   const headers: Record<string, string> = { 'content-type': 'application/json' };
   if (opts.bleApiKey) headers.authorization = `Bearer ${opts.bleApiKey}`;
 
-  const fetchJson = async (route: string, init?: RequestInit) => {
+  const fetchJson = async (route: string, init?: RequestInit, timeoutMs = 10_000) => {
     const res = await fetch(`${bleUrl}${route}`, {
       ...init,
       headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) },
-      signal: AbortSignal.timeout(10_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     const data = await res.json();
-    if (!res.ok || data.ok === false) throw new Error(data.error || res.statusText);
+    if (!res.ok || data.ok === false) throw new DaemonHttpError(data.error || res.statusText, res.status);
     return data.result ?? data;
   };
 
   const health = (await fetchJson('/health')) as {
-    features?: { events?: boolean };
+    features?: { events?: boolean; batch?: boolean };
     lights?: Array<{
       key: string;
       name?: string;
@@ -370,6 +416,8 @@ export async function runMqttBridge(opts: MqttBridgeOptions): Promise<void> {
     }>;
   };
   const supportsEvents = health.features?.events !== false;
+  const supportsBatch = health.features?.batch === true;
+  const batchWindowMs = Math.max(0, opts.batchWindowMs ?? MQTT_BATCH_WINDOW_MS);
   const lights: BridgeLight[] = (health.lights ?? []).map((light) => ({
     key: light.key,
     name: light.name ?? light.key,
@@ -428,6 +476,51 @@ export async function runMqttBridge(opts: MqttBridgeOptions): Promise<void> {
   const lastCommandCompletedAt = new Map<string, number>();
   const pendingPerLight = new Map<string, number>();
   const perLightQueue = new Map<string, Promise<void>>();
+  const cmdSemaphore = new AsyncSemaphore(MQTT_MAX_CONCURRENT_COMMANDS);
+
+  let inFlightLocalCommands = 0;
+  let expectedSelfChanged = 0;
+  let lastLocalCommandDoneAt = 0;
+
+  const pruneExpiredSelfChanged = (now: number) => {
+    if (inFlightLocalCommands === 0 && now - lastLocalCommandDoneAt > SELF_CHANGED_GRACE_MS) {
+      expectedSelfChanged = 0;
+    }
+  };
+  const beginLocalCommand = () => {
+    pruneExpiredSelfChanged(Date.now());
+    inFlightLocalCommands++;
+    expectedSelfChanged++;
+  };
+  const endLocalCommand = (failed = false) => {
+    inFlightLocalCommands = Math.max(0, inFlightLocalCommands - 1);
+    if (failed) {
+      if (expectedSelfChanged > 0) expectedSelfChanged--;
+    } else {
+      lastLocalCommandDoneAt = Date.now();
+    }
+  };
+  const consumeSelfChanged = (): boolean => {
+    const now = Date.now();
+    pruneExpiredSelfChanged(now);
+    if (
+      expectedSelfChanged > 0 &&
+      (inFlightLocalCommands > 0 || now - lastLocalCommandDoneAt <= SELF_CHANGED_GRACE_MS)
+    ) {
+      expectedSelfChanged--;
+      return true;
+    }
+    return false;
+  };
+
+  const publishVerifiedState = (key: string, verified: Record<string, unknown>, doneAt: number) => {
+    lastCommandCompletedAt.set(key, doneAt);
+    const nextState = JSON.stringify(buildStatePayload(verified));
+    if (!stopped && !socket.destroyed) {
+      socket.write(encodePublishPacket(`${prefix}/${key}/state`, nextState, true));
+      lastPublished.set(key, nextState);
+    }
+  };
 
   const publishLighting = (
     lighting: Record<string, Record<string, unknown>> | undefined,
@@ -520,9 +613,9 @@ export async function runMqttBridge(opts: MqttBridgeOptions): Promise<void> {
     if (ev.event === 'changed') {
       try {
         const parsed = JSON.parse(ev.data) as { topic?: string };
-        if (!parsed.topic || parsed.topic === 'status') void syncStates();
+        if ((!parsed.topic || parsed.topic === 'status') && !consumeSelfChanged()) void syncStates();
       } catch {
-        void syncStates();
+        if (!consumeSelfChanged()) void syncStates();
       }
     }
   };
@@ -622,6 +715,163 @@ export async function runMqttBridge(opts: MqttBridgeOptions): Promise<void> {
     }
   };
 
+  const decrementPending = (key: string) => {
+    const remaining = (pendingPerLight.get(key) ?? 1) - 1;
+    if (remaining <= 0) pendingPerLight.delete(key);
+    else pendingPerLight.set(key, remaining);
+  };
+
+  const executeSingleCommand = async (key: string, cmd: PlannedDaemonCall) => {
+    if (stopped || socket.destroyed) return;
+    beginLocalCommand();
+    try {
+      const verified = (await fetchJson(
+        `/lights/${encodeURIComponent(key)}/${cmd.action}`,
+        {
+          method: 'POST',
+          body: JSON.stringify(cmd.body),
+        },
+        30_000
+      )) as Record<string, unknown>;
+      endLocalCommand(false);
+      publishVerifiedState(key, verified, Date.now());
+    } catch (error) {
+      endLocalCommand(true);
+      console.error(`MQTT command failed for ${key}: ${(error as Error).message}`);
+    }
+  };
+
+  const dispatchSingle = (key: string, cmd: PlannedDaemonCall) => {
+    const prev = perLightQueue.get(key) ?? Promise.resolve();
+    const next = prev.then(async () => {
+      if (stopped || socket.destroyed) {
+        decrementPending(key);
+        return;
+      }
+      const release = await cmdSemaphore.acquire();
+      try {
+        await executeSingleCommand(key, cmd);
+      } finally {
+        release();
+        decrementPending(key);
+      }
+    });
+    perLightQueue.set(key, next);
+    void next.finally(() => {
+      if (perLightQueue.get(key) === next) perLightQueue.delete(key);
+    });
+  };
+
+  interface PendingCommand {
+    key: string;
+    cmd: PlannedDaemonCall;
+  }
+
+  const dispatchBatch = (items: PendingCommand[]) => {
+    const keys = items.map((item) => item.key);
+    const prevs = keys.map((k) => perLightQueue.get(k) ?? Promise.resolve());
+    const next = Promise.all(prevs).then(async () => {
+      if (stopped || socket.destroyed) {
+        for (const k of keys) decrementPending(k);
+        return;
+      }
+      const release = await cmdSemaphore.acquire();
+      try {
+        if (stopped || socket.destroyed) return;
+        beginLocalCommand();
+        try {
+          const result = (await fetchJson(
+            '/batch',
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                targets: keys,
+                action: items[0].cmd.action,
+                args: items[0].cmd.body,
+                broadcast: false,
+              }),
+            },
+            60_000
+          )) as { states?: Record<string, Record<string, unknown>> };
+          endLocalCommand(false);
+          const doneAt = Date.now();
+          if (result?.states && typeof result.states === 'object') {
+            for (const [k, state] of Object.entries(result.states)) {
+              if (byKey.has(k) && state && typeof state === 'object') {
+                publishVerifiedState(k, state, doneAt);
+              }
+            }
+          }
+        } catch (error) {
+          const msg = (error as Error).message;
+          const partialOrInterrupted =
+            msg.includes('Partial batch failure') || msg.includes('Batch delivery interrupted');
+          if (partialOrInterrupted) {
+            endLocalCommand(true);
+            console.error(`MQTT batch command failed for ${keys.join(',')}: ${msg}`);
+            void syncStates();
+          } else if (
+            error instanceof DaemonHttpError &&
+            (error.status === 400 || error.status === 404 || error.status === 405) &&
+            !msg.includes('BLE command queue is full')
+          ) {
+            // Pre-delivery rejection (e.g. one fixture disconnected or unsupported): fall back per-light.
+            endLocalCommand(true);
+            for (const item of items) {
+              if (stopped || socket.destroyed) break;
+              await executeSingleCommand(item.key, item.cmd);
+            }
+          } else {
+            endLocalCommand(true);
+            console.error(`MQTT batch command failed for ${keys.join(',')}: ${msg}`);
+          }
+        }
+      } finally {
+        release();
+        for (const k of keys) decrementPending(k);
+      }
+    });
+    for (const k of keys) {
+      perLightQueue.set(k, next);
+      void next.finally(() => {
+        if (perLightQueue.get(k) === next) perLightQueue.delete(k);
+      });
+    }
+  };
+
+  let pendingBatch: PendingCommand[] = [];
+  const pendingBatchKeys = new Set<string>();
+  let batchFlushTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const flushPendingBatch = () => {
+    if (batchFlushTimer) {
+      clearTimeout(batchFlushTimer);
+      batchFlushTimer = undefined;
+    }
+    if (pendingBatch.length === 0) return;
+    const wave = pendingBatch;
+    pendingBatch = [];
+    pendingBatchKeys.clear();
+
+    const groups = new Map<string, PendingCommand[]>();
+    for (const item of wave) {
+      const groupKey = canonicalActionKey(item.cmd);
+      let list = groups.get(groupKey);
+      if (!list) {
+        list = [];
+        groups.set(groupKey, list);
+      }
+      list.push(item);
+    }
+    for (const group of groups.values()) {
+      for (let i = 0; i < group.length; i += MQTT_MAX_BATCH_TARGETS) {
+        const chunk = group.slice(i, i + MQTT_MAX_BATCH_TARGETS);
+        if (chunk.length === 1) dispatchSingle(chunk[0].key, chunk[0].cmd);
+        else dispatchBatch(chunk);
+      }
+    }
+  };
+
   socket.on('data', (chunk: Buffer) => {
     rxBuf = Buffer.concat([rxBuf, chunk]);
     const { packets, rest } = decodeMqttPackets(rxBuf);
@@ -649,36 +899,31 @@ export async function runMqttBridge(opts: MqttBridgeOptions): Promise<void> {
         const key = topic.slice(prefix.length + 1, -'/set'.length);
         const light = byKey.get(key);
         if (!light) continue;
+        let cmd: PlannedDaemonCall;
+        try {
+          cmd = planDaemonCommand(JSON.parse(payload), light);
+        } catch (error) {
+          console.error(`MQTT command failed for ${key}: ${(error as Error).message}`);
+          continue;
+        }
         const queued = pendingPerLight.get(key) ?? 0;
         if (queued >= MQTT_MAX_PENDING_PER_LIGHT) {
           console.error(`MQTT command queue full for ${key}; dropping command`);
           continue;
         }
         pendingPerLight.set(key, queued + 1);
-        const prev = perLightQueue.get(key) ?? Promise.resolve();
-        const next = prev.then(async () => {
-          if (stopped || socket.destroyed) return;
-          try {
-            const cmd = planDaemonCommand(JSON.parse(payload), light);
-            const verified = (await fetchJson(`/lights/${encodeURIComponent(key)}/${cmd.action}`, {
-              method: 'POST',
-              body: JSON.stringify(cmd.body),
-            })) as Record<string, unknown>;
-            lastCommandCompletedAt.set(key, Date.now());
-            const nextState = JSON.stringify(buildStatePayload(verified));
-            if (!stopped && !socket.destroyed) {
-              socket.write(encodePublishPacket(`${prefix}/${key}/state`, nextState, true));
-              lastPublished.set(key, nextState);
-            }
-          } catch (error) {
-            console.error(`MQTT command failed for ${key}: ${(error as Error).message}`);
-          } finally {
-            const remaining = (pendingPerLight.get(key) ?? 1) - 1;
-            if (remaining <= 0) pendingPerLight.delete(key);
-            else pendingPerLight.set(key, remaining);
+        if (!supportsBatch || batchWindowMs === 0) {
+          dispatchSingle(key, cmd);
+        } else {
+          if (pendingBatchKeys.has(key)) flushPendingBatch();
+          pendingBatch.push({ key, cmd });
+          pendingBatchKeys.add(key);
+          if (pendingBatch.length >= MQTT_MAX_BATCH_TARGETS) {
+            flushPendingBatch();
+          } else if (!batchFlushTimer) {
+            batchFlushTimer = setTimeout(flushPendingBatch, batchWindowMs);
           }
-        });
-        perLightQueue.set(key, next);
+        }
       }
     }
   });
@@ -691,6 +936,10 @@ export async function runMqttBridge(opts: MqttBridgeOptions): Promise<void> {
     let resolved = false;
     const cleanup = () => {
       stopped = true;
+      if (batchFlushTimer) {
+        clearTimeout(batchFlushTimer);
+        batchFlushTimer = undefined;
+      }
       sseAbort.abort();
       clearInterval(pingTimer);
       stopFallbackPoll();
