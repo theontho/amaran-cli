@@ -1577,7 +1577,27 @@ async fn preset_batch_recall_validates_all_targets_before_writing_and_rejects_ba
         .await;
     assert_eq!(scene_retarget.status, StatusCode::BAD_REQUEST);
 
-    // Incompatible fixture in targets (HSI preset onto bi-color desk) is rejected BEFORE any BLE write.
+    // Incompatible fixture in targets (HSI preset onto bi-color desk) is rejected BEFORE any BLE write
+    // AND does not cancel a running program on valid sibling target `back`.
+    let job = api
+        .post(
+            "/programs",
+            json!({
+                "kind": "timeline",
+                "targets": ["back"],
+                "duration": 20,
+                "steps": [{ "at": 0, "action": "on", "args": {} }]
+            }),
+        )
+        .await;
+    assert_eq!(job.status, StatusCode::ACCEPTED);
+    let job_id = job.json()["result"]["id"].as_str().unwrap().to_owned();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        api.get(&format!("/programs/{job_id}")).await.json()["result"]["state"],
+        "running"
+    );
+
     let writes_before = api.link.sends.lock().unwrap().len();
     let bad = api
         .post(
@@ -1588,6 +1608,27 @@ async fn preset_batch_recall_validates_all_targets_before_writing_and_rejects_ba
     assert_eq!(bad.status, StatusCode::BAD_REQUEST);
     assert!(bad.json()["error"].as_str().unwrap().contains("200x desk"));
     assert_eq!(api.link.sends.lock().unwrap().len(), writes_before);
+    assert_eq!(
+        api.get(&format!("/programs/{job_id}")).await.json()["result"]["state"],
+        "running",
+        "rejected incompatible preset recall must not cancel running program on valid target"
+    );
+
+    // Nonexistent target in batch also fails before cancelling running program on `back`.
+    let missing = api
+        .post(
+            "/library/presets/warm/recall",
+            json!({"targets": ["back", "nonexistent"]}),
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        api.get(&format!("/programs/{job_id}")).await.json()["result"]["state"],
+        "running",
+        "rejected unknown-target preset recall must not cancel running program on valid target"
+    );
+
+    api.server.stop_programs().await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -1613,6 +1654,7 @@ async fn circadian_table_http_route_caches_coalesces_and_invalidates_on_settings
                 "call": call,
                 "version": self.version.load(Ordering::SeqCst),
                 "date": query.get("date").cloned().unwrap_or_default(),
+                "interval": query.get("interval").cloned().unwrap_or_else(|| "30".into()),
             }))
         }
         async fn update_settings(&self, _body: Args) -> amaran_ble::Result<Value> {
@@ -1690,6 +1732,27 @@ async fn circadian_table_http_route_caches_coalesces_and_invalidates_on_settings
         .await
         .json();
     assert_eq!(after_tick["result"]["version"], 2);
+
+    // Percent-encoded '&' / '=' inside a query value must NEVER collide with separate query params.
+    let calls_before_collision = inner.table_calls.load(Ordering::SeqCst);
+    let encoded_resp = api
+        .get("/dashboard/circadian/table?date=2026-06-21&foo=1%26interval%3D15")
+        .await;
+    assert_eq!(encoded_resp.status, StatusCode::OK);
+    let separate_resp = api
+        .get("/dashboard/circadian/table?date=2026-06-21&foo=1&interval=15")
+        .await;
+    assert_eq!(separate_resp.status, StatusCode::OK);
+    assert_eq!(encoded_resp.json()["result"]["interval"], "30");
+    assert_eq!(separate_resp.json()["result"]["interval"], "15");
+    assert_ne!(
+        encoded_resp.json()["result"]["call"],
+        separate_resp.json()["result"]["call"]
+    );
+    assert_eq!(
+        inner.table_calls.load(Ordering::SeqCst) - calls_before_collision,
+        2
+    );
 }
 
 #[tokio::test(start_paused = true)]

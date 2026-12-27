@@ -439,7 +439,8 @@ pub fn text_schedule(schedule: &Schedule, options: &TextScheduleOptions, tz: &Ti
     let mut out = String::with_capacity(schedule.points.len() * per_point + 1024);
 
     // Precompute special times (same order as SPECIAL_TIMES) for O(1)-alloc row lookup.
-    let mut specials: [(i64, Color, &'static str); 14] = [(0, Color::White, ""); 14];
+    let mut specials: [(i64, Color, &'static str); SPECIAL_TIMES.len()] =
+        [(0, Color::White, ""); SPECIAL_TIMES.len()];
     let mut specials_len = 0usize;
     for (key, marker) in SPECIAL_TIMES {
         if let Some(t) = schedule.times.ms(key) {
@@ -450,10 +451,16 @@ pub fn text_schedule(schedule: &Schedule, options: &TextScheduleOptions, tz: &Ti
     let specials = &specials[..specials_len];
 
     // Constant-offset fast path across the schedule points (exact fallback on DST days).
-    let fast_offset = match (schedule.points.first(), schedule.points.last()) {
-        (Some(first), Some(last)) => constant_offset_secs(tz, first.time, last.time),
-        _ => None,
-    };
+    let fast_offset = schedule
+        .points
+        .iter()
+        .fold(None::<(Timestamp, Timestamp)>, |acc, p| {
+            Some(match acc {
+                Some((min_ts, max_ts)) => (min_ts.min(p.time), max_ts.max(p.time)),
+                None => (p.time, p.time),
+            })
+        })
+        .and_then(|(min_ts, max_ts)| constant_offset_secs(tz, min_ts, max_ts));
 
     // Header lines
     if color_on {
@@ -565,8 +572,8 @@ pub fn text_schedule(schedule: &Schedule, options: &TextScheduleOptions, tz: &Ti
     }
 
     // Special times two-column block
-    let mut all_special: [(&str, &str, Color, Timestamp); 15] =
-        [("", "", Color::White, Timestamp::UNIX_EPOCH); 15];
+    let mut all_special: [(&str, &str, Color, Timestamp); SPECIAL_TIMES.len() + 1] =
+        [("", "", Color::White, Timestamp::UNIX_EPOCH); SPECIAL_TIMES.len() + 1];
     let mut all_len = 0usize;
     for (key, marker) in SPECIAL_TIMES {
         if let Some(t) = schedule.times.get(key) {
@@ -940,6 +947,32 @@ mod tests {
             if date_str == "2026-11-01" {
                 // 01:30 AM occurs twice on US fall-back day.
                 assert_eq!(plain.matches("\n01:30 AM ").count(), 2);
+            }
+
+            // Reversed/unsorted points must still detect DST transitions via (min_ts, max_ts).
+            sched.points.reverse();
+            let plain_rev = text_schedule(
+                &sched,
+                &TextScheduleOptions {
+                    csv: false,
+                    privacy_off: false,
+                    interval: Some("30".into()),
+                    color: false,
+                },
+                &tz,
+            );
+            for point in &sched.points {
+                let expected = format_local_time(point.time, &tz);
+                assert!(
+                    plain_rev.contains(&expected),
+                    "missing reversed local time {expected} on {date_str}"
+                );
+            }
+            if date_str == "2026-03-08" {
+                assert!(!plain_rev.contains("\n02:30 AM "));
+            }
+            if date_str == "2026-11-01" {
+                assert_eq!(plain_rev.matches("\n01:30 AM ").count(), 2);
             }
         }
     }

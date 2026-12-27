@@ -1105,6 +1105,58 @@ describe('DashboardStore', () => {
     expect(new Script('logEntries.length').runInContext(context)).toBe(0);
   });
 
+  it('flushes #log immediately when #activity is absent in minimal/headless DOMs', () => {
+    let textWrites = 0;
+    let logText = '';
+    const elements = new Map<string, Record<string, unknown>>();
+    const getElement = (id: string) => {
+      if (id === 'activity') return null;
+      let node = elements.get(id);
+      if (!node) {
+        node = {
+          value: '',
+          innerHTML: '',
+          style: {},
+          children: [],
+          options: [],
+          dataset: {},
+          setAttribute: vi.fn(),
+          getAttribute: () => null,
+        };
+        if (id === 'log') {
+          Object.defineProperty(node, 'textContent', {
+            get: () => logText,
+            set: (v: string) => {
+              textWrites++;
+              logText = v;
+            },
+          });
+        } else {
+          node.textContent = '';
+        }
+        elements.set(id, node);
+      }
+      return node;
+    };
+    const context = createContext({
+      document: { getElementById: getElement, querySelectorAll: () => [], documentElement: { dataset: {} } },
+      fetch: async () => ({ ok: true, json: async () => ({ ok: true, result: {} }) }),
+      AbortSignal,
+      setInterval: () => 1,
+      setTimeout: () => 1,
+      clearTimeout: () => undefined,
+      console,
+    });
+    new Script(dashboardJs).runInContext(context);
+    textWrites = 0;
+    logText = '';
+
+    new Script('log("Headless action", { ok: true });').runInContext(context);
+    expect(textWrites).toBe(1);
+    expect(logText).toContain('Headless action');
+    expect(new Script('logDirty').runInContext(context)).toBe(false);
+  });
+
   it('toggles selection chip aria-pressed in place and batches multi-light preset recall with legacy fallback', async () => {
     let innerHtmlSets = 0;
     const makeBtn = () => {

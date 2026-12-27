@@ -1639,6 +1639,7 @@ async fn library_route(
             (None, None) => saved.states,
             (Some(_), Some(_)) => unreachable!(),
         };
+        controller.validate_recall(&states, seconds)?;
         let keys: Vec<String> = states.keys().cloned().collect();
         state.programs.cancel_targets(&keys).await;
         let result = match seconds {

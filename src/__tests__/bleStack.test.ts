@@ -2238,12 +2238,33 @@ describe('LocalLibrary runtime dirty-checking and batched persistence', () => {
       expect(sceneRetarget.status).toBe(400);
       expect(String(sceneRetarget.json.error)).toContain('single-fixture preset');
 
-      // Incompatible destination fixture (HSI preset onto bi-color desk): rejected BEFORE any BLE write!
+      // Incompatible destination fixture (HSI preset onto bi-color desk) & nonexistent target:
+      // rejected BEFORE any BLE write AND without cancelling running programs on valid targets!
+      const prog = await call('POST', '/programs', {
+        kind: 'timeline',
+        targets: ['back'],
+        duration: 20,
+        steps: [{ at: 0, action: 'on', args: {} }],
+      });
+      expect(prog.status).toBe(202);
+      const jobId = (prog.json.result as { id: string }).id;
+      await vi.waitFor(async () => {
+        const st = await call('GET', `/programs/${jobId}`);
+        expect((st.json.result as { state: string }).state).toBe('running');
+      });
+
       link.send.mockClear();
       const badTarget = await call('POST', '/library/presets/teal/recall', { targets: ['back', 'desk'] });
       expect(badTarget.status).toBe(400);
       expect(String(badTarget.json.error)).toContain('200x desk');
       expect(link.send).not.toHaveBeenCalled();
+      const stillRunningAfterIncompatible = await call('GET', `/programs/${jobId}`);
+      expect((stillRunningAfterIncompatible.json.result as { state: string }).state).toBe('running');
+
+      const missingTarget = await call('POST', '/library/presets/warm/recall', { targets: ['back', 'nonexistent'] });
+      expect(missingTarget.status).toBe(400);
+      const stillRunningAfterMissing = await call('GET', `/programs/${jobId}`);
+      expect((stillRunningAfterMissing.json.result as { state: string }).state).toBe('running');
     } finally {
       await server.stopPrograms();
     }
@@ -2255,6 +2276,12 @@ describe('LocalLibrary runtime dirty-checking and batched persistence', () => {
     let statusCalls = 0;
     let tableCalls = 0;
     let version = 0;
+    let failNextUpdate = false;
+    let failNextTick = false;
+    let enteredMutator: Promise<void> | undefined;
+    let signalEnteredMutator: (() => void) | undefined;
+    let updateGate: Promise<void> | undefined;
+    let releaseUpdateGate: (() => void) | undefined;
     let releaseGate: (() => void) | undefined;
     const gate = new Promise<void>((resolve) => {
       releaseGate = resolve;
@@ -2313,10 +2340,22 @@ describe('LocalLibrary runtime dirty-checking and batched persistence', () => {
         >;
       },
       updateCircadianSettings: async () => {
+        signalEnteredMutator?.();
+        if (updateGate) await updateGate;
+        if (failNextUpdate) {
+          failNextUpdate = false;
+          throw new Error('simulated settings failure');
+        }
         version++;
         return makeStatus();
       },
       circadianTick: async () => {
+        signalEnteredMutator?.();
+        if (updateGate) await updateGate;
+        if (failNextTick) {
+          failNextTick = false;
+          throw new Error('simulated tick failure');
+        }
         version++;
         return makeStatus();
       },
@@ -2407,6 +2446,53 @@ describe('LocalLibrary runtime dirty-checking and batched persistence', () => {
       await call('POST', '/dashboard/circadian/tick', {});
       const tableAfterTick = await call('GET', '/dashboard/circadian/table?date=2026-07-01');
       expect((tableAfterTick.json.result as { activeCurve: string }).activeCurve).toBe('curve-v2');
+
+      // Failed settings update and failed tick still invalidate entries populated while in-flight
+      failNextUpdate = true;
+      enteredMutator = new Promise<void>((resolve) => {
+        signalEnteredMutator = resolve;
+      });
+      updateGate = new Promise<void>((resolve) => {
+        releaseUpdateGate = resolve;
+      });
+      const failingSettings = call('POST', '/dashboard/circadian/settings', { curve: 'broken' });
+      await enteredMutator;
+      const statusBeforeFail = statusCalls;
+      const tableBeforeFail = tableCalls;
+      await call('GET', '/dashboard/circadian');
+      await call('GET', '/dashboard/circadian/table?date=2026-07-01');
+      expect(statusCalls).toBe(statusBeforeFail + 1);
+      expect(tableCalls).toBe(tableBeforeFail + 1);
+      releaseUpdateGate?.();
+      updateGate = undefined;
+      expect((await failingSettings).status).toBe(400);
+      await call('GET', '/dashboard/circadian');
+      await call('GET', '/dashboard/circadian/table?date=2026-07-01');
+      expect(statusCalls).toBe(statusBeforeFail + 2);
+      expect(tableCalls).toBe(tableBeforeFail + 2);
+
+      failNextTick = true;
+      enteredMutator = new Promise<void>((resolve) => {
+        signalEnteredMutator = resolve;
+      });
+      updateGate = new Promise<void>((resolve) => {
+        releaseUpdateGate = resolve;
+      });
+      const failingTick = call('POST', '/dashboard/circadian/tick', {});
+      await enteredMutator;
+      const statusBeforeTickFail = statusCalls;
+      const tableBeforeTickFail = tableCalls;
+      await call('GET', '/dashboard/circadian');
+      await call('GET', '/dashboard/circadian/table?date=2026-07-01');
+      expect(statusCalls).toBe(statusBeforeTickFail + 1);
+      expect(tableCalls).toBe(tableBeforeTickFail + 1);
+      releaseUpdateGate?.();
+      updateGate = undefined;
+      expect((await failingTick).status).toBe(400);
+      await call('GET', '/dashboard/circadian');
+      await call('GET', '/dashboard/circadian/table?date=2026-07-01');
+      expect(statusCalls).toBe(statusBeforeTickFail + 2);
+      expect(tableCalls).toBe(tableBeforeTickFail + 2);
     } finally {
       await server.stopPrograms();
     }

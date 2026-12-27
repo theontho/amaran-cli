@@ -2049,16 +2049,15 @@ impl VerifiedController {
         .await
     }
 
-    async fn restore_now(
+    fn plan_restore(
         &self,
-        states: States<FixtureState>,
-        signal: Option<&Signal>,
-    ) -> Result<States<FixtureState>> {
+        states: &States<FixtureState>,
+    ) -> Result<Vec<(MeshLight, &'static str, Args, FixtureState)>> {
         if states.is_empty() {
             return Err(BleError::msg("Saved lighting state is empty"));
         }
         let mut actions = Vec::new();
-        for (key, state) in &states {
+        for (key, state) in states {
             let light = self.light(key)?;
             self.ensure_connected(&light)?;
             if let Some(fan) = &state.fan {
@@ -2111,6 +2110,61 @@ impl VerifiedController {
             validate_action(&light, action, &body)?;
             actions.push((light, action, body, state.clone()));
         }
+        Ok(actions)
+    }
+
+    /// Pre-validates fixture existence, connectedness, capabilities, and static fan
+    /// constraints for a preset/scene recall before cancelling running programs.
+    pub fn validate_recall(
+        &self,
+        states: &States<FixtureState>,
+        seconds: Option<f64>,
+    ) -> Result<()> {
+        match seconds {
+            None => {
+                self.plan_restore(states)?;
+                Ok(())
+            }
+            Some(seconds) => {
+                range(Some(seconds), "transition seconds", 0.5, 20.0)?;
+                let keys: Vec<String> = states.keys().cloned().collect();
+                let lights = self.connected_lights(&keys)?;
+                if lights.is_empty() {
+                    return Err(BleError::msg("Scene transition requires targets"));
+                }
+                for light in &lights {
+                    let to = &states[&light.key];
+                    validate_action(
+                        light,
+                        Self::mode_action(to.mode),
+                        &Self::steady_body(light, to)?,
+                    )?;
+                    if !capabilities(light).gm_support && to.gm.is_some_and(|gm| gm != 0) {
+                        return Err(BleError::msg("Target fixture does not support G/M"));
+                    }
+                    if let Some(target_fan) = &to.fan {
+                        validate_fan_setting(target_fan.mode, target_fan.rpm)?;
+                        if stopped_fan(target_fan.mode, target_fan.rpm)
+                            && !to.sleep
+                            && to.intensity > 0
+                        {
+                            return Err(BleError::msg(
+                                "Stopped fan cannot accompany an emitting scene",
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    async fn restore_now(
+        &self,
+        states: States<FixtureState>,
+        signal: Option<&Signal>,
+    ) -> Result<States<FixtureState>> {
+        let actions = self.plan_restore(&states)?;
         for (light, _, _, state) in &actions {
             let Some(fan) = &state.fan else { continue };
             let observed = self.read_fan(light.address, signal).await?;

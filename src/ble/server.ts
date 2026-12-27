@@ -586,9 +586,15 @@ export function createBleServer(
       }
       if (route === '/dashboard/circadian/settings' && request.method === 'POST') {
         if (!options.updateCircadianSettings) throw new Error('Circadian settings are unavailable');
+        const body = await bodyOf(request);
         invalidateCircadianCache();
-        const updated = await options.updateCircadianSettings(await bodyOf(request));
-        const genAfter = invalidateCircadianCache();
+        let updated: CircadianDashboardStatus;
+        let genAfter = 0;
+        try {
+          updated = await options.updateCircadianSettings(body);
+        } finally {
+          genAfter = invalidateCircadianCache();
+        }
         const payload = Buffer.from(JSON.stringify({ ok: true, result: updated }), 'utf8');
         if (circadianGeneration === genAfter) {
           circadianStatusCache = { expiresAt: Date.now() + CIRCADIAN_CACHE_TTL_MS, payload };
@@ -600,8 +606,13 @@ export function createBleServer(
       if (route === '/dashboard/circadian/tick' && request.method === 'POST') {
         if (!options.circadianTick) throw new Error('Circadian tick is unavailable');
         invalidateCircadianCache();
-        const updated = await options.circadianTick();
-        const genAfter = invalidateCircadianCache();
+        let updated: CircadianDashboardStatus;
+        let genAfter = 0;
+        try {
+          updated = await options.circadianTick();
+        } finally {
+          genAfter = invalidateCircadianCache();
+        }
         const payload = Buffer.from(JSON.stringify({ ok: true, result: updated }), 'utf8');
         if (circadianGeneration === genAfter) {
           circadianStatusCache = { expiresAt: Date.now() + CIRCADIAN_CACHE_TTL_MS, payload };
@@ -984,6 +995,7 @@ export function createBleServer(
               }
               return saved.states;
             })();
+            controller.validateRecall(states, body.seconds);
             await programs.cancelTargets(Object.keys(states));
             const result =
               body.seconds === undefined

@@ -47,42 +47,18 @@ fn local_calendar_date(ms: i64) -> String {
     format!("{:04}-{:02}-{:02}", d.year(), d.month(), d.day())
 }
 
-fn canonical_table_key(query: &BTreeMap<String, String>, now: i64) -> String {
-    let mut key = String::new();
-    let has_date = query.get("date").is_some_and(|v| !v.trim().is_empty());
-    let mut emitted_date = has_date;
-    let today = if has_date {
-        String::new()
-    } else {
-        local_calendar_date(now)
-    };
+type TableCacheKey = BTreeMap<String, String>;
+
+fn canonical_table_key(query: &BTreeMap<String, String>, now: i64) -> TableCacheKey {
+    let mut key = BTreeMap::new();
     for (k, raw_v) in query {
         let v = raw_v.trim();
-        if !emitted_date && k.as_str() > "date" {
-            if !key.is_empty() {
-                key.push('&');
-            }
-            key.push_str("date=");
-            key.push_str(&today);
-            emitted_date = true;
+        if !v.is_empty() {
+            key.insert(k.clone(), v.to_owned());
         }
-        if v.is_empty() {
-            continue;
-        }
-        if !key.is_empty() {
-            key.push('&');
-        }
-        key.push_str(k);
-        key.push('=');
-        key.push_str(v);
     }
-    if !emitted_date {
-        if !key.is_empty() {
-            key.push('&');
-        }
-        key.push_str("date=");
-        key.push_str(&today);
-    }
+    key.entry("date".to_owned())
+        .or_insert_with(|| local_calendar_date(now));
     key
 }
 
@@ -154,8 +130,8 @@ struct CacheState {
     next_flight_id: u64,
     status_entry: Option<(i64, Bytes)>,
     status_inflight: Option<InFlight>,
-    table_entries: IndexMap<String, (i64, Bytes)>,
-    table_inflight: HashMap<String, InFlight>,
+    table_entries: IndexMap<TableCacheKey, (i64, Bytes)>,
+    table_inflight: HashMap<TableCacheKey, InFlight>,
 }
 
 /// Cancel-safe guard for an in-flight status computation. If the leader future
@@ -210,7 +186,7 @@ impl Drop for StatusFlightGuard<'_> {
 /// Cancel-safe guard for an in-flight schedule table computation.
 struct TableFlightGuard<'a> {
     cache: &'a Mutex<CacheState>,
-    key: String,
+    key: TableCacheKey,
     flight_id: u64,
     generation: u64,
     tx: Option<watch::Sender<Option<FlightResult>>>,
@@ -412,7 +388,7 @@ impl CachedCircadian {
     fn begin_table_flight<'a>(
         &'a self,
         state: &mut CacheState,
-        key: String,
+        key: TableCacheKey,
     ) -> FlightAction<TableFlightGuard<'a>> {
         if let Some(flight) = state.table_inflight.get(&key)
             && flight.generation == state.generation
@@ -451,15 +427,19 @@ impl CircadianService for CachedCircadian {
     }
     async fn update_settings(&self, body: Args) -> Result<Value> {
         self.invalidate();
-        self.inner.update_settings(body).await?;
-        self.inner.refresh();
+        let result = self.inner.update_settings(body).await;
+        if result.is_ok() {
+            self.inner.refresh();
+        }
         let generation = self.invalidate();
+        result?;
         self.refresh_cached(generation).await
     }
     async fn tick(&self) -> Result<Value> {
         self.invalidate();
-        self.inner.tick().await?;
+        let result = self.inner.tick().await;
         let generation = self.invalidate();
+        result?;
         self.refresh_cached(generation).await
     }
     async fn schedule_table(&self, query: &BTreeMap<String, String>) -> Result<Value> {
@@ -632,5 +612,108 @@ mod tests {
         cached.tick().await.unwrap();
         let after_tick = cached.schedule_table(&q0).await.unwrap();
         assert_eq!(after_tick["tick"], 1);
+    }
+
+    #[tokio::test]
+    async fn table_cache_key_prevents_delimiter_collision() {
+        let inner = Arc::new(StaleRaceService {
+            ticks: AtomicUsize::new(0),
+            status_calls: AtomicUsize::new(0),
+            table_calls: AtomicUsize::new(0),
+            gate_first_status: false,
+            release_first: Notify::new(),
+            entered_table: Notify::new(),
+            release_table: Notify::new(),
+        });
+        let cached = Arc::new(CachedCircadian::new(inner.clone()));
+
+        let encoded_value_query = BTreeMap::from([
+            ("date".into(), "2026-06-21".into()),
+            ("foo".into(), "1&interval=15".into()),
+        ]);
+        let distinct_params_query = BTreeMap::from([
+            ("date".into(), "2026-06-21".into()),
+            ("foo".into(), "1".into()),
+            ("interval".into(), "15".into()),
+        ]);
+
+        let first = cached.schedule_table(&encoded_value_query).await.unwrap();
+        let second = cached.schedule_table(&distinct_params_query).await.unwrap();
+        assert_eq!(first["interval"], "");
+        assert_eq!(second["interval"], "15");
+        assert_ne!(first["call"], second["call"]);
+        assert_eq!(inner.table_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_update_settings_and_tick_still_invalidate_caches() {
+        struct FailingMutator {
+            status_calls: AtomicUsize,
+            table_calls: AtomicUsize,
+            entered_mutator: Notify,
+            release_mutator: Notify,
+        }
+        #[async_trait]
+        impl CircadianService for FailingMutator {
+            async fn status(&self) -> Result<Value> {
+                let n = self.status_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "statusCall": n }))
+            }
+            async fn schedule_table(&self, _query: &BTreeMap<String, String>) -> Result<Value> {
+                let n = self.table_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "tableCall": n }))
+            }
+            async fn update_settings(&self, _body: Args) -> Result<Value> {
+                self.entered_mutator.notify_one();
+                self.release_mutator.notified().await;
+                Err(BleError::msg("simulated update failure"))
+            }
+            async fn tick(&self) -> Result<Value> {
+                self.entered_mutator.notify_one();
+                self.release_mutator.notified().await;
+                Err(BleError::msg("simulated tick failure"))
+            }
+            fn supports_tick(&self) -> bool {
+                true
+            }
+        }
+
+        let inner = Arc::new(FailingMutator {
+            status_calls: AtomicUsize::new(0),
+            table_calls: AtomicUsize::new(0),
+            entered_mutator: Notify::new(),
+            release_mutator: Notify::new(),
+        });
+        let cached = Arc::new(CachedCircadian::new(inner.clone()));
+        let q = BTreeMap::from([("date".into(), "2026-06-21".into())]);
+
+        // Start a settings update that will fail, populate caches while it is in-flight, then fail it.
+        let update_task = {
+            let cached = cached.clone();
+            tokio::spawn(async move { cached.update_settings(Args::new()).await })
+        };
+        inner.entered_mutator.notified().await;
+        assert_eq!(cached.status().await.unwrap()["statusCall"], 0);
+        assert_eq!(cached.schedule_table(&q).await.unwrap()["tableCall"], 0);
+        inner.release_mutator.notify_one();
+        assert!(update_task.await.unwrap().is_err());
+
+        // Caches populated during the failed update must have been invalidated.
+        assert_eq!(cached.status().await.unwrap()["statusCall"], 1);
+        assert_eq!(cached.schedule_table(&q).await.unwrap()["tableCall"], 1);
+
+        // Same check for a failing tick.
+        let tick_task = {
+            let cached = cached.clone();
+            tokio::spawn(async move { cached.tick().await })
+        };
+        inner.entered_mutator.notified().await;
+        assert_eq!(cached.status().await.unwrap()["statusCall"], 2);
+        assert_eq!(cached.schedule_table(&q).await.unwrap()["tableCall"], 2);
+        inner.release_mutator.notify_one();
+        assert!(tick_task.await.unwrap().is_err());
+
+        assert_eq!(cached.status().await.unwrap()["statusCall"], 3);
+        assert_eq!(cached.schedule_table(&q).await.unwrap()["tableCall"], 3);
     }
 }

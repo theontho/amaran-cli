@@ -764,13 +764,10 @@ export class VerifiedController {
     return this.serialize(() => this.restoreNow(states, signal), signal);
   }
 
-  private async restoreNow(
-    states: Record<string, FixtureState>,
-    signal?: AbortSignal
-  ): Promise<Record<string, FixtureState>> {
+  private planRestore(states: Record<string, FixtureState>) {
     const entries = Object.entries(states);
     if (!entries.length) throw new Error('Saved lighting state is empty');
-    const actions = entries.map(([key, state]) => {
+    return entries.map(([key, state]) => {
       const light = this.light(key);
       this.ensureConnected(light);
       if (state.fan) {
@@ -806,6 +803,35 @@ export class VerifiedController {
       validateAction(light, action, body);
       return { light, action, body, state };
     });
+  }
+
+  validateRecall(states: Record<string, FixtureState>, seconds?: number): void {
+    if (seconds === undefined) {
+      this.planRestore(states);
+      return;
+    }
+    numberInRange(seconds, 'transition seconds', 0.5, 20);
+    const lights = this.connectedLights(Object.keys(states));
+    if (!lights.length) throw new Error('Scene transition requires targets');
+    for (const light of lights) {
+      const to = states[light.key];
+      validateAction(light, to.mode, this.steadyBody(light, to));
+      if (!capabilities(light).gm_support && to.gm !== undefined && to.gm !== 0)
+        throw new Error('Target fixture does not support G/M');
+      if (to.fan) {
+        FanSettingSchema.parse(to.fan);
+        if ((to.fan.mode === 'off' || (to.fan.mode === 'manual' && to.fan.rpm === 0)) && !to.sleep && to.intensity > 0)
+          throw new Error('Stopped fan cannot accompany an emitting scene');
+      }
+    }
+  }
+
+  private async restoreNow(
+    states: Record<string, FixtureState>,
+    signal?: AbortSignal
+  ): Promise<Record<string, FixtureState>> {
+    const entries = Object.entries(states);
+    const actions = this.planRestore(states);
     const result: Record<string, FixtureState> = {};
     for (const { light, state } of actions) {
       if (!state.fan) continue;

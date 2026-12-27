@@ -68,7 +68,8 @@ const log = (label, value) => {
   while (logEntries.length > LOG_MAX_ENTRIES || (logEntries.length > 1 && logTotalChars > LOG_MAX_TOTAL_CHARS)) {
     logTotalChars -= logEntries.pop().length;
   }
-  if ($('activity')?.open) flushLog();
+  const activity = $('activity');
+  if (!activity || activity.open) flushLog();
   else logDirty = true;
 };
 function showAuthGate(visible, message = '') {
@@ -1946,12 +1947,12 @@ function rebuildTargets() {
     } else {
       const allPressed = String(all);
       if (selectionAllBtn && selectionAllBtn.getAttribute?.('aria-pressed') !== allPressed) {
-        selectionAllBtn.setAttribute('aria-pressed', allPressed);
+        selectionAllBtn.setAttribute?.('aria-pressed', allPressed);
       }
       for (const [key, entry] of selectionLightBtns) {
         const nextPressed = String(!entry.away && !all && keySet.has(key));
         if (entry.btn.getAttribute?.('aria-pressed') !== nextPressed) {
-          entry.btn.setAttribute('aria-pressed', nextPressed);
+          entry.btn.setAttribute?.('aria-pressed', nextPressed);
         }
       }
     }
