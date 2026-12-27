@@ -50,6 +50,7 @@ class LightController extends LightControllerCommands {
   private sceneList: unknown[] = [];
   private nodeConfigs: Map<string, NodeConfig> = new Map();
   private commandCallbacks: Map<string, CommandCallback[]> = new Map();
+  private pendingWaiters: Set<() => void> = new Set();
   private pendingQueue: PendingCommand[] = [];
   private onInitializedCallback?: () => void;
   private debug: boolean = false;
@@ -136,6 +137,8 @@ class LightController extends LightControllerCommands {
       }
     } catch (error) {
       console.error('Error parsing message:', error);
+    } finally {
+      this.notifyIfNoPending();
     }
   }
 
@@ -222,17 +225,28 @@ class LightController extends LightControllerCommands {
   }
 
   private waitForPendingCommands(timeout: number): Promise<void> {
+    if (this.commandCallbacks.size === 0 || timeout <= 0) {
+      return Promise.resolve();
+    }
     return new Promise((resolve) => {
-      const start = Date.now();
-      const checkPendingCommands = () => {
-        if (this.commandCallbacks.size === 0 || Date.now() - start >= timeout) {
-          resolve();
-        } else {
-          setTimeout(checkPendingCommands, 100);
-        }
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.pendingWaiters.delete(finish);
+        this.ws.removeListener('close', finish);
+        resolve();
       };
-      checkPendingCommands();
+      const timer = setTimeout(finish, timeout);
+      this.pendingWaiters.add(finish);
+      this.ws.once('close', finish);
     });
+  }
+
+  private notifyIfNoPending() {
+    if (this.commandCallbacks.size > 0 || this.pendingWaiters.size === 0) return;
+    for (const finish of [...this.pendingWaiters]) finish();
   }
 
   protected sendCommand(nodeId: string | undefined, type: CommandType, args?: CommandArgs, callback?: CommandCallback) {
