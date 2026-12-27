@@ -981,6 +981,602 @@ describe('DashboardStore', () => {
     expect(mustQuery(deskCard, '[data-card-kelvin]').disabled).toBe(true);
     expect(new Script('$("connection").textContent').runInContext(context)).toBe('Connected (1/2 lights)');
   });
+
+  it('uses SSE-aware 60s reconcile, suspends polling and SSE after 5s hidden, falls back on SSE drop, and bounds fleet actions', async () => {
+    type MiniNode = {
+      tag: string;
+      value: string;
+      checked: boolean;
+      min: string;
+      max: string;
+      step: string;
+      disabled: boolean;
+      hidden: boolean;
+      textContent: string;
+      className: string;
+      innerHTML: string;
+      dataset: Record<string, string>;
+      children: MiniNode[];
+      options: { value: string }[];
+      attrs: Map<string, string>;
+      style: { setProperty: () => void; background?: string };
+      classList: { add: () => void; remove: () => void };
+      setAttribute: (k: string, v: string) => void;
+      getAttribute: (k: string) => string | null;
+      removeAttribute: (k: string) => void;
+      hasAttribute: (k: string) => boolean;
+      append: (...nodes: MiniNode[]) => void;
+      addEventListener: () => void;
+      focus: () => void;
+      querySelector: (sel: string) => MiniNode | null;
+      querySelectorAll: (sel: string) => MiniNode[];
+      onclick?: () => unknown;
+      onchange?: () => unknown;
+    };
+
+    const makeNode = (tag = 'div', attrs: Record<string, string> = {}): MiniNode => {
+      const attrMap = new Map(Object.entries(attrs));
+      const node: MiniNode = {
+        tag,
+        value: attrs.value ?? '',
+        checked: false,
+        min: attrs.min ?? '0',
+        max: attrs.max ?? '100',
+        step: attrs.step ?? '1',
+        disabled: false,
+        hidden: false,
+        textContent: '',
+        className: '',
+        innerHTML: '',
+        dataset: {},
+        children: [],
+        options: [],
+        attrs: attrMap,
+        style: { setProperty: () => undefined },
+        classList: { add: () => undefined, remove: () => undefined },
+        setAttribute: (k, v) => {
+          attrMap.set(k, String(v));
+        },
+        getAttribute: (k) => attrMap.get(k) ?? null,
+        removeAttribute: (k) => {
+          attrMap.delete(k);
+        },
+        hasAttribute: (k) => attrMap.has(k),
+        append: (...nodes) => {
+          node.children.push(...nodes);
+        },
+        addEventListener: () => undefined,
+        focus: () => undefined,
+        querySelector: (sel) => node.querySelectorAll(sel)[0] ?? null,
+        querySelectorAll: (sel) => {
+          const match = (c: MiniNode): boolean =>
+            sel.split(',').some((p) => {
+              const t = p.trim();
+              if (t.startsWith('[') && t.endsWith(']')) return c.hasAttribute(t.slice(1, -1));
+              if (t === '.card-controls') return c.className === 'card-controls';
+              if (t === 'p.on' || t === 'p.off') return c.tag === 'p' && c.className === t.slice(2);
+              return c.tag === t;
+            });
+          const out: MiniNode[] = [];
+          const walk = (p: MiniNode) => {
+            for (const c of p.children) {
+              if (match(c)) out.push(c);
+              walk(c);
+            }
+          };
+          walk(node);
+          return out;
+        },
+      };
+      return node;
+    };
+
+    const makeHarness = (
+      lightCount: number,
+      features: Record<string, boolean> = {},
+      options: { circadianMaxByLight?: Record<string, number> } = {}
+    ) => {
+      const elements = new Map<string, MiniNode>();
+      const getElement = (id: string) => {
+        let el = elements.get(id);
+        if (!el) {
+          el = makeNode('div');
+          if (id === 'kelvin') el.value = '4000';
+          if (id === 'automatic-brightness') el.value = '50';
+          if (id === 'gm') el.value = '0';
+          if (id === 'brightness') el.value = '50';
+          elements.set(id, el);
+        }
+        return el;
+      };
+      const root = getElement('fixture-cards');
+      Object.defineProperty(root, 'textContent', {
+        get: () => '',
+        set: (v: string) => {
+          if (v === '') root.children.length = 0;
+        },
+      });
+      const createElement = (tag: string) => {
+        const node = makeNode(tag);
+        if (tag === 'article') {
+          Object.defineProperty(node, 'innerHTML', {
+            get: () => '',
+            set: () => {
+              const controls = makeNode('div');
+              controls.className = 'card-controls';
+              controls.append(
+                makeNode('input', { 'data-card-brightness': '', min: '0', max: '100', step: '1', value: '0' }),
+                makeNode('output', { 'data-card-brightness-output': '' }),
+                makeNode('input', { 'data-card-lux-target': '', min: '0', max: '1', step: '1', value: '0' }),
+                makeNode('output', { 'data-card-lux-output': '' }),
+                makeNode('input', { 'data-card-kelvin': '', min: '2500', max: '7500', step: '100', value: '3200' }),
+                makeNode('output', { 'data-card-kelvin-output': '' })
+              );
+              const wrap = makeNode('label', { 'data-card-circadian-wrap': '' });
+              wrap.append(
+                makeNode('input', { 'data-card-circadian-follow': '' }),
+                makeNode('span', { 'data-card-circadian-label': '' })
+              );
+              const metrics = makeNode('p', { 'data-card-metrics': '' });
+              metrics.append(makeNode('strong', { 'data-card-lux': '' }), makeNode('span', { 'data-card-fan': '' }));
+              node.children = [
+                makeNode('h3', { 'data-card-name': '' }),
+                makeNode('p', { 'data-card-meta': '' }),
+                makeNode('button', { 'data-card-power': '' }),
+                makeNode('p', { 'data-card-summary': '' }),
+                metrics,
+                wrap,
+                controls,
+              ];
+            },
+          });
+        }
+        return node;
+      };
+
+      const lights = Array.from({ length: lightCount }, (_, i) => ({
+        key: `l${i + 1}`,
+        name: `Light ${i + 1}`,
+        model: i % 2 === 0 ? 'ray-120c' : '200x-s',
+        capabilities: {
+          cct_min: i % 2 === 0 ? 2300 : 2700,
+          cct_max: i % 2 === 0 ? 10000 : 6500,
+          cct_step: 100,
+          hsi_support: i % 2 === 0,
+          gm_support: i % 2 === 0,
+          effects: ['fire'],
+        },
+        luxCalibration: { 2300: 4770, 5600: 6520 },
+      }));
+      const lighting: Record<string, Record<string, unknown>> = Object.fromEntries(
+        lights.map((l) => [
+          l.key,
+          { sleep: false, intensity: 400, mode: 'cct', cct: 4000, gm: 0, observedAt: '2026-12-27T12:00:00.000Z' },
+        ])
+      );
+      const overrides = Object.fromEntries(lights.map((l) => [l.key, 0]));
+      const circadianPayload = {
+        generatedAt: '2026-12-27T12:00:00.000Z',
+        service: { healthy: true, active: true, curve: 'cie-daylight', lastTarget: { cct: 5000, intensity: 25 } },
+        current: { cct: 5000, intensity: 25, curve: 'cie-daylight', weatherActive: false },
+        settings: {
+          enabled: true,
+          curve: 'cie-daylight',
+          weather: false,
+          intervalSeconds: 60,
+          cctMin: 2000,
+          cctMax: 6500,
+          extendCctBelowNative: true,
+          extendCctAboveNative: true,
+          intensityMin: 5,
+          intensityMax: 25,
+          manualOverrideMinutes: 30,
+          circadianMaxByLight: options.circadianMaxByLight ?? {},
+        },
+        schedule: { intensityLimit: 25, points: [] },
+      };
+
+      let now = 1_000_000;
+      let nextId = 1;
+      const timeouts = new Map<number, { id: number; at: number; fn: () => void }>();
+      const intervals = new Map<number, { id: number; period: number; nextAt: number; fn: () => void }>();
+
+      class FakeDate extends Date {
+        constructor(...args: [] | [string | number | Date]) {
+          super(args.length ? (args[0] as string | number | Date) : now);
+        }
+        static override now() {
+          return now;
+        }
+      }
+
+      const sseInstances: Array<{
+        closed: boolean;
+        onopen?: () => void;
+        onerror?: () => void;
+        close: () => void;
+        emit: (type: string, data: unknown) => void;
+      }> = [];
+      class FakeEventSource {
+        closed = false;
+        onopen?: () => void;
+        onerror?: () => void;
+        private listeners = new Map<string, Array<(e: { data: string }) => void>>();
+        constructor(public url: string) {
+          sseInstances.push(this);
+        }
+        addEventListener(type: string, fn: (e: { data: string }) => void) {
+          const list = this.listeners.get(type) ?? [];
+          list.push(fn);
+          this.listeners.set(type, list);
+        }
+        close() {
+          this.closed = true;
+        }
+        emit(type: string, data: unknown) {
+          if (this.closed) return;
+          for (const fn of this.listeners.get(type) ?? []) fn({ data: JSON.stringify(data) });
+        }
+      }
+
+      const tabs = ['lights', 'circadian', 'controls', 'settings'].map((name) => {
+        const t = makeNode('button');
+        t.dataset = { tab: name };
+        return t;
+      });
+      const docListeners = new Map<string, Array<() => void>>();
+      const doc = {
+        hidden: false,
+        body: {},
+        documentElement: { dataset: { view: 'lights' } },
+        title: '',
+        activeElement: null,
+        getElementById: getElement,
+        querySelectorAll: (sel: string) => (sel === '[data-tab]' ? tabs : []),
+        createElement,
+        addEventListener: (type: string, fn: () => void) => {
+          const list = docListeners.get(type) ?? [];
+          list.push(fn);
+          docListeners.set(type, list);
+        },
+      };
+
+      const routes: string[] = [];
+      const requests: Array<{ route: string; method?: string; body?: unknown }> = [];
+      let inFlight = 0;
+      let peakInFlight = 0;
+      let deferred: Array<() => void> | null = null;
+
+      const fetch = vi.fn(async (route: string, init?: { method?: string; body?: string }) => {
+        const base = route.split('?')[0];
+        const parsedBody = init?.body ? (JSON.parse(init.body) as unknown) : undefined;
+        routes.push(base);
+        requests.push({ route: base, method: init?.method, body: parsedBody });
+        inFlight++;
+        if (inFlight > peakInFlight) peakInFlight = inFlight;
+        const finish = () => {
+          inFlight--;
+          let body: unknown = { ok: true, result: {} };
+          if (base === '/dashboard/auth') body = { ok: true, result: { authRequired: false, authenticated: true } };
+          else if (base === '/dashboard/settings')
+            body = {
+              ok: true,
+              result: {
+                title: 'Studio',
+                font: 'system',
+                refreshSeconds: 10,
+                defaultTransitionSeconds: 2,
+                fixtureOrder: lights.map((l) => l.key),
+                fixtureLabels: {},
+              },
+            };
+          else if (base === '/health') body = { ok: true, connected: true, features, lights, groups: [] };
+          else if (base === '/dashboard/status-cache' || base === '/dashboard/status')
+            body = {
+              ok: true,
+              result: {
+                version: 1,
+                updatedAt: '2026-12-27T12:00:00.000Z',
+                connected: true,
+                lighting,
+                fans: {},
+                simulatedCct: {},
+                estimatedLux: {},
+              },
+            };
+          else if (base === '/dashboard/circadian') body = { ok: true, result: circadianPayload };
+          else if (base === '/overrides') body = { ok: true, result: overrides };
+          else if (base === '/auto-cct') {
+            const targetList =
+              (parsedBody as { targets?: Array<{ key: string; kelvin: number; brightness?: number }> } | undefined)
+                ?.targets ?? [];
+            const results: Record<string, unknown> = {};
+            for (const target of targetList) {
+              if (target.key === 'l2') {
+                results[target.key] = { error: 'Fixture timeout' };
+              } else if (target.key === 'l3') {
+                results[target.key] = { skipped: true, reason: 'manual-override' };
+              } else {
+                const isHsi = target.key === 'l1';
+                const nextState = isHsi
+                  ? {
+                      sleep: false,
+                      intensity: Math.round((target.brightness ?? 25) * 10),
+                      mode: 'hsi',
+                      hue: 20,
+                      sat: 90,
+                      observedAt: '2026-12-27T12:01:00.000Z',
+                    }
+                  : {
+                      sleep: false,
+                      intensity: Math.round((target.brightness ?? 25) * 10),
+                      mode: 'cct',
+                      cct: target.kelvin,
+                      observedAt: '2026-12-27T12:01:00.000Z',
+                    };
+                lighting[target.key] = nextState;
+                results[target.key] = {
+                  skipped: false,
+                  strategy: isHsi ? 'hsi' : 'cct',
+                  state: nextState,
+                };
+              }
+            }
+            body = { ok: true, verified: true, result: { results } };
+          } else if (base.endsWith('/auto-cct'))
+            body = {
+              ok: true,
+              verified: true,
+              result: {
+                skipped: false,
+                strategy: 'cct',
+                state: { sleep: false, intensity: 400, mode: 'cct', cct: 4000, observedAt: '2026-12-27T12:00:00.000Z' },
+              },
+            };
+          return { ok: true, status: 200, json: async () => body };
+        };
+        if (deferred && (base.startsWith('/lights/') || base === '/auto-cct')) {
+          return new Promise((resolve) => {
+            deferred?.push(() => resolve(finish()));
+          });
+        }
+        return finish();
+      });
+
+      const context = createContext({
+        document: doc,
+        window: { addEventListener: () => undefined },
+        location: { hash: '#lights' },
+        history: { replaceState: () => undefined },
+        localStorage: { getItem: () => null, setItem: () => undefined },
+        URLSearchParams,
+        EventSource: FakeEventSource,
+        fetch,
+        AbortSignal,
+        Date: FakeDate,
+        setTimeout: (fn: () => void, ms: number) => {
+          const id = nextId++;
+          timeouts.set(id, { id, at: now + Math.max(0, ms || 0), fn });
+          return id;
+        },
+        clearTimeout: (id: number) => timeouts.delete(id),
+        setInterval: (fn: () => void, ms: number) => {
+          const id = nextId++;
+          const period = Math.max(1, ms || 1);
+          intervals.set(id, { id, period, nextAt: now + period, fn });
+          return id;
+        },
+        clearInterval: (id: number) => intervals.delete(id),
+        console,
+      });
+
+      const flush = async () => {
+        for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+      };
+      const advance = async (ms: number) => {
+        const target = now + ms;
+        for (;;) {
+          let nextAt = Number.POSITIVE_INFINITY;
+          let kind: 't' | 'i' | null = null;
+          let chosenId = -1;
+          for (const t of timeouts.values()) {
+            if (t.at <= target && t.at < nextAt) {
+              nextAt = t.at;
+              kind = 't';
+              chosenId = t.id;
+            }
+          }
+          for (const iv of intervals.values()) {
+            if (iv.nextAt <= target && iv.nextAt < nextAt) {
+              nextAt = iv.nextAt;
+              kind = 'i';
+              chosenId = iv.id;
+            }
+          }
+          if (!kind) break;
+          now = nextAt;
+          if (kind === 't') {
+            const entry = timeouts.get(chosenId);
+            timeouts.delete(chosenId);
+            entry?.fn();
+          } else {
+            const entry = intervals.get(chosenId);
+            if (entry) {
+              entry.nextAt += entry.period;
+              entry.fn();
+            }
+          }
+          await flush();
+        }
+        now = target;
+      };
+      const setHidden = async (hidden: boolean) => {
+        doc.hidden = hidden;
+        for (const fn of docListeners.get('visibilitychange') ?? []) fn();
+        await flush();
+      };
+
+      return {
+        boot: async () => {
+          new Script(dashboardJs).runInContext(context);
+          await flush();
+          sseInstances.at(-1)?.onopen?.();
+          await flush();
+        },
+        tabs,
+        doc,
+        sseInstances,
+        routes,
+        requests,
+        getElement,
+        advance,
+        flush,
+        setHidden,
+        resetMetrics: () => {
+          routes.length = 0;
+          requests.length = 0;
+          inFlight = 0;
+          peakInFlight = 0;
+        },
+        getPeakInFlight: () => peakInFlight,
+        setDeferred: (arr: Array<() => void> | null) => {
+          deferred = arr;
+        },
+        run: <T = unknown>(code: string): T => new Script(code).runInContext(context) as T,
+      };
+    };
+
+    // 1. Visible + SSE connected: 60s reconcile on lights tab (only /health), immediate circadian refresh on tab switch
+    const h = makeHarness(4);
+    await h.boot();
+    h.resetMetrics();
+    await h.advance(60_000);
+    expect(h.routes).toEqual(['/health']);
+
+    // Switch to circadian tab -> immediately refreshes /dashboard/circadian and polls both on 60s reconcile
+    h.resetMetrics();
+    h.tabs[1].onclick?.();
+    await h.flush();
+    expect(h.routes).toContain('/dashboard/circadian');
+    h.resetMetrics();
+    await h.advance(60_000);
+    expect(h.routes).toEqual(['/health', '/dashboard/circadian']);
+    h.tabs[0].onclick?.();
+    await h.flush();
+
+    // 2. Hidden < 5s cancels grace timer and keeps SSE open
+    h.resetMetrics();
+    await h.setHidden(true);
+    await h.advance(2_000);
+    expect(h.sseInstances.filter((s) => !s.closed)).toHaveLength(1);
+    await h.setHidden(false);
+    expect(h.sseInstances).toHaveLength(1);
+    expect(h.sseInstances[0].closed).toBe(false);
+
+    // 3. Hidden > 5s closes SSE and makes 0 HTTP requests for an hour; resume reconnects and refreshes
+    await h.setHidden(true);
+    await h.advance(5_100);
+    expect(h.sseInstances.filter((s) => !s.closed)).toHaveLength(0);
+    h.resetMetrics();
+    await h.advance(3_600_000);
+    expect(h.routes).toEqual([]);
+    await h.setHidden(false);
+    expect(h.sseInstances.filter((s) => !s.closed)).toHaveLength(1);
+    expect(h.routes).toContain('/health');
+    expect(h.routes).toContain('/dashboard/status');
+    expect(h.routes).toContain('/overrides');
+    h.sseInstances.at(-1)?.onopen?.();
+    await h.flush();
+
+    // 4. SSE drops while visible -> immediate 10s fallback polling; reconnect restores 60s reconcile
+    h.sseInstances.at(-1)?.onerror?.();
+    await h.flush();
+    h.resetMetrics();
+    await h.advance(30_000);
+    expect(h.routes.filter((r) => r === '/dashboard/status')).toHaveLength(3);
+    h.sseInstances.at(-1)?.onopen?.();
+    await h.flush();
+    h.resetMetrics();
+    await h.advance(60_000);
+    expect(h.routes).toEqual(['/health']);
+
+    // 5. Huge fleet (N=20) legacy daemon: #automatic-cct, #product-info, #resume stay bounded <= 6
+    const runBounded = async (harness: ReturnType<typeof makeHarness>, btnId: string) => {
+      harness.resetMetrics();
+      const pending: Array<() => void> = [];
+      harness.setDeferred(pending);
+      const done = harness.getElement(btnId).onclick?.() as Promise<unknown>;
+      await harness.flush();
+      while (pending.length) {
+        for (const fn of pending.splice(0, pending.length)) fn();
+        await harness.flush();
+      }
+      await done;
+      harness.setDeferred(null);
+      return { peak: harness.getPeakInFlight(), routes: [...harness.routes], requests: [...harness.requests] };
+    };
+
+    const legacyFleet = makeHarness(20, {});
+    await legacyFleet.boot();
+    const autoCctLegacy = await runBounded(legacyFleet, 'automatic-cct');
+    expect(autoCctLegacy.peak).toBeLessThanOrEqual(6);
+    expect(autoCctLegacy.routes.filter((r) => r.endsWith('/auto-cct'))).toHaveLength(20);
+    const infoLegacy = await runBounded(legacyFleet, 'product-info');
+    expect(infoLegacy.peak).toBeLessThanOrEqual(6);
+    expect(infoLegacy.routes.filter((r) => r.endsWith('/info'))).toHaveLength(20);
+    const resumeLegacy = await runBounded(legacyFleet, 'resume');
+    expect(resumeLegacy.peak).toBeLessThanOrEqual(6);
+    expect(resumeLegacy.routes.filter((r) => r.endsWith('/auto-cct'))).toHaveLength(20);
+
+    // 6. Batch-capable daemon (features.automaticCctBatch = true): #automatic-cct and #resume send 1 POST /auto-cct
+    // matching PR 12's strict `{ targets: [{ key, kelvin, brightness, gm? }] }` schema for mixed GM + non-GM
+    // and heterogeneous circadianMaxByLight fleets.
+    const batchFleet = makeHarness(
+      20,
+      { automaticCctBatch: true },
+      { circadianMaxByLight: { l1: 10, l2: 15, l4: 20 } }
+    );
+    await batchFleet.boot();
+    const autoCctBatch = await runBounded(batchFleet, 'automatic-cct');
+    expect(autoCctBatch.peak).toBe(1);
+    expect(autoCctBatch.routes.filter((r) => r === '/auto-cct')).toHaveLength(1);
+    expect(autoCctBatch.routes.filter((r) => r.startsWith('/lights/') && r.endsWith('/auto-cct'))).toHaveLength(0);
+    const autoCctReq = autoCctBatch.requests.find((r) => r.route === '/auto-cct');
+    expect(autoCctReq?.body).toEqual({
+      targets: Array.from({ length: 20 }, (_, i) => ({
+        key: `l${i + 1}`,
+        kelvin: 4000,
+        brightness: 50,
+        ...(i % 2 === 0 ? { gm: 0 } : {}),
+      })),
+    });
+    const autoTargets = (autoCctReq?.body as { targets: Array<Record<string, unknown>> }).targets;
+    expect('gm' in autoTargets[0]).toBe(true);
+    expect('gm' in autoTargets[1]).toBe(false);
+
+    const resumeBatch = await runBounded(batchFleet, 'resume');
+    expect(resumeBatch.peak).toBe(1);
+    expect(resumeBatch.routes.filter((r) => r === '/auto-cct')).toHaveLength(1);
+    expect(resumeBatch.routes.filter((r) => r.startsWith('/lights/') && r.endsWith('/auto-cct'))).toHaveLength(0);
+    const resumeReq = resumeBatch.requests.find((r) => r.route === '/auto-cct');
+    expect(resumeReq?.body).toEqual({
+      targets: Array.from({ length: 20 }, (_, i) => {
+        const key = `l${i + 1}`;
+        const cap = key === 'l1' ? 10 : key === 'l2' ? 15 : key === 'l4' ? 20 : 25;
+        return { key, kelvin: 5000, brightness: cap };
+      }),
+    });
+    // Per-target results: l1 updated to 10% with simulated 5000K, l2 error logged, l3 skipped (unchanged at 40%).
+    expect(batchFleet.getElement('fixture-cards').children[0].querySelector('[data-card-brightness]')?.value).toBe(
+      '10'
+    );
+    expect(batchFleet.run<number | undefined>('simulatedKelvin.l1')).toBe(5000);
+    expect(batchFleet.getElement('fixture-cards').children[2].querySelector('[data-card-brightness]')?.value).toBe(
+      '40'
+    );
+    expect(batchFleet.getElement('log').textContent).toContain('ERROR: Apply circadian to Light 2');
+    expect(batchFleet.getElement('log').textContent).toContain('Fixture timeout');
+  });
 });
 
 describe('built-in lux photometrics', () => {

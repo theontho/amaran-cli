@@ -107,7 +107,10 @@ const DEFAULT_BLE_URL = 'http://localhost:2708';
 const REQUEST_TIMEOUT_MS = 60_000;
 const UNSUPPORTED_MESSAGE = 'Command is not supported by the BLE backend';
 
+export const BLE_HTTP_CONTROLLER_BRAND = Symbol.for('amaran-light-cli.BleHttpController');
+
 export default class BleHttpController {
+  readonly [BLE_HTTP_CONTROLLER_BRAND] = true;
   private readonly baseUrl: string;
   private readonly apiKey?: string;
   private devices: Device[] = [];
@@ -1436,6 +1439,8 @@ export default class BleHttpController {
     callback?.(false, UNSUPPORTED_MESSAGE);
   }
 }
+
+Object.defineProperty(BleHttpController.prototype, BLE_HTTP_CONTROLLER_BRAND, { value: true });
 
 export function trimTrailingSlashes(value: string): string {
   let end = value.length;

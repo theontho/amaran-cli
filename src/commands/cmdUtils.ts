@@ -1,8 +1,9 @@
 import chalk from 'chalk';
 import type { Command } from 'commander';
-import BleHttpController from '../deviceControl/bleHttpControl.js';
+import type BleHttpController from '../deviceControl/bleHttpControl.js';
 import type { CommandCallback, CommandDeps, CommandOptions, Device, LightController } from '../deviceControl/types.js';
 
+const BLE_HTTP_CONTROLLER_BRAND = Symbol.for('amaran-light-cli.BleHttpController');
 const LIGHT_NODE_PATTERN = /^[A-Z0-9]+-[A-Z0-9]+$/i;
 
 export function isLightDevice(device: Device): boolean {
@@ -110,8 +111,16 @@ export function commandCallbackResult(register: (callback: CommandCallback) => v
   });
 }
 
+export function isBleHttpController(controller: unknown): controller is BleHttpController {
+  return (
+    typeof controller === 'object' &&
+    controller !== null &&
+    (controller as Record<PropertyKey, unknown>)[BLE_HTTP_CONTROLLER_BRAND] === true
+  );
+}
+
 export function requireBleController(controller: LightController): BleHttpController {
-  if (!(controller instanceof BleHttpController)) throw new Error('This operation requires --backend ble');
+  if (!isBleHttpController(controller)) throw new Error('This operation requires --backend ble');
   return controller;
 }
 
