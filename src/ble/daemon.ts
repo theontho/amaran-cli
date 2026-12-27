@@ -29,20 +29,6 @@ export async function serveBle(port = 2708, debug = false, dashboardDir?: string
   }
   const circadian = new CircadianScheduler({ controller, lights: config.lights, loadConfig });
   const circadianStatusDeps = { loadConfig, daemonCircadian: () => circadian.state() };
-  let circadianCache: { expiresAt: number; value: Awaited<ReturnType<typeof getCircadianDashboardStatus>> } | undefined;
-  let circadianCacheGeneration = 0;
-  const invalidateCircadianCache = () => {
-    circadianCacheGeneration++;
-    circadianCache = undefined;
-    return circadianCacheGeneration;
-  };
-  const refreshCircadianCache = async (generation: number) => {
-    const value = await getCircadianDashboardStatus(circadianStatusDeps);
-    if (circadianCacheGeneration === generation) {
-      circadianCache = { expiresAt: Date.now() + 30_000, value };
-    }
-    return value;
-  };
   const server = createBleServer(controller, library, {
     monitor: true,
     dashboardDir,
@@ -53,10 +39,7 @@ export async function serveBle(port = 2708, debug = false, dashboardDir?: string
     luxByModel: appConfig?.maxLuxByModel,
     luxByLight: appConfig?.maxLuxByLight,
     modifierByLight: appConfig?.modifierByLight,
-    circadianStatus: async () => {
-      if (circadianCache && circadianCache.expiresAt > Date.now()) return circadianCache.value;
-      return refreshCircadianCache(circadianCacheGeneration);
-    },
+    circadianStatus: async () => getCircadianDashboardStatus(circadianStatusDeps),
     circadianTable: async (params) => getCircadianScheduleTable(params, { loadConfig }),
     updateCircadianSettings: async (value) => {
       await updateCircadianDashboardSettings(value, {
@@ -69,15 +52,14 @@ export async function serveBle(port = 2708, debug = false, dashboardDir?: string
         latestConfig?.circadianManualOverrideMinutes === undefined ? 30 : latestConfig.circadianManualOverrideMinutes
       );
       circadian.refresh();
-      return refreshCircadianCache(invalidateCircadianCache());
+      return getCircadianDashboardStatus(circadianStatusDeps);
     },
     circadianTick: async () => {
       if (!daemonCircadianSettings(loadConfig())?.enabled) {
         throw new Error('In-daemon circadian scheduler is not enabled; switch circadian runner to daemon first');
       }
-      invalidateCircadianCache();
       await circadian.runOnce();
-      return refreshCircadianCache(invalidateCircadianCache());
+      return getCircadianDashboardStatus(circadianStatusDeps);
     },
   });
   const recovery = setInterval(() => {

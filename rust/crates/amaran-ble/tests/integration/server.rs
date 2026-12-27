@@ -2240,3 +2240,340 @@ async fn snapshot_caches_invalidate_immediately_on_every_mutation() {
 
     api.server.stop_monitoring();
 }
+
+#[tokio::test(start_paused = true)]
+async fn preset_batch_recall_validates_all_targets_before_writing_and_rejects_bad_inputs() {
+    let api = api();
+    let health = api.get("/health").await.json();
+    assert_eq!(health["features"]["presetBatchRecall"], true);
+
+    // Wake fixtures and save a CCT preset + an HSI preset + a 2-light scene.
+    api.post(
+        "/batch",
+        json!({"targets": "all", "action": "on", "args": {}}),
+    )
+    .await;
+    api.post(
+        "/lights/desk/cct",
+        json!({"kelvin": 4500, "brightness": 50}),
+    )
+    .await;
+    let saved_cct = api
+        .post(
+            "/library/presets",
+            json!({"name": "Warm", "keys": ["desk"]}),
+        )
+        .await;
+    assert_eq!(saved_cct.status, StatusCode::OK);
+
+    api.post(
+        "/lights/back/hsi",
+        json!({"hue": 180, "saturation": 100, "brightness": 40}),
+    )
+    .await;
+    let saved_hsi = api
+        .post(
+            "/library/presets",
+            json!({"name": "Teal", "keys": ["back"]}),
+        )
+        .await;
+    assert_eq!(saved_hsi.status, StatusCode::OK);
+
+    let saved_scene = api
+        .post(
+            "/library/scenes",
+            json!({"name": "Both", "keys": ["desk", "back"]}),
+        )
+        .await;
+    assert_eq!(saved_scene.status, StatusCode::OK);
+
+    // Batched steady recall onto both lights succeeds.
+    let recall = api
+        .post(
+            "/library/presets/warm/recall",
+            json!({"targets": ["desk", "back"]}),
+        )
+        .await;
+    assert_eq!(recall.status, StatusCode::OK);
+    assert_eq!(recall.json()["result"]["desk"]["cct"], 4500);
+    assert_eq!(recall.json()["result"]["back"]["cct"], 4500);
+
+    // Batched transition recall onto both lights succeeds.
+    let trans = api
+        .post(
+            "/library/presets/warm/recall",
+            json!({"targets": ["desk", "back"], "seconds": 1.0}),
+        )
+        .await;
+    assert_eq!(trans.status, StatusCode::OK);
+
+    // Bad inputs: target + targets (400), empty targets (400), multi-fixture scene retarget (400).
+    let both = api
+        .post(
+            "/library/presets/warm/recall",
+            json!({"target": "desk", "targets": ["back"]}),
+        )
+        .await;
+    assert_eq!(both.status, StatusCode::BAD_REQUEST);
+    assert!(both.json()["error"].as_str().unwrap().contains("not both"));
+
+    let empty = api
+        .post("/library/presets/warm/recall", json!({"targets": []}))
+        .await;
+    assert_eq!(empty.status, StatusCode::BAD_REQUEST);
+
+    let scene_retarget = api
+        .post(
+            "/library/scenes/both/recall",
+            json!({"targets": ["desk", "back"]}),
+        )
+        .await;
+    assert_eq!(scene_retarget.status, StatusCode::BAD_REQUEST);
+
+    // Incompatible fixture in targets (HSI preset onto bi-color desk) is rejected BEFORE any BLE write
+    // AND does not cancel a running program on valid sibling target `back`.
+    let job = api
+        .post(
+            "/programs",
+            json!({
+                "kind": "timeline",
+                "targets": ["back"],
+                "duration": 20,
+                "steps": [{ "at": 0, "action": "on", "args": {} }]
+            }),
+        )
+        .await;
+    assert_eq!(job.status, StatusCode::ACCEPTED);
+    let job_id = job.json()["result"]["id"].as_str().unwrap().to_owned();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        api.get(&format!("/programs/{job_id}")).await.json()["result"]["state"],
+        "running"
+    );
+
+    let writes_before = api.link.sends.lock().unwrap().len();
+    let bad = api
+        .post(
+            "/library/presets/teal/recall",
+            json!({"targets": ["back", "desk"]}),
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    assert!(bad.json()["error"].as_str().unwrap().contains("200x desk"));
+    assert_eq!(api.link.sends.lock().unwrap().len(), writes_before);
+    assert_eq!(
+        api.get(&format!("/programs/{job_id}")).await.json()["result"]["state"],
+        "running",
+        "rejected incompatible preset recall must not cancel running program on valid target"
+    );
+
+    // Nonexistent target in batch also fails before cancelling running program on `back`.
+    let missing = api
+        .post(
+            "/library/presets/warm/recall",
+            json!({"targets": ["back", "nonexistent"]}),
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        api.get(&format!("/programs/{job_id}")).await.json()["result"]["state"],
+        "running",
+        "rejected unknown-target preset recall must not cancel running program on valid target"
+    );
+
+    api.server.stop_programs().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn circadian_table_http_route_caches_coalesces_and_invalidates_on_settings_and_tick() {
+    struct CountingCircadian {
+        version: AtomicUsize,
+        table_calls: AtomicUsize,
+        status_calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl CircadianService for CountingCircadian {
+        async fn status(&self) -> amaran_ble::Result<Value> {
+            self.status_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "version": self.version.load(Ordering::SeqCst) }))
+        }
+        async fn schedule_table(
+            &self,
+            query: &std::collections::BTreeMap<String, String>,
+        ) -> amaran_ble::Result<Value> {
+            let call = self.table_calls.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            Ok(json!({
+                "call": call,
+                "version": self.version.load(Ordering::SeqCst),
+                "date": query.get("date").cloned().unwrap_or_default(),
+                "interval": query.get("interval").cloned().unwrap_or_else(|| "30".into()),
+            }))
+        }
+        async fn update_settings(&self, _body: Args) -> amaran_ble::Result<Value> {
+            self.version.fetch_add(1, Ordering::SeqCst);
+            Ok(Value::Null)
+        }
+        async fn tick(&self) -> amaran_ble::Result<Value> {
+            self.version.fetch_add(1, Ordering::SeqCst);
+            Ok(Value::Null)
+        }
+        fn supports_tick(&self) -> bool {
+            true
+        }
+    }
+
+    let inner = Arc::new(CountingCircadian {
+        version: AtomicUsize::new(0),
+        table_calls: AtomicUsize::new(0),
+        status_calls: AtomicUsize::new(0),
+    });
+    let cached = Arc::new(amaran_ble::circadian::CachedCircadian::new(inner.clone()));
+    let api = api_with(
+        config(),
+        ServerOptions {
+            circadian: Some(cached),
+            ..ServerOptions::default()
+        },
+    );
+
+    // Reordered query params hit the same cache entry.
+    let r1 = api
+        .get("/dashboard/circadian/table?interval=30&date=2026-06-21")
+        .await;
+    assert_eq!(r1.status, StatusCode::OK);
+    let r2 = api
+        .get("/dashboard/circadian/table?date=2026-06-21&interval=30")
+        .await;
+    assert_eq!(r2.status, StatusCode::OK);
+    assert_eq!(r1.text, r2.text);
+    assert_eq!(inner.table_calls.load(Ordering::SeqCst), 1);
+
+    // 10 concurrent cold misses coalesce to 1 compute call.
+    let before = inner.table_calls.load(Ordering::SeqCst);
+    let mut handles = Vec::new();
+    for _ in 0..10 {
+        let router = api.router.clone();
+        handles.push(tokio::spawn(async move {
+            let req = Request::builder()
+                .method("GET")
+                .uri("/dashboard/circadian/table?date=2026-12-21&interval=5")
+                .header("host", "127.0.0.1:2708")
+                .body(Body::empty())
+                .unwrap();
+            let resp = router.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+    assert_eq!(inner.table_calls.load(Ordering::SeqCst) - before, 1);
+
+    // Settings update and tick invalidate both status and table caches.
+    api.post("/dashboard/circadian/settings", json!({"curve": "physics"}))
+        .await;
+    let after_settings = api
+        .get("/dashboard/circadian/table?date=2026-06-21&interval=30")
+        .await
+        .json();
+    assert_eq!(after_settings["result"]["version"], 1);
+
+    api.post("/dashboard/circadian/tick", json!({})).await;
+    let after_tick = api
+        .get("/dashboard/circadian/table?date=2026-06-21&interval=30")
+        .await
+        .json();
+    assert_eq!(after_tick["result"]["version"], 2);
+
+    // Percent-encoded '&' / '=' inside a query value must NEVER collide with separate query params.
+    let calls_before_collision = inner.table_calls.load(Ordering::SeqCst);
+    let encoded_resp = api
+        .get("/dashboard/circadian/table?date=2026-06-21&foo=1%26interval%3D15")
+        .await;
+    assert_eq!(encoded_resp.status, StatusCode::OK);
+    let separate_resp = api
+        .get("/dashboard/circadian/table?date=2026-06-21&foo=1&interval=15")
+        .await;
+    assert_eq!(separate_resp.status, StatusCode::OK);
+    assert_eq!(encoded_resp.json()["result"]["interval"], "30");
+    assert_eq!(separate_resp.json()["result"]["interval"], "15");
+    assert_ne!(
+        encoded_resp.json()["result"]["call"],
+        separate_resp.json()["result"]["call"]
+    );
+    assert_eq!(
+        inner.table_calls.load(Ordering::SeqCst) - calls_before_collision,
+        2
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn programs_start_deduplicates_by_model_and_reports_exact_first_failing_fixture() {
+    let mut cfg = config();
+    cfg.lights = vec![
+        light(
+            "color-1",
+            "Color One",
+            10,
+            amaran_mesh::LightModel::Amaran150c,
+        ),
+        light(
+            "color-2",
+            "Color Two",
+            11,
+            amaran_mesh::LightModel::Amaran150c,
+        ),
+        light(
+            "desk-1",
+            "Desk First",
+            12,
+            amaran_mesh::LightModel::Amaran200xS,
+        ),
+        light(
+            "desk-2",
+            "Desk Second",
+            13,
+            amaran_mesh::LightModel::Amaran200xS,
+        ),
+    ];
+    let api = api_with(cfg, ServerOptions::default());
+
+    let bad = api
+        .post(
+            "/programs",
+            json!({
+                "kind": "timeline",
+                "targets": ["color-1", "color-2", "desk-1", "desk-2"],
+                "duration": 2,
+                "steps": [{ "at": 0, "action": "hsi", "args": { "hue": 120, "saturation": 100, "brightness": 50 } }]
+            }),
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    assert!(
+        bad.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("Desk First does not support HSI")
+    );
+
+    let unknown = api
+        .post(
+            "/programs",
+            json!({
+                "kind": "timeline",
+                "targets": ["color-1", "color-2", "missing"],
+                "duration": 2,
+                "steps": [{ "at": 0, "action": "brightness", "args": { "value": 20 } }]
+            }),
+        )
+        .await;
+    assert_eq!(unknown.status, StatusCode::BAD_REQUEST);
+    assert!(
+        unknown.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("Unknown fixture missing")
+    );
+}

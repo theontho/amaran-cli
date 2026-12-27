@@ -3246,4 +3246,349 @@ describe('PR 12 batched auto-cct, scene fan batching, and pipelined productInfoB
       server.closeAllConnections();
     }
   });
+
+  it('supports batched multi-light preset recall and rejects invalid or incompatible targets before any write', async () => {
+    const link = fakeLink();
+    for (const light of config.lights) {
+      const state = link.states.get(light.address);
+      if (state) state.sleep = false;
+    }
+    const lib = new LocalLibrary();
+    lib.save('presets', 'Warm', {
+      desk: { sleep: false, intensity: 600, mode: 'cct', cct: 4500, gm: 0, observedAt: new Date().toISOString() },
+    });
+    lib.save('presets', 'Teal', {
+      back: { sleep: false, intensity: 500, mode: 'hsi', hue: 180, sat: 100, observedAt: new Date().toISOString() },
+    });
+    lib.save('scenes', 'Both', {
+      desk: { sleep: false, intensity: 400, mode: 'cct', cct: 3200, gm: 0, observedAt: new Date().toISOString() },
+      back: { sleep: false, intensity: 400, mode: 'cct', cct: 3200, gm: 0, observedAt: new Date().toISOString() },
+    });
+    const ctrl = fastController(config, link, lib);
+    const restoreSpy = vi.spyOn(ctrl, 'restore');
+    const transitionSpy = vi.spyOn(ctrl, 'transitionScene');
+    const server = createBleServer(ctrl, lib);
+    const call = async (method: string, route: string, body?: unknown) => {
+      const { EventEmitter } = await import('node:events');
+      const { Readable } = await import('node:stream');
+      return new Promise<{ status: number; json: Record<string, unknown> }>((resolve) => {
+        const raw = body === undefined ? '' : JSON.stringify(body);
+        const req = Object.assign(Readable.from(raw ? [Buffer.from(raw)] : []), {
+          method,
+          url: route,
+          headers: { host: '127.0.0.1:2708', ...(raw ? { 'content-type': 'application/json' } : {}) },
+          setTimeout: () => undefined,
+        });
+        let status = 200;
+        const chunks: Buffer[] = [];
+        const res = Object.assign(new EventEmitter(), {
+          destroyed: false,
+          writableEnded: false,
+          setTimeout: () => undefined,
+          setHeader: () => undefined,
+          writeHead: (code: number) => {
+            status = code;
+          },
+          write: (chunk: string | Buffer) => {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+            return true;
+          },
+          end: (chunk?: string | Buffer) => {
+            if (chunk !== undefined) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+            res.writableEnded = true;
+            res.emit('close');
+            resolve({ status, json: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
+          },
+        });
+        server.emit('request', req, res);
+      });
+    };
+
+    try {
+      const health = await call('GET', '/health');
+      expect((health.json.features as Record<string, boolean>).presetBatchRecall).toBe(true);
+
+      // Steady batched recall expands the single preset into ONE controller.restore call.
+      const steady = await call('POST', '/library/presets/warm/recall', { targets: ['desk', 'back'] });
+      expect(steady.status).toBe(200);
+      expect(restoreSpy).toHaveBeenCalledTimes(1);
+      expect(link.states.get(6)?.cct).toBe(4500);
+      expect(link.states.get(10)?.cct).toBe(4500);
+
+      // Synchronized transition batched recall uses ONE controller.transitionScene call.
+      const trans = await call('POST', '/library/presets/warm/recall', { targets: ['desk', 'back'], seconds: 1 });
+      expect(trans.status).toBe(200);
+      expect(transitionSpy).toHaveBeenCalledTimes(1);
+
+      // Bad conditions: target + targets mutually exclusive (400), empty targets (400), scene retarget (400).
+      const both = await call('POST', '/library/presets/warm/recall', { target: 'desk', targets: ['back'] });
+      expect(both.status).toBe(400);
+      expect(String(both.json.error)).toContain('not both');
+
+      const empty = await call('POST', '/library/presets/warm/recall', { targets: [] });
+      expect(empty.status).toBe(400);
+
+      const sceneRetarget = await call('POST', '/library/scenes/both/recall', { targets: ['desk', 'back'] });
+      expect(sceneRetarget.status).toBe(400);
+      expect(String(sceneRetarget.json.error)).toContain('single-fixture preset');
+
+      // Incompatible destination fixture (HSI preset onto bi-color desk) & nonexistent target:
+      // rejected BEFORE any BLE write AND without cancelling running programs on valid targets!
+      const prog = await call('POST', '/programs', {
+        kind: 'timeline',
+        targets: ['back'],
+        duration: 20,
+        steps: [{ at: 0, action: 'on', args: {} }],
+      });
+      expect(prog.status).toBe(202);
+      const jobId = (prog.json.result as { id: string }).id;
+      await vi.waitFor(async () => {
+        const st = await call('GET', `/programs/${jobId}`);
+        expect((st.json.result as { state: string }).state).toBe('running');
+      });
+
+      link.send.mockClear();
+      const badTarget = await call('POST', '/library/presets/teal/recall', { targets: ['back', 'desk'] });
+      expect(badTarget.status).toBe(400);
+      expect(String(badTarget.json.error)).toContain('200x desk');
+      expect(link.send).not.toHaveBeenCalled();
+      const stillRunningAfterIncompatible = await call('GET', `/programs/${jobId}`);
+      expect((stillRunningAfterIncompatible.json.result as { state: string }).state).toBe('running');
+
+      const missingTarget = await call('POST', '/library/presets/warm/recall', { targets: ['back', 'nonexistent'] });
+      expect(missingTarget.status).toBe(400);
+      const stillRunningAfterMissing = await call('GET', `/programs/${jobId}`);
+      expect((stillRunningAfterMissing.json.result as { state: string }).state).toBe('running');
+    } finally {
+      await server.stopPrograms();
+    }
+  });
+
+  it('caches pre-serialized circadian status/table responses with 16-entry LRU, singleflight, and invalidation', async () => {
+    const link = fakeLink();
+    const ctrl = fastController(config, link);
+    let statusCalls = 0;
+    let tableCalls = 0;
+    let version = 0;
+    let failNextUpdate = false;
+    let failNextTick = false;
+    let enteredMutator: Promise<void> | undefined;
+    let signalEnteredMutator: (() => void) | undefined;
+    let updateGate: Promise<void> | undefined;
+    let releaseUpdateGate: (() => void) | undefined;
+    let releaseGate: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    const makeStatus = () =>
+      ({
+        generatedAt: '2026-06-21T12:00:00.000Z',
+        service: {
+          runner: 'daemon',
+          installed: true,
+          loaded: true,
+          active: true,
+          healthy: true,
+          intervalSeconds: 60,
+          weatherConfigured: false,
+        },
+        settings: {
+          enabled: true,
+          intervalSeconds: 60,
+          curve: `curve-v${version}`,
+          weather: false,
+          cctMin: 2700,
+          cctMax: 6500,
+          extendCctBelowNative: true,
+          extendCctAboveNative: true,
+          intensityMin: 5,
+          intensityMax: 100,
+          circadianMaxByLight: {},
+          manualOverrideMinutes: 30,
+        },
+      }) as unknown as CircadianDashboardStatus;
+
+    const server = createBleServer(ctrl, new LocalLibrary(), {
+      circadianStatus: async () => {
+        statusCalls++;
+        return makeStatus();
+      },
+      circadianTable: async (params) => {
+        const call = ++tableCalls;
+        if (params.get('gated') === '1') await gate;
+        return {
+          date: params.get('date') ?? '2026-06-21',
+          timeZone: 'UTC',
+          location: { label: 'Test', source: 'config' },
+          intervalMinutes: Number(params.get('interval') ?? 30),
+          activeCurve: `curve-v${version}`,
+          intensityMin: 5,
+          intensityLimit: 100,
+          weather: { active: false, mode: 'clear' as const },
+          sunTimes: [],
+          curves: [],
+          rows: [],
+          call,
+        } as unknown as Awaited<
+          ReturnType<typeof import('../daylightSimulation/dashboardStatus.js').getCircadianScheduleTable>
+        >;
+      },
+      updateCircadianSettings: async () => {
+        signalEnteredMutator?.();
+        if (updateGate) await updateGate;
+        if (failNextUpdate) {
+          failNextUpdate = false;
+          throw new Error('simulated settings failure');
+        }
+        version++;
+        return makeStatus();
+      },
+      circadianTick: async () => {
+        signalEnteredMutator?.();
+        if (updateGate) await updateGate;
+        if (failNextTick) {
+          failNextTick = false;
+          throw new Error('simulated tick failure');
+        }
+        version++;
+        return makeStatus();
+      },
+    });
+
+    const call = async (method: string, route: string, body?: unknown) => {
+      const { EventEmitter } = await import('node:events');
+      const { Readable } = await import('node:stream');
+      return new Promise<{ status: number; json: Record<string, unknown> }>((resolve) => {
+        const raw = body === undefined ? '' : JSON.stringify(body);
+        const req = Object.assign(Readable.from(raw ? [Buffer.from(raw)] : []), {
+          method,
+          url: route,
+          headers: { host: '127.0.0.1:2708', ...(raw ? { 'content-type': 'application/json' } : {}) },
+          setTimeout: () => undefined,
+        });
+        let status = 200;
+        const chunks: Buffer[] = [];
+        const res = Object.assign(new EventEmitter(), {
+          destroyed: false,
+          writableEnded: false,
+          setTimeout: () => undefined,
+          setHeader: () => undefined,
+          writeHead: (code: number) => {
+            status = code;
+          },
+          write: (chunk: string | Buffer) => {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+            return true;
+          },
+          end: (chunk?: string | Buffer) => {
+            if (chunk !== undefined) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+            res.writableEnded = true;
+            res.emit('close');
+            resolve({ status, json: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
+          },
+        });
+        server.emit('request', req, res);
+      });
+    };
+
+    try {
+      // Status hits are cached
+      await call('GET', '/dashboard/circadian');
+      await call('GET', '/dashboard/circadian');
+      expect(statusCalls).toBe(1);
+
+      // Reordered query params share the exact same canonical table cache key
+      await call('GET', '/dashboard/circadian/table?interval=30&date=2026-06-21');
+      await call('GET', '/dashboard/circadian/table?date=2026-06-21&interval=30');
+      expect(tableCalls).toBe(1);
+
+      // 10 concurrent cold misses coalesce into 1 compute call
+      const beforeConc = tableCalls;
+      const concurrent = Array.from({ length: 10 }, () =>
+        call('GET', '/dashboard/circadian/table?date=2026-06-22&gated=1')
+      );
+      releaseGate?.();
+      const responses = await Promise.all(concurrent);
+      expect(responses.every((r) => r.status === 200)).toBe(true);
+      expect(tableCalls - beforeConc).toBe(1);
+
+      // Bounded 16-entry LRU: fill 16 keys, touch key 0 (MRU), add key 16 -> evicts key 1, keeps key 0
+      const beforeLru = tableCalls;
+      for (let i = 1; i <= 16; i++) {
+        await call('GET', `/dashboard/circadian/table?date=2026-07-${String(i).padStart(2, '0')}`);
+      }
+      expect(tableCalls - beforeLru).toBe(16);
+      await call('GET', '/dashboard/circadian/table?date=2026-07-01');
+      expect(tableCalls - beforeLru).toBe(16);
+      await call('GET', '/dashboard/circadian/table?date=2026-07-17');
+      expect(tableCalls - beforeLru).toBe(17);
+      await call('GET', '/dashboard/circadian/table?date=2026-07-01');
+      expect(tableCalls - beforeLru).toBe(17);
+      await call('GET', '/dashboard/circadian/table?date=2026-07-02');
+      expect(tableCalls - beforeLru).toBe(18);
+
+      // Settings update invalidates both status and table caches
+      const updated = await call('POST', '/dashboard/circadian/settings', { curve: 'physics' });
+      expect((updated.json.result as { settings: { curve: string } }).settings.curve).toBe('curve-v1');
+      const statusAfterSettings = await call('GET', '/dashboard/circadian');
+      expect((statusAfterSettings.json.result as { settings: { curve: string } }).settings.curve).toBe('curve-v1');
+      expect(statusCalls).toBe(1);
+      const tableAfterSettings = await call('GET', '/dashboard/circadian/table?date=2026-07-01');
+      expect((tableAfterSettings.json.result as { activeCurve: string }).activeCurve).toBe('curve-v1');
+
+      // Tick also invalidates both status and table caches
+      await call('POST', '/dashboard/circadian/tick', {});
+      const tableAfterTick = await call('GET', '/dashboard/circadian/table?date=2026-07-01');
+      expect((tableAfterTick.json.result as { activeCurve: string }).activeCurve).toBe('curve-v2');
+
+      // Failed settings update and failed tick still invalidate entries populated while in-flight
+      failNextUpdate = true;
+      enteredMutator = new Promise<void>((resolve) => {
+        signalEnteredMutator = resolve;
+      });
+      updateGate = new Promise<void>((resolve) => {
+        releaseUpdateGate = resolve;
+      });
+      const failingSettings = call('POST', '/dashboard/circadian/settings', { curve: 'broken' });
+      await enteredMutator;
+      const statusBeforeFail = statusCalls;
+      const tableBeforeFail = tableCalls;
+      await call('GET', '/dashboard/circadian');
+      await call('GET', '/dashboard/circadian/table?date=2026-07-01');
+      expect(statusCalls).toBe(statusBeforeFail + 1);
+      expect(tableCalls).toBe(tableBeforeFail + 1);
+      releaseUpdateGate?.();
+      updateGate = undefined;
+      expect((await failingSettings).status).toBe(400);
+      await call('GET', '/dashboard/circadian');
+      await call('GET', '/dashboard/circadian/table?date=2026-07-01');
+      expect(statusCalls).toBe(statusBeforeFail + 2);
+      expect(tableCalls).toBe(tableBeforeFail + 2);
+
+      failNextTick = true;
+      enteredMutator = new Promise<void>((resolve) => {
+        signalEnteredMutator = resolve;
+      });
+      updateGate = new Promise<void>((resolve) => {
+        releaseUpdateGate = resolve;
+      });
+      const failingTick = call('POST', '/dashboard/circadian/tick', {});
+      await enteredMutator;
+      const statusBeforeTickFail = statusCalls;
+      const tableBeforeTickFail = tableCalls;
+      await call('GET', '/dashboard/circadian');
+      await call('GET', '/dashboard/circadian/table?date=2026-07-01');
+      expect(statusCalls).toBe(statusBeforeTickFail + 1);
+      expect(tableCalls).toBe(tableBeforeTickFail + 1);
+      releaseUpdateGate?.();
+      updateGate = undefined;
+      expect((await failingTick).status).toBe(400);
+      await call('GET', '/dashboard/circadian');
+      await call('GET', '/dashboard/circadian/table?date=2026-07-01');
+      expect(statusCalls).toBe(statusBeforeTickFail + 2);
+      expect(tableCalls).toBe(tableBeforeTickFail + 2);
+    } finally {
+      await server.stopPrograms();
+    }
+  });
 });

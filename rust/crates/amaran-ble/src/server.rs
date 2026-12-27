@@ -168,6 +168,7 @@ struct HealthFeatures {
     device_disconnect: bool,
     effect_animation_speed: bool,
     saved_target_selection: bool,
+    preset_batch_recall: bool,
 }
 
 #[derive(Serialize)]
@@ -771,8 +772,13 @@ fn respond(status: StatusCode, content_type: &str, body: String, cache: &str) ->
     respond_bytes(status, content_type, body.into_bytes(), cache)
 }
 
-fn respond_bytes(status: StatusCode, content_type: &str, body: Vec<u8>, cache: &str) -> Response {
-    let mut response = Response::new(Body::from(body));
+fn respond_bytes(
+    status: StatusCode,
+    content_type: &str,
+    body: impl Into<Body>,
+    cache: &str,
+) -> Response {
+    let mut response = Response::new(body.into());
     *response.status_mut() = status;
     let headers = response.headers_mut();
     let set = |headers: &mut HeaderMap, name: header::HeaderName, value: &str| {
@@ -1195,6 +1201,7 @@ impl AppState {
                 device_disconnect: true,
                 effect_animation_speed: true,
                 saved_target_selection: true,
+                preset_batch_recall: true,
             },
             lights,
             groups,
@@ -1618,7 +1625,13 @@ async fn dispatch(
             .as_ref()
             .ok_or_else(|| BleError::msg("Circadian schedule table is unavailable"))?;
         let params = parse_query_params(route_query)?;
-        return ok(circadian.schedule_table(&params).await?);
+        let bytes = circadian.schedule_table_envelope(&params).await?;
+        return Ok(respond_bytes(
+            StatusCode::OK,
+            "application/json",
+            bytes,
+            "no-store",
+        ));
     }
     if route == "/dashboard/circadian" && get {
         let circadian = state
@@ -1626,7 +1639,13 @@ async fn dispatch(
             .circadian
             .as_ref()
             .ok_or_else(|| BleError::msg("Circadian dashboard status is unavailable"))?;
-        return ok(circadian.status().await?);
+        let bytes = circadian.status_envelope().await?;
+        return Ok(respond_bytes(
+            StatusCode::OK,
+            "application/json",
+            bytes,
+            "no-store",
+        ));
     }
     if route == "/dashboard/circadian/settings" && post {
         let circadian = state
@@ -2077,18 +2096,50 @@ async fn library_route(
     }
     if let (Some(key), true) = (&key, recall) {
         let value = body.object(4096).await?;
-        strict(&value, &["target", "seconds"])?;
+        strict(&value, &["target", "targets", "seconds"])?;
         let target = optional_string(&value, "target")?;
+        let targets = match value.get("targets") {
+            None => None,
+            Some(Value::Array(items)) if !items.is_empty() => Some(
+                items
+                    .iter()
+                    .map(|item| item.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| BleError::msg("targets: Expected string"))?,
+            ),
+            Some(Value::Array(_)) => {
+                return Err(BleError::msg(
+                    "targets: Array must contain at least 1 element(s)",
+                ));
+            }
+            Some(_) => return Err(BleError::msg("targets: Expected array of fixture keys")),
+        };
+        if target.is_some() && targets.is_some() {
+            return Err(BleError::msg("Specify either target or targets, not both"));
+        }
         let seconds = optional_number(&value, "seconds", 0.5, 20.0, false)?;
         let saved = library.find(collection, key)?;
-        if target.is_some() && (collection != Collection::Presets || saved.states.len() != 1) {
+        if (target.is_some() || targets.is_some())
+            && (collection != Collection::Presets || saved.states.len() != 1)
+        {
             return Err(BleError::msg(
                 "Only a single-fixture preset can be retargeted",
             ));
         }
-        let states: IndexMap<String, FixtureState> = match target {
-            Some(target) => IndexMap::from_iter([(target, saved.states[0].clone())]),
-            None if saved.states.len() > 1 => {
+        let states: IndexMap<String, FixtureState> = match (target, targets) {
+            (Some(target), None) => IndexMap::from_iter([(target, saved.states[0].clone())]),
+            (None, Some(targets)) => {
+                let resolved = state.keys(&Targets::Keys(targets))?;
+                if resolved.is_empty() {
+                    return Err(BleError::msg("Preset recall requires at least one target"));
+                }
+                let preset_state = saved.states[0].clone();
+                resolved
+                    .into_iter()
+                    .map(|target_key| (target_key, preset_state.clone()))
+                    .collect()
+            }
+            (None, None) if saved.states.len() > 1 => {
                 let connected: IndexMap<String, FixtureState> = saved
                     .states
                     .into_iter()
@@ -2102,8 +2153,10 @@ async fn library_route(
                 }
                 connected
             }
-            None => saved.states,
+            (None, None) => saved.states,
+            (Some(_), Some(_)) => unreachable!(),
         };
+        controller.validate_recall(&states, seconds)?;
         let keys: Vec<String> = states.keys().cloned().collect();
         state.programs.cancel_targets(&keys).await;
         return Ok(Some(match seconds {

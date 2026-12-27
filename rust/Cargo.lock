@@ -57,6 +57,7 @@ dependencies = [
  "futures",
  "http-body-util",
  "indexmap",
+ "jiff",
  "p256",
  "rand_core 0.6.4",
  "rusqlite",

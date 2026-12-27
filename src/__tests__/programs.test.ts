@@ -310,4 +310,67 @@ describe('bounded media programs', () => {
     expect(allIndefControl.override).toHaveBeenCalledExactlyOnceWith(['desk', 'back'], null);
     await allIndefJobs.close();
   });
+
+  it('deduplicates validation by fixture model while preserving exact first-failing fixture name and unknown-key errors', async () => {
+    const baseState: FixtureState = {
+      mode: 'cct',
+      cct: 3200,
+      gm: 0,
+      intensity: 100,
+      sleep: false,
+      observedAt: new Date().toISOString(),
+    };
+    const mixedConfig: MeshConfig = {
+      source: 32766,
+      netKey: '0'.repeat(32),
+      appKey: '1'.repeat(32),
+      lights: [
+        { key: 'color-1', name: 'Color One', mac: '', address: 10, model: '150c' },
+        { key: 'color-2', name: 'Color Two', mac: '', address: 11, model: '150c' },
+        { key: 'desk-1', name: 'Desk First', mac: '', address: 12, model: '200x-s' },
+        { key: 'desk-2', name: 'Desk Second', mac: '', address: 13, model: '200x-s' },
+      ],
+    };
+    const ctrl = {
+      config: mixedConfig,
+      snapshot: vi.fn(async () =>
+        Object.fromEntries(mixedConfig.lights.map((l) => [l.key, structuredClone(baseState)]))
+      ),
+      overrideStatus: () => Object.fromEntries(mixedConfig.lights.map((l) => [l.key, 0])),
+      override: vi.fn(async () => Object.fromEntries(mixedConfig.lights.map((l) => [l.key, 0]))),
+      reserveControl: vi.fn(async () => undefined),
+      batch: vi.fn(
+        async (): Promise<BatchResult> => ({
+          delivery: 'batched-unicast',
+          states: Object.fromEntries(mixedConfig.lights.map((l) => [l.key, structuredClone(baseState)])),
+        })
+      ),
+      restore: vi.fn(async (states: Record<string, FixtureState>) => states),
+    };
+    const jobs = new Programs(ctrl, (t) => (t === 'all' ? mixedConfig.lights.map((l) => l.key) : t), {
+      timeScale: FAST_TIME_SCALE,
+    });
+
+    // Mixed-model HSI timeline must fail naming the exact first failing fixture ("Desk First", not "Desk Second").
+    await expect(
+      jobs.start({
+        kind: 'timeline',
+        targets: ['color-1', 'color-2', 'desk-1', 'desk-2'],
+        duration: 2,
+        steps: [{ at: 0, action: 'hsi', args: { hue: 120, saturation: 100, brightness: 50 } }],
+      })
+    ).rejects.toThrow('Desk First does not support HSI');
+
+    // Unknown fixture after valid same-model fixtures still fails with Unknown fixture.
+    await expect(
+      jobs.start({
+        kind: 'timeline',
+        targets: ['color-1', 'color-2', 'missing-light'],
+        duration: 2,
+        steps: [{ at: 0, action: 'brightness', args: { value: 20 } }],
+      })
+    ).rejects.toThrow('Unknown fixture missing-light');
+
+    await jobs.close();
+  });
 });

@@ -3,6 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { NO_EXPIRY, type VerifiedController, validateAction } from './controller.js';
 import { type MediaSample, MediaSampleSchema, MediaSourceSchema, mediaCommand, mediaSamples } from './media.js';
+import type { MeshLight } from './storage.js';
 import type { FixtureState } from './telink.js';
 
 export const ProgramSchema = z
@@ -110,9 +111,12 @@ export class Programs {
     const program = ProgramSchema.parse(value);
     const keys = this.targets(program.targets);
     if (!keys.length) throw new Error('Program has no targets');
+    const lightsByKey = new Map(this.controller.config.lights.map((light) => [light.key, light]));
+    const validatedModels = new Set<MeshLight['model']>();
     for (const key of keys) {
-      const light = this.controller.config.lights.find((item) => item.key === key);
+      const light = lightsByKey.get(key);
       if (!light) throw new Error(`Unknown fixture ${key}`);
+      if (validatedModels.has(light.model)) continue;
       if (program.kind === 'timeline')
         for (const step of program.steps ?? []) validateAction(light, step.action, step.args);
       else
@@ -123,6 +127,7 @@ export class Programs {
             ? { hue: 0, saturation: 100, brightness: program.maxBrightness }
             : { value: program.maxBrightness }
         );
+      validatedModels.add(light.model);
     }
     if (program.source && program.source.kind !== 'samples') mediaCommand(program.source);
     const generations = keys.map((key) => {
