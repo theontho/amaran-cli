@@ -18,6 +18,9 @@ amaran-mesh = { path = "crates/amaran-mesh", version = "=1.15.0" }
 amaran-ble = { path = "crates/amaran-ble", version = "=1.15.0" }
 amaran-circadian = { path = "crates/amaran-circadian", version = "=1.15.0" }
 
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
