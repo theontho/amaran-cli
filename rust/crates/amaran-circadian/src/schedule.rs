@@ -160,21 +160,33 @@ pub async fn make_schedule<D: CurrentCctDeps>(
     let (lat, lon) = match location {
         Some(l) => l,
         None => {
-            let lookup = async {
-                let data = deps.fetch_json(PUBLIC_IP_URL).await?;
-                let ip = geoip::read_ip(&data);
-                let ll = deps
-                    .resolve_location_from_ip(ip.as_deref())
-                    .await?
-                    .and_then(|l| l.ll);
-                ll.map(|ll| (ll, ip))
-                    .ok_or_else(|| DaylightError::Location("Could not determine location".into()))
-            };
-            let ((lat, lon), ip) = lookup
-                .await
-                .map_err(|_| DaylightError::Location(ERROR_LOCATION_UNAVAILABLE.into()))?;
-            source = format!("geoip ({})", ip.as_deref().unwrap_or("undefined"));
-            (lat, lon)
+            if let Some(single_hop) = deps.resolve_self_location().await {
+                let loc = single_hop
+                    .ok()
+                    .flatten()
+                    .filter(|l| l.ll.is_some())
+                    .ok_or_else(|| DaylightError::Location(ERROR_LOCATION_UNAVAILABLE.into()))?;
+                let (lat, lon) = loc.ll.unwrap();
+                source = format!("geoip ({})", loc.ip.as_deref().unwrap_or("auto"));
+                (lat, lon)
+            } else {
+                let lookup = async {
+                    let data = deps.fetch_json(PUBLIC_IP_URL).await?;
+                    let ip = geoip::read_ip(&data);
+                    let ll = deps
+                        .resolve_location_from_ip(ip.as_deref())
+                        .await?
+                        .and_then(|l| l.ll);
+                    ll.map(|ll| (ll, ip)).ok_or_else(|| {
+                        DaylightError::Location("Could not determine location".into())
+                    })
+                };
+                let ((lat, lon), ip) = lookup
+                    .await
+                    .map_err(|_| DaylightError::Location(ERROR_LOCATION_UNAVAILABLE.into()))?;
+                source = format!("geoip ({})", ip.as_deref().unwrap_or("undefined"));
+                (lat, lon)
+            }
         }
     };
 

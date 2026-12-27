@@ -51,7 +51,7 @@ export class ScheduleMaker {
   }
 
   async makeSchedule(options: MakeScheduleOptions): Promise<Schedule> {
-    const { getLocationFromIP } = await import('./geoipUtil.js');
+    const geoipUtil = await import('./geoipUtil.js');
     const { calculateCCT, CurveType, parseCurveType } = await import('./cctUtil.js');
     const SunCalc = (await import('suncalc')).default;
     const { getTimes } = SunCalc;
@@ -84,14 +84,22 @@ export class ScheduleMaker {
 
     if (lat === undefined || lon === undefined) {
       try {
-        const res = await fetch('https://api.ipify.org?format=json', {
-          signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS),
-        });
-        const data = await res.json();
-        const location = getLocationFromIP(data.ip);
-        if (!location || !location.ll) throw new Error('Could not determine location');
-        [lat, lon] = location.ll;
-        source = `geoip (${data.ip})`;
+        const lookupFn = Object.hasOwn(geoipUtil, 'lookupLocationFromIP') ? geoipUtil.lookupLocationFromIP : undefined;
+        if (typeof lookupFn === 'function') {
+          const location = await lookupFn();
+          if (!location || !location.ll) throw new Error('Could not determine location');
+          [lat, lon] = location.ll;
+          source = `geoip (${location.ip || 'auto'})`;
+        } else {
+          const res = await fetch('https://api.ipify.org?format=json', {
+            signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS),
+          });
+          const data = await res.json();
+          const location = geoipUtil.getLocationFromIP(data.ip);
+          if (!location || !location.ll) throw new Error('Could not determine location');
+          [lat, lon] = location.ll;
+          source = `geoip (${data.ip})`;
+        }
       } catch (_err) {
         throw new Error('Could not determine location. Use --lat and --lon to specify manually.');
       }

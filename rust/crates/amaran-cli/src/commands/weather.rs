@@ -1,7 +1,6 @@
 //! `weather` (port of `commands/daylightSimulation/weather.ts`).
 
-use amaran_circadian::geoip::{PUBLIC_IP_URL, lookup_location_from_ip, read_ip};
-use amaran_circadian::http::fetch_json;
+use amaran_circadian::geoip::lookup_location_cached;
 use amaran_circadian::js::{number_to_string as num, round};
 use amaran_circadian::{WeatherSource, format_location, get_weather_data, parse_strict_number};
 use anyhow::Result;
@@ -10,6 +9,7 @@ use serde_json::{Value, json};
 use crate::circadian::{http_client, load_settings, local_tz, time_default, weather_context};
 use crate::cli::WeatherArgs;
 use crate::commands::exit_with;
+use crate::config::config_dir;
 use crate::style::{blue, gray};
 
 pub async fn run(args: WeatherArgs) -> Result<()> {
@@ -39,21 +39,12 @@ pub async fn run(args: WeatherArgs) -> Result<()> {
 
     let http = http_client();
     if location.is_none() {
-        let ip = match args.ip.clone().filter(|ip| !ip.is_empty()) {
-            Some(ip) => ip,
-            None => fetch_json(
-                &http,
-                PUBLIC_IP_URL,
-                amaran_circadian::constants::EXTERNAL_FETCH_TIMEOUT,
-            )
-            .await
-            .ok()
-            .and_then(|data| read_ip(&data))
-            .unwrap_or_else(|| "127.0.0.1".into()),
-        };
-        match lookup_location_from_ip(
+        let explicit_ip = args.ip.as_deref().filter(|ip| !ip.is_empty());
+        let dir = config_dir();
+        match lookup_location_cached(
             &http,
-            Some(&ip),
+            explicit_ip,
+            Some(&dir),
             amaran_circadian::constants::EXTERNAL_FETCH_TIMEOUT,
         )
         .await
@@ -61,7 +52,8 @@ pub async fn run(args: WeatherArgs) -> Result<()> {
             Ok(Some(found)) => {
                 if let Some(ll) = found.ll {
                     location = Some(ll);
-                    source = format!("geoip ({ip})");
+                    let label = explicit_ip.or(found.ip.as_deref()).unwrap_or("auto");
+                    source = format!("geoip ({label})");
                 }
             }
             Ok(None) => {}

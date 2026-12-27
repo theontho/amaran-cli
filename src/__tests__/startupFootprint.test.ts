@@ -39,4 +39,33 @@ describe('startup footprint', () => {
     });
     expect(JSON.parse(output.trim().split('\n').at(-1) ?? '[]')).toEqual([]);
   });
+
+  it('does not load ws, geoip-lite, lightControl, discovery, or suncalc on default CLI startup', () => {
+    const script = `
+      import { createRequire, registerHooks } from 'node:module';
+      const esmLoaded = [];
+      if (typeof registerHooks === 'function') {
+        registerHooks({
+          load(url, context, nextLoad) {
+            esmLoaded.push(url);
+            return nextLoad(url, context);
+          },
+        });
+      }
+      await import('./src/cli.ts');
+      const require = createRequire(import.meta.url);
+      const allLoaded = [...esmLoaded, ...Object.keys(require.cache)];
+      const forbidden = allLoaded.filter((id) =>
+        /(?:[/\\\\]node_modules[/\\\\](?:ws|geoip-lite|chartjs-node-canvas|suncalc)[/\\\\]|[/\\\\]deviceControl[/\\\\](?:lightControl|discovery|autostart)\\.)/.test(
+          id
+        )
+      );
+      console.log(JSON.stringify(forbidden));
+    `;
+    const output = execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {
+      cwd: root,
+      encoding: 'utf8',
+    });
+    expect(JSON.parse(output.trim().split('\n').at(-1) ?? '[]')).toEqual([]);
+  });
 });

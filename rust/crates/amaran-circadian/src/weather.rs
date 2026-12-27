@@ -9,13 +9,20 @@ use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
 use jiff::tz::TimeZone;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
+use tokio::sync::watch;
 
 /// Cache entries younger than this are used instead of calling the API.
 pub const CACHE_TTL_MS: i64 = 4 * 60 * 60 * 1000;
 /// Cached data older than this (relative to the requested time) is replaced by the hourly forecast.
 const FORECAST_AFTER_MS: i64 = 60 * 60 * 1000;
+/// Short in-memory backoff after both providers fail so offline ticks do not stall repeatedly.
+const NEGATIVE_BACKOFF: Duration = Duration::from_secs(120);
+/// Maximum delay before hedging a slow Open-Meteo request with `wttr.in`.
+const HEDGE_DELAY_CAP_MS: u64 = 2_500;
 
 /// Writable cache location inside the config directory (`weatherCachePath()`).
 pub fn weather_cache_path(config_dir: &Path) -> PathBuf {
@@ -498,6 +505,7 @@ fn forecast_from_doc(data: &Value, date_ms: i64, tz: &TimeZone) -> WeatherData {
     }
 }
 
+#[derive(Clone)]
 struct WeatherCache {
     lat: f64,
     lon: f64,
@@ -505,38 +513,136 @@ struct WeatherCache {
     data: Value,
 }
 
-fn read_cache(paths: &WeatherCachePaths) -> Result<Option<WeatherCache>, String> {
-    let file = std::iter::once(&paths.cache)
-        .chain(paths.legacy.as_ref())
-        .find(|p| p.exists());
-    let Some(file) = file else {
-        return Ok(None);
-    };
-    let content = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
-    let value: Value = serde_json::from_str(&content).map_err(|e| e.to_string())?;
-    let data = value.get("data").cloned().unwrap_or(Value::Null);
-    if !is_valid_weather_document(&data) {
-        return Err("Invalid weather cache format".into());
+#[derive(Clone)]
+struct DiskCacheEntry {
+    modified: Option<SystemTime>,
+    len: u64,
+    cache: Arc<WeatherCache>,
+}
+
+type WeatherFetchResult = Result<Value, String>;
+type WeatherInFlightMap = HashMap<String, watch::Receiver<Option<WeatherFetchResult>>>;
+
+struct WeatherMemoryState {
+    disk_cache: Mutex<HashMap<PathBuf, DiskCacheEntry>>,
+    in_flight: Mutex<WeatherInFlightMap>,
+    negative_backoff: Mutex<HashMap<String, Instant>>,
+}
+
+fn weather_state() -> &'static WeatherMemoryState {
+    static STATE: OnceLock<WeatherMemoryState> = OnceLock::new();
+    STATE.get_or_init(|| WeatherMemoryState {
+        disk_cache: Mutex::new(HashMap::new()),
+        in_flight: Mutex::new(HashMap::new()),
+        negative_backoff: Mutex::new(HashMap::new()),
+    })
+}
+
+/// Clears process-wide weather in-memory caches and backoff state (intended for tests).
+#[doc(hidden)]
+pub fn reset_weather_cache() {
+    let state = weather_state();
+    state
+        .disk_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    state
+        .in_flight
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    state
+        .negative_backoff
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+fn weather_scope_key(cache_path: &Path, lat: f64, lon: f64) -> String {
+    format!("{}:{lat:.2},{lon:.2}", cache_path.display())
+}
+
+fn file_signature(path: &Path) -> Option<(Option<SystemTime>, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
+struct InFlightGuard {
+    key: String,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        weather_state()
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
     }
-    let lat = value
-        .get("lat")
-        .and_then(Value::as_f64)
-        .ok_or_else(|| "Missing lat in weather cache".to_owned())?;
-    let lon = value
-        .get("lon")
-        .and_then(Value::as_f64)
-        .ok_or_else(|| "Missing lon in weather cache".to_owned())?;
-    let timestamp = value
-        .get("timestamp")
-        .and_then(Value::as_f64)
-        .map(|t| t as i64)
-        .ok_or_else(|| "Missing timestamp in weather cache".to_owned())?;
-    Ok(Some(WeatherCache {
-        lat,
-        lon,
-        timestamp,
-        data,
-    }))
+}
+
+fn read_cache(paths: &WeatherCachePaths) -> Result<Option<Arc<WeatherCache>>, String> {
+    let state = weather_state();
+    let candidates = std::iter::once(&paths.cache).chain(paths.legacy.as_ref());
+    for file in candidates {
+        let Some((modified, len)) = file_signature(file) else {
+            continue;
+        };
+        {
+            let guard = state.disk_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get(file)
+                && entry.modified == modified
+                && entry.len == len
+            {
+                return Ok(Some(Arc::clone(&entry.cache)));
+            }
+        }
+        let content = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
+        let value: Value = serde_json::from_str(&content).map_err(|e| e.to_string())?;
+        let data = value.get("data").cloned().unwrap_or(Value::Null);
+        if !is_valid_weather_document(&data) {
+            return Err("Invalid weather cache format".into());
+        }
+        let lat = value
+            .get("lat")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| "Missing lat in weather cache".to_owned())?;
+        let lon = value
+            .get("lon")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| "Missing lon in weather cache".to_owned())?;
+        let timestamp = value
+            .get("timestamp")
+            .and_then(Value::as_f64)
+            .map(|t| t as i64)
+            .ok_or_else(|| "Missing timestamp in weather cache".to_owned())?;
+        let parsed = Arc::new(WeatherCache {
+            lat,
+            lon,
+            timestamp,
+            data,
+        });
+        state
+            .disk_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                file.to_path_buf(),
+                DiskCacheEntry {
+                    modified,
+                    len,
+                    cache: Arc::clone(&parsed),
+                },
+            );
+        return Ok(Some(parsed));
+    }
+    let mut guard = state.disk_cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.remove(&paths.cache);
+    if let Some(legacy) = &paths.legacy {
+        guard.remove(legacy);
+    }
+    Ok(None)
 }
 
 fn same_location(cache: &WeatherCache, lat: f64, lon: f64) -> bool {
@@ -605,16 +711,65 @@ async fn fetch_live_weather<H: HttpClient>(
     lat: f64,
     lon: f64,
 ) -> Result<Value, DaylightError> {
-    let deadline = Instant::now() + ctx.timeout;
-    match fetch_open_meteo(http, ctx.timeout, lat, lon).await {
-        Ok(data) => Ok(data),
-        Err(primary_err) => {
-            log::debug!("Open-Meteo failed ({primary_err}); trying wttr.in fallback...");
+    let timeout = ctx.timeout.max(Duration::from_millis(1));
+    let deadline = Instant::now() + timeout;
+    let hedge_ms = ((timeout.as_millis() as u64).saturating_mul(35) / 100)
+        .clamp(1, HEDGE_DELAY_CAP_MS)
+        .min(timeout.as_millis() as u64);
+    let hedge_delay = Duration::from_millis(hedge_ms);
+
+    let open_meteo = fetch_open_meteo(http, timeout, lat, lon);
+    tokio::pin!(open_meteo);
+
+    if timeout <= Duration::from_millis(1) {
+        return match open_meteo.await {
+            Ok(data) => Ok(data),
+            Err(primary_err) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(primary_err);
+                }
+                fetch_wttr(http, remaining, lat, lon).await
+            }
+        };
+    }
+
+    tokio::select! {
+        primary = &mut open_meteo => {
+            match primary {
+                Ok(data) => Ok(data),
+                Err(primary_err) => {
+                    log::debug!("Open-Meteo failed ({primary_err}); trying wttr.in fallback...");
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(primary_err);
+                    }
+                    fetch_wttr(http, remaining, lat, lon).await
+                }
+            }
+        }
+        () = tokio::time::sleep(hedge_delay) => {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(primary_err);
+                return open_meteo.await;
             }
-            fetch_wttr(http, remaining, lat, lon).await
+            log::debug!("Open-Meteo slow after {}ms; hedging with wttr.in...", hedge_delay.as_millis());
+            let wttr = fetch_wttr(http, remaining, lat, lon);
+            tokio::pin!(wttr);
+            tokio::select! {
+                primary = &mut open_meteo => {
+                    match primary {
+                        Ok(data) => Ok(data),
+                        Err(primary_err) => wttr.await.map_err(|_| primary_err),
+                    }
+                }
+                fallback = &mut wttr => {
+                    match fallback {
+                        Ok(data) => Ok(data),
+                        Err(fallback_err) => open_meteo.await.map_err(|_| fallback_err),
+                    }
+                }
+            }
         }
     }
 }
@@ -630,10 +785,46 @@ fn write_cache(
         std::fs::create_dir_all(parent)?;
     }
     let body = serde_json::json!({ "lat": lat, "lon": lon, "timestamp": timestamp, "data": data });
-    std::fs::write(path, body.to_string())
+    std::fs::write(path, body.to_string())?;
+    if let Some((modified, len)) = file_signature(path) {
+        let entry = DiskCacheEntry {
+            modified,
+            len,
+            cache: Arc::new(WeatherCache {
+                lat,
+                lon,
+                timestamp,
+                data: data.clone(),
+            }),
+        };
+        weather_state()
+            .disk_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path.to_path_buf(), entry);
+    }
+    Ok(())
 }
 
-/// Cached weather when fresh (4 h, same place within 0.1°), else Open-Meteo with wttr.in fallback,
+fn expired_cache_or_fallback(
+    cache: Option<&Arc<WeatherCache>>,
+    lat: f64,
+    lon: f64,
+    date_ms: i64,
+    tz: &TimeZone,
+) -> WeatherData {
+    if let Some(cache) = cache
+        && same_location(cache, lat, lon)
+    {
+        log::debug!("API failed, using expired cache for same location");
+        let mut forecast = forecast_from_doc(&cache.data, date_ms, tz);
+        forecast.raw = Some(cache.data.clone());
+        return forecast;
+    }
+    WeatherData::fallback()
+}
+
+/// Cached weather when fresh (4 h, same place within 0.1°), else Open-Meteo with hedged wttr.in fallback,
 /// else an expired cache for the same place, else clear skies. Never fails.
 pub async fn get_weather_data<H: HttpClient>(
     http: &H,
@@ -643,12 +834,20 @@ pub async fn get_weather_data<H: HttpClient>(
     date: Timestamp,
 ) -> WeatherData {
     let date_ms = date.as_millisecond();
+    let scope_key = weather_scope_key(&ctx.paths.cache, lat, lon);
+    let state = weather_state();
 
+    let mut disk_cache: Option<Arc<WeatherCache>> = None;
     match read_cache(&ctx.paths) {
         Ok(Some(cache)) => {
             let now = ctx.now_ms();
             let is_recent = now.saturating_sub(cache.timestamp) < CACHE_TTL_MS;
             if is_recent && same_location(&cache, lat, lon) {
+                state
+                    .negative_backoff
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&scope_key);
                 log::debug!("Using cached weather data");
                 let age_ms = (date_ms - cache.timestamp).abs();
                 if age_ms > FORECAST_AFTER_MS {
@@ -657,35 +856,130 @@ pub async fn get_weather_data<H: HttpClient>(
                         (age_ms as f64 / 60_000.0).round()
                     );
                     let mut forecast = forecast_from_doc(&cache.data, date_ms, &ctx.time_zone);
-                    forecast.raw = Some(cache.data);
+                    forecast.raw = Some(cache.data.clone());
                     return forecast;
                 }
-                return current_from_doc(cache.data, WeatherSource::Cache, Some(cache.timestamp));
+                return current_from_doc(
+                    cache.data.clone(),
+                    WeatherSource::Cache,
+                    Some(cache.timestamp),
+                );
             }
+            disk_cache = Some(cache);
         }
         Ok(None) => {}
         Err(err) => log::debug!("Error reading weather cache: {err}"),
     }
 
+    // Short negative-result backoff so offline networks don't stall every circadian tick / dashboard poll.
+    {
+        let mut backoff = state
+            .negative_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(&until) = backoff.get(&scope_key) {
+            if Instant::now() < until {
+                log::debug!("Skipping weather fetch during negative backoff");
+                return expired_cache_or_fallback(
+                    disk_cache.as_ref(),
+                    lat,
+                    lon,
+                    date_ms,
+                    &ctx.time_zone,
+                );
+            }
+            backoff.remove(&scope_key);
+        }
+    }
+
+    // Coalesce concurrent cold-cache fetches for the same cache path and location.
+    let (tx, existing_rx) = {
+        let mut guard = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rx) = guard.get(&scope_key).cloned() {
+            (None, Some(rx))
+        } else {
+            let (tx, rx) = watch::channel(None::<WeatherFetchResult>);
+            guard.insert(scope_key.clone(), rx);
+            (Some(tx), None)
+        }
+    };
+    if let Some(mut rx) = existing_rx {
+        if let Ok(result_ref) = rx.wait_for(|v| v.is_some()).await {
+            if let Some(Ok(data)) = result_ref.as_ref() {
+                let now = ctx.now_ms();
+                return current_from_doc(data.clone(), WeatherSource::Api, Some(now));
+            }
+            return expired_cache_or_fallback(
+                disk_cache.as_ref(),
+                lat,
+                lon,
+                date_ms,
+                &ctx.time_zone,
+            );
+        }
+        // Leader was cancelled before completing; fall through to fetch ourselves.
+        let (retry_tx, retry_rx) = watch::channel(None::<WeatherFetchResult>);
+        state
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(scope_key.clone(), retry_rx);
+        let _in_flight_guard = InFlightGuard {
+            key: scope_key.clone(),
+        };
+        return finish_live_weather_fetch(
+            http, ctx, lat, lon, date_ms, scope_key, disk_cache, retry_tx,
+        )
+        .await;
+    }
+
+    let tx = tx.expect("leader always creates watch sender");
+    let _in_flight_guard = InFlightGuard {
+        key: scope_key.clone(),
+    };
+    finish_live_weather_fetch(http, ctx, lat, lon, date_ms, scope_key, disk_cache, tx).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_live_weather_fetch<H: HttpClient>(
+    http: &H,
+    ctx: &WeatherContext,
+    lat: f64,
+    lon: f64,
+    date_ms: i64,
+    scope_key: String,
+    mut disk_cache: Option<Arc<WeatherCache>>,
+    tx: watch::Sender<Option<WeatherFetchResult>>,
+) -> WeatherData {
+    let state = weather_state();
     match fetch_live_weather(http, ctx, lat, lon).await {
         Ok(data) => {
             let now = ctx.now_ms();
+            state
+                .negative_backoff
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&scope_key);
             if let Err(err) = write_cache(&ctx.paths.cache, lat, lon, now, &data) {
                 log::debug!("Could not write weather cache: {err}");
             }
+            let _ = tx.send(Some(Ok(data.clone())));
             current_from_doc(data, WeatherSource::Api, Some(now))
         }
         Err(err) => {
             log::debug!("Weather API failed: {err}");
-            if let Ok(Some(cache)) = read_cache(&ctx.paths)
-                && same_location(&cache, lat, lon)
+            state
+                .negative_backoff
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(scope_key, Instant::now() + NEGATIVE_BACKOFF);
+            let _ = tx.send(Some(Err(err.to_string())));
+            if disk_cache.is_none()
+                && let Ok(Some(cache)) = read_cache(&ctx.paths)
             {
-                log::debug!("API failed, using expired cache for same location");
-                let mut forecast = forecast_from_doc(&cache.data, date_ms, &ctx.time_zone);
-                forecast.raw = Some(cache.data);
-                return forecast;
+                disk_cache = Some(cache);
             }
-            WeatherData::fallback()
+            expired_cache_or_fallback(disk_cache.as_ref(), lat, lon, date_ms, &ctx.time_zone)
         }
     }
 }

@@ -13,13 +13,72 @@ export function weatherCachePath(): string {
 function legacyWeatherCachePath(): string {
   return path.join(process.env.HOME || homedir(), '.amaran-cli-weather.json');
 }
-function readWeatherCacheFile(): string | undefined {
-  for (const file of [weatherCachePath(), legacyWeatherCachePath()]) {
-    if (fs.existsSync(file)) return fs.readFileSync(file, 'utf8');
+const CACHE_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours
+const NEGATIVE_BACKOFF_MS = 2 * 60 * 1000; // 2 minutes
+const HEDGE_DELAY_CAP_MS = 2_500;
+const HEDGE_DELAY_RATIO = 0.35;
+
+interface DiskCacheEntry {
+  filePath: string;
+  mtimeMs: number;
+  size: number;
+  cache: WeatherCache;
+}
+
+interface NegativeBackoffEntry {
+  until: number;
+  fetchRef: typeof globalThis.fetch;
+}
+
+let memoryDiskCache: DiskCacheEntry | undefined;
+const inFlightFetches = new Map<string, Promise<{ data: WeatherDocument; fetchedAt: number }>>();
+const negativeBackoff = new Map<string, NegativeBackoffEntry>();
+
+export function resetWeatherCacheForTests(): void {
+  memoryDiskCache = undefined;
+  inFlightFetches.clear();
+  negativeBackoff.clear();
+}
+
+function weatherScopeKey(cacheFile: string, lat: number, lon: number): string {
+  return `${cacheFile}:${lat.toFixed(2)},${lon.toFixed(2)}`;
+}
+
+function statCacheFile(file: string): { mtimeMs: number; size: number } | undefined {
+  try {
+    const stat = fs.statSync(file);
+    return { mtimeMs: stat.mtimeMs, size: stat.size };
+  } catch {
+    return undefined;
+  }
+}
+
+function readWeatherCache(): WeatherCache | undefined {
+  const candidates = [weatherCachePath(), legacyWeatherCachePath()];
+  for (const file of candidates) {
+    const stat = statCacheFile(file);
+    if (!stat) continue;
+    if (
+      memoryDiskCache &&
+      memoryDiskCache.filePath === file &&
+      memoryDiskCache.mtimeMs === stat.mtimeMs &&
+      memoryDiskCache.size === stat.size
+    ) {
+      return memoryDiskCache.cache;
+    }
+    const content = fs.readFileSync(file, 'utf8');
+    const cache: WeatherCache = JSON.parse(content);
+    if (!isWeatherDocument(cache.data)) {
+      throw new Error('Invalid weather cache format');
+    }
+    memoryDiskCache = { filePath: file, mtimeMs: stat.mtimeMs, size: stat.size, cache };
+    return cache;
+  }
+  if (memoryDiskCache && candidates.includes(memoryDiskCache.filePath)) {
+    memoryDiskCache = undefined;
   }
   return undefined;
 }
-const CACHE_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours
 
 interface OpenMeteoResponse {
   current: {
@@ -321,12 +380,17 @@ function forecastFromDocument(data: WeatherDocument, date: Date) {
   return isOpenMeteoResponse(data) ? openMeteoForTime(data, date) : wttrForTime(data, date);
 }
 
-async function fetchOpenMeteo(lat: number, lon: number, timeoutMs: number, debug: boolean): Promise<OpenMeteoResponse> {
+async function fetchOpenMeteo(
+  lat: number,
+  lon: number,
+  signal: AbortSignal,
+  debug: boolean
+): Promise<OpenMeteoResponse> {
   const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=cloud_cover,weather_code,temperature_2m&hourly=cloud_cover,weather_code,temperature_2m&forecast_days=2&timezone=UTC`;
   if (debug) console.log(`Fetching weather from Open-Meteo for ${lat},${lon}...`);
   const response = await fetch(url, {
     headers: { 'User-Agent': 'amaran-cli' },
-    signal: AbortSignal.timeout(timeoutMs),
+    signal,
   });
   if (!response.ok) throw new Error(`Open-Meteo returned ${response.status}`);
   const data = await response.json();
@@ -334,11 +398,11 @@ async function fetchOpenMeteo(lat: number, lon: number, timeoutMs: number, debug
   return data;
 }
 
-async function fetchWttr(lat: number, lon: number, timeoutMs: number, debug: boolean): Promise<WttrResponse> {
+async function fetchWttr(lat: number, lon: number, signal: AbortSignal, debug: boolean): Promise<WttrResponse> {
   if (debug) console.log(`Fetching weather from wttr.in for ${lat},${lon}...`);
   const response = await fetch(`https://wttr.in/${lat},${lon}?format=j1`, {
     headers: { 'User-Agent': 'amaran-cli' },
-    signal: AbortSignal.timeout(timeoutMs),
+    signal,
   });
   if (!response.ok) throw new Error(`Weather API returned ${response.status}`);
   const data = await response.json();
@@ -347,15 +411,127 @@ async function fetchWttr(lat: number, lon: number, timeoutMs: number, debug: boo
 }
 
 async function fetchLiveWeather(lat: number, lon: number, timeoutMs: number, debug: boolean): Promise<WeatherDocument> {
-  const deadlineAt = Date.now() + timeoutMs;
-  try {
-    return await fetchOpenMeteo(lat, lon, timeoutMs, debug);
-  } catch (primaryError) {
-    if (debug) console.error('Open-Meteo failed, trying wttr.in fallback:', primaryError);
-    const remaining = deadlineAt - Date.now();
-    if (remaining <= 0) throw primaryError;
-    return await fetchWttr(lat, lon, remaining, debug);
+  const boundedTimeout = Math.max(1, timeoutMs);
+  const hedgeDelayMs = Math.max(1, Math.min(Math.floor(boundedTimeout * HEDGE_DELAY_RATIO), HEDGE_DELAY_CAP_MS));
+  const primaryController = new AbortController();
+  const fallbackController = new AbortController();
+
+  let deadlineTimer: NodeJS.Timeout | undefined;
+  let hedgeTimer: NodeJS.Timeout | undefined;
+
+  const deadlineExceeded = () => primaryController.signal.aborted && fallbackController.signal.aborted;
+
+  return new Promise<WeatherDocument>((resolve, reject) => {
+    let settled = false;
+    let fallbackStarted = false;
+    let pendingCount = 1;
+    let lastError: unknown;
+
+    const cleanup = () => {
+      if (deadlineTimer) clearTimeout(deadlineTimer);
+      if (hedgeTimer) clearTimeout(hedgeTimer);
+      deadlineTimer = undefined;
+      hedgeTimer = undefined;
+    };
+
+    const finishOk = (doc: WeatherDocument, winner: 'primary' | 'fallback') => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (winner === 'primary') {
+        fallbackController.abort();
+      } else {
+        primaryController.abort();
+      }
+      resolve(doc);
+    };
+
+    const finishErr = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      primaryController.abort();
+      fallbackController.abort();
+      reject(err);
+    };
+
+    const startFallback = () => {
+      if (settled || fallbackStarted || deadlineExceeded()) return;
+      fallbackStarted = true;
+      pendingCount += 1;
+      fetchWttr(lat, lon, fallbackController.signal, debug).then(
+        (doc) => finishOk(doc, 'fallback'),
+        (err) => {
+          lastError = err;
+          pendingCount -= 1;
+          if (pendingCount === 0) {
+            finishErr(lastError);
+          }
+        }
+      );
+    };
+
+    deadlineTimer = setTimeout(() => {
+      primaryController.abort();
+      fallbackController.abort();
+      finishErr(new DOMException(`Weather request timed out after ${boundedTimeout}ms`, 'TimeoutError'));
+    }, boundedTimeout);
+
+    if (boundedTimeout > 1) {
+      hedgeTimer = setTimeout(() => {
+        if (debug) console.log(`Open-Meteo slow after ${hedgeDelayMs}ms, hedging with wttr.in...`);
+        startFallback();
+      }, hedgeDelayMs);
+    }
+
+    fetchOpenMeteo(lat, lon, primaryController.signal, debug).then(
+      (doc) => finishOk(doc, 'primary'),
+      (err) => {
+        lastError = err;
+        pendingCount -= 1;
+        if (settled) return;
+        if (hedgeTimer) {
+          clearTimeout(hedgeTimer);
+          hedgeTimer = undefined;
+        }
+        if (debug) console.error('Open-Meteo failed, trying wttr.in fallback:', err);
+        if (!fallbackStarted && !deadlineExceeded()) {
+          startFallback();
+        } else if (pendingCount === 0) {
+          finishErr(lastError);
+        }
+      }
+    );
+  });
+}
+
+export interface WeatherFetchOptions {
+  forceRefresh?: boolean;
+}
+
+function expiredFallback(
+  cache: WeatherCache | undefined,
+  lat: number,
+  lon: number,
+  date: Date,
+  debug: boolean
+): WeatherOptions & {
+  raw?: WeatherDocument;
+  source: 'api' | 'cache' | 'forecast';
+  description?: string;
+  effectiveTime?: string;
+  dataTimestamp?: number;
+  temp_C?: string;
+} {
+  if (cache) {
+    const isSameLocation = Math.abs(cache.lat - lat) < 0.1 && Math.abs(cache.lon - lon) < 0.1;
+    if (isSameLocation) {
+      if (debug) console.log('API failed, using expired cache for same location');
+      const forecast = forecastFromDocument(cache.data, date);
+      return { ...forecast, raw: cache.data, source: 'forecast' };
+    }
   }
+  return { cloudCover: 0, precipitation: 'none', source: 'cache' };
 }
 
 export async function getWeatherData(
@@ -363,7 +539,8 @@ export async function getWeatherData(
   lon: number,
   date: Date = new Date(),
   debug = false,
-  timeoutMs = EXTERNAL_FETCH_TIMEOUT_MS
+  timeoutMs = EXTERNAL_FETCH_TIMEOUT_MS,
+  fetchOptions?: WeatherFetchOptions
 ): Promise<
   WeatherOptions & {
     raw?: WeatherDocument;
@@ -374,77 +551,99 @@ export async function getWeatherData(
     temp_C?: string;
   }
 > {
-  // Check cache first
-  try {
-    const cacheContent = readWeatherCacheFile();
-    if (cacheContent !== undefined) {
-      const cache: WeatherCache = JSON.parse(cacheContent);
-      if (!isWeatherDocument(cache.data)) {
-        throw new Error('Invalid weather cache format');
-      }
+  const cacheFile = weatherCachePath();
+  const scopeKey = weatherScopeKey(cacheFile, lat, lon);
+  const forceRefresh = fetchOptions?.forceRefresh === true;
 
+  // Check cache first (unless forceRefresh)
+  let diskCache: WeatherCache | undefined;
+  try {
+    diskCache = readWeatherCache();
+    if (!forceRefresh && diskCache) {
       const now = Date.now();
-      const isRecent = now - cache.timestamp < CACHE_TTL_MS;
-      const isSameLocation = Math.abs(cache.lat - lat) < 0.1 && Math.abs(cache.lon - lon) < 0.1;
+      const isRecent = now - diskCache.timestamp < CACHE_TTL_MS;
+      const isSameLocation = Math.abs(diskCache.lat - lat) < 0.1 && Math.abs(diskCache.lon - lon) < 0.1;
 
       if (isRecent && isSameLocation) {
+        negativeBackoff.delete(scopeKey);
         if (debug) console.log('Using cached weather data');
 
-        const ageMs = Math.abs(date.getTime() - cache.timestamp);
+        const ageMs = Math.abs(date.getTime() - diskCache.timestamp);
         if (ageMs > 60 * 60 * 1000) {
           if (debug) console.log(`Cache is ${Math.round(ageMs / 60000)}m old, using hourly forecast`);
-          const forecast = forecastFromDocument(cache.data, date);
-          return { ...forecast, raw: cache.data, source: 'forecast' };
+          const forecast = forecastFromDocument(diskCache.data, date);
+          return { ...forecast, raw: diskCache.data, source: 'forecast' };
         }
 
-        return currentFromDocument(cache.data, 'cache', cache.timestamp);
+        return currentFromDocument(diskCache.data, 'cache', diskCache.timestamp);
       }
     }
   } catch (err) {
     if (debug) console.error('Error reading weather cache:', err);
   }
 
-  // Try live providers (Open-Meteo primary, wttr.in fallback)
-  try {
-    const data = await fetchLiveWeather(lat, lon, timeoutMs, debug);
-    const now = Date.now();
-    const cacheObj: WeatherCache = {
-      lat,
-      lon,
-      timestamp: now,
-      data,
-    };
-    try {
-      fs.mkdirSync(path.dirname(weatherCachePath()), { recursive: true });
-      fs.writeFileSync(weatherCachePath(), JSON.stringify(cacheObj));
-    } catch (writeError) {
-      if (debug) console.error('Could not write weather cache:', writeError);
+  // Short negative-result backoff so offline networks don't stall every circadian tick / dashboard poll.
+  const backoff = negativeBackoff.get(scopeKey);
+  if (!forceRefresh && backoff) {
+    if (backoff.fetchRef === globalThis.fetch && Date.now() < backoff.until) {
+      if (debug) console.log('Skipping weather fetch during negative backoff');
+      return expiredFallback(diskCache, lat, lon, date, debug);
     }
+    negativeBackoff.delete(scopeKey);
+  }
 
-    return currentFromDocument(data, 'api', now);
+  // Coalesce concurrent cold-cache fetches for the same cache path and location.
+  let inFlight = inFlightFetches.get(scopeKey);
+  if (!inFlight) {
+    const fetchRef = globalThis.fetch;
+    inFlight = fetchLiveWeather(lat, lon, timeoutMs, debug)
+      .then((data) => {
+        const fetchedAt = Date.now();
+        negativeBackoff.delete(scopeKey);
+        const cacheObj: WeatherCache = {
+          lat,
+          lon,
+          timestamp: fetchedAt,
+          data,
+        };
+        try {
+          fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
+          fs.writeFileSync(cacheFile, JSON.stringify(cacheObj));
+          const stat = statCacheFile(cacheFile);
+          if (stat) {
+            memoryDiskCache = { filePath: cacheFile, mtimeMs: stat.mtimeMs, size: stat.size, cache: cacheObj };
+          }
+        } catch (writeError) {
+          if (debug) console.error('Could not write weather cache:', writeError);
+        }
+        return { data, fetchedAt };
+      })
+      .catch((err) => {
+        negativeBackoff.set(scopeKey, { until: Date.now() + NEGATIVE_BACKOFF_MS, fetchRef });
+        throw err;
+      })
+      .finally(() => {
+        if (inFlightFetches.get(scopeKey) === inFlight) {
+          inFlightFetches.delete(scopeKey);
+        }
+      });
+    inFlightFetches.set(scopeKey, inFlight);
+  }
+
+  try {
+    const { data, fetchedAt } = await inFlight;
+    return currentFromDocument(data, 'api', fetchedAt);
   } catch (err) {
     if (debug) console.error('Weather API failed:', err);
 
     // Last resort: try expired cache if location matches
-    try {
-      const cacheContent = readWeatherCacheFile();
-      if (cacheContent !== undefined) {
-        const cache: WeatherCache = JSON.parse(cacheContent);
-        if (!isWeatherDocument(cache.data)) {
-          throw new Error('Invalid weather cache format');
-        }
-        const isSameLocation = Math.abs(cache.lat - lat) < 0.1 && Math.abs(cache.lon - lon) < 0.1;
-
-        if (isSameLocation) {
-          if (debug) console.log('API failed, using expired cache for same location');
-          const forecast = forecastFromDocument(cache.data, date);
-          return { ...forecast, raw: cache.data, source: 'forecast' };
-        }
+    if (!diskCache) {
+      try {
+        diskCache = readWeatherCache();
+      } catch (_innerErr) {
+        // Ignore inner error
       }
-    } catch (_innerErr) {
-      // Ignore inner error
     }
-
-    return { cloudCover: 0, precipitation: 'none', source: 'cache' };
+    return expiredFallback(diskCache, lat, lon, date, debug);
   }
 }

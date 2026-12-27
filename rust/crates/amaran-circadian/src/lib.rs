@@ -34,7 +34,7 @@ pub use current::{
     calculate_current_cct,
 };
 pub use error::DaylightError;
-pub use geoip::{Location, get_location_from_ip};
+pub use geoip::{Location, geoip_cache_path, get_location_from_ip, lookup_location_cached};
 pub use http::{HttpClient, HttpResponse, ReqwestClient};
 pub use math_util::{interpolate_max_lux, parse_max_lux_map};
 pub use parse_utils::{CloudCoverInput, parse_cloud_cover, parse_strict_number};

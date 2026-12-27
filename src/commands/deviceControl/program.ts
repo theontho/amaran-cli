@@ -2,7 +2,6 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Command } from 'commander';
 import { z } from 'zod';
-import { MediaSourceSchema, mediaCommand, mediaSamples } from '../../ble/media.js';
 import type { CommandDeps, CommandOptions } from '../../deviceControl/types.js';
 import { addStandardOptions, commandCallbackResult, requireBleController } from '../cmdUtils.js';
 
@@ -21,6 +20,7 @@ const targets = (value: unknown) =>
         .map((key) => key.trim());
 
 async function run(deps: CommandDeps, options: CommandOptions, body: Record<string, unknown>) {
+  const { MediaSourceSchema, mediaCommand, mediaSamples } = await import('../../ble/media.js');
   const source = body.source === undefined ? undefined : MediaSourceSchema.parse(body.source);
   const localSource = source && (source.kind === 'camera' || source.kind === 'microphone') ? source : undefined;
   if (localSource && options.background)
