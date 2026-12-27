@@ -541,6 +541,7 @@ export function createBleServer(
             fanTargets: true,
             fanManualRpm: true,
             automaticCct: true,
+            automaticCctBatch: true,
             productInfo: true,
             transitions: true,
             effectTrigger: true,
@@ -727,6 +728,30 @@ export function createBleServer(
         reply(200, { ok: true, verified: result.verified, result });
         return;
       }
+      if (route === '/auto-cct' && request.method === 'POST') {
+        const body = z
+          .object({
+            targets: z
+              .array(
+                z
+                  .object({
+                    key: z.string().min(1),
+                    kelvin: z.number(),
+                    brightness: z.number().optional(),
+                    gm: z.number().optional(),
+                  })
+                  .strict()
+              )
+              .min(1),
+          })
+          .strict()
+          .parse(await bodyOf(request, 65536));
+        const results = await controller.automaticCctBatch(body.targets, cancellation.signal);
+        const applied = Object.values(results).some((entry) => !('error' in entry) && !entry.skipped);
+        if (applied) invalidateLiveStatus();
+        reply(200, { ok: true, verified: applied, result: { results } });
+        return;
+      }
       const automatic = /^\/lights\/([^/]+)\/auto-cct$/.exec(route);
       if (automatic && request.method === 'POST') {
         const result = await controller.automaticCct(
@@ -741,18 +766,20 @@ export function createBleServer(
       const information = /^\/lights\/([^/]+)\/info$/.exec(route);
       if (information && request.method === 'GET') {
         const key = decodeURIComponent(information[1]);
-        if (key.startsWith('group:')) {
-          const keys = fanTargets([key]);
-          if (!keys.length) throw new Error('Group has no fixtures');
-          const result: Record<string, unknown> = {};
-          for (const member of keys) result[member] = await controller.productInfo(member);
-          reply(200, { ok: true, verified: true, result });
+        if (key === 'all' || key.startsWith('group:')) {
+          const keys = key === 'all' ? fanTargets('all') : fanTargets([key]);
+          if (!keys.length) throw new Error(key === 'all' ? 'No fixtures configured' : 'Group has no fixtures');
+          reply(200, {
+            ok: true,
+            verified: true,
+            result: await controller.productInfoBatch(keys, cancellation.signal),
+          });
           return;
         }
         reply(200, {
           ok: true,
           verified: true,
-          result: await controller.productInfo(decodeURIComponent(information[1])),
+          result: await controller.productInfo(key),
         });
         return;
       }

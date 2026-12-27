@@ -11,7 +11,7 @@ use amaran_circadian::{
 use anyhow::{Result, anyhow};
 use serde_json::Value;
 
-use crate::ble_http::Device;
+use crate::ble_http::{AutomaticBatchTarget, Device};
 use crate::circadian::{live_deps, load_settings, local_tz, long_date, time_2digit_seconds};
 use crate::cli::AutoCctArgs;
 use crate::commands::{create_controller, exit_with};
@@ -195,13 +195,19 @@ pub async fn run(args: AutoCctArgs) -> Result<()> {
         return Ok(());
     }
 
-    // Every BLE fixture counts as active: the daemon itself skips lights that are off. Other
-    // backends are asked for each light's sleep state, and lights that are off are skipped.
+    // Every connected BLE fixture counts as active: the daemon itself skips lights that are off.
+    // Disconnected BLE fixtures are skipped locally. Other backends are asked for each light's
+    // sleep state, and lights that are off are skipped.
     let mut active: Vec<Device> = Vec::new();
     let mut off = 0usize;
+    let mut disconnected = 0usize;
     for device in lights {
         if device.get("backend").and_then(Value::as_str) == Some("ble") {
-            active.push(device);
+            if device.get("disconnected") == Some(&Value::Bool(true)) {
+                disconnected += 1;
+            } else {
+                active.push(device);
+            }
             continue;
         }
         let node_id = crate::commands::nid(&device);
@@ -220,10 +226,17 @@ pub async fn run(args: AutoCctArgs) -> Result<()> {
         }
     }
     if active.is_empty() {
-        println!(
-            "{}",
-            yellow("All discovered lights are off; nothing to update.")
-        );
+        if disconnected > 0 && off == 0 {
+            println!(
+                "{}",
+                yellow("All discovered lights are disconnected; nothing to update.")
+            );
+        } else {
+            println!(
+                "{}",
+                yellow("All discovered lights are off; nothing to update.")
+            );
+        }
         if off > 0 {
             println!(
                 "{}",
@@ -232,50 +245,112 @@ pub async fn run(args: AutoCctArgs) -> Result<()> {
                 ))
             );
         }
+        if disconnected > 0 {
+            println!(
+                "{}",
+                gray(&format!("  Skipped {disconnected} disconnected light(s)."))
+            );
+        }
         return Ok(());
     }
-    let skipped = if off > 0 {
-        format!(", skipped {off} off light(s)")
-    } else {
+    let mut skipped_parts = Vec::new();
+    if off > 0 {
+        skipped_parts.push(format!("skipped {off} off light(s)"));
+    }
+    if disconnected > 0 {
+        skipped_parts.push(format!("skipped {disconnected} disconnected light(s)"));
+    }
+    let skipped = if skipped_parts.is_empty() {
         String::new()
+    } else {
+        format!(", {}", skipped_parts.join(", "))
     };
     println!(
         "{}",
         gray(&format!("  Updating {} light(s){skipped}", active.len()))
     );
-    let lights = active;
+
+    let planned: Vec<(String, String, LightBackend, f64, f64)> = active
+        .iter()
+        .map(|device| {
+            let node_id = crate::commands::nid(device);
+            let name = automatic_display_name(device, &node_id);
+            let capabilities = device.get("capabilities").and_then(Value::as_object);
+            let finite = |key: &str| {
+                capabilities
+                    .and_then(|c| c.get(key))
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+            };
+            let backend = if device.get("backend").and_then(Value::as_str) == Some("ble") {
+                LightBackend::Ble
+            } else {
+                LightBackend::Other
+            };
+            let device_cct = automatic_cct_for_device(
+                result.cct,
+                backend,
+                finite("cct_min"),
+                finite("cct_max"),
+                &settings,
+            );
+            let device_percent = brightness_for_light(percent, &node_id, &settings);
+            (node_id, name, backend, device_cct, device_percent)
+        })
+        .collect();
+
+    let all_ble = planned
+        .iter()
+        .all(|(_, _, backend, _, _)| *backend == LightBackend::Ble);
+    if all_ble && planned.len() > 1 {
+        let batch_targets: Vec<AutomaticBatchTarget> = planned
+            .iter()
+            .map(|(node_id, _, _, cct, pct)| AutomaticBatchTarget {
+                key: node_id.clone(),
+                cct: *cct,
+                intensity: *pct * 10.0,
+            })
+            .collect();
+        if let Some(batch_results) = controller
+            .apply_automatic_cct_batch(&batch_targets)
+            .await
+            .map_err(|message| anyhow!(message))?
+        {
+            for (node_id, name, _, device_cct, device_percent) in &planned {
+                println!(
+                    "  Setting {name} ({node_id}) to {}K at {}%",
+                    num(*device_cct),
+                    num(*device_percent)
+                );
+                let Some(entry) = batch_results.get(node_id) else {
+                    return Err(anyhow!("Automatic CCT failed for {name}"));
+                };
+                if !entry.ok {
+                    return Err(anyhow!(entry.message.clone()));
+                }
+                let is_skipped = entry
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("skipped"))
+                    .is_some_and(|s| s == &Value::Bool(true));
+                if is_skipped {
+                    println!("{}", gray(&format!("  {name}: {}", entry.message)));
+                }
+            }
+            return Ok(());
+        }
+    }
 
     let wait = crate::desktop::command_throttle();
-    for (index, device) in lights.iter().enumerate() {
-        let node_id = crate::commands::nid(device);
-        let name = automatic_display_name(device, &node_id);
-        let capabilities = device.get("capabilities").and_then(Value::as_object);
-        let finite = |key: &str| {
-            capabilities
-                .and_then(|c| c.get(key))
-                .and_then(Value::as_f64)
-                .filter(|v| v.is_finite())
-        };
-        let backend = if device.get("backend").and_then(Value::as_str) == Some("ble") {
-            LightBackend::Ble
-        } else {
-            LightBackend::Other
-        };
-        let device_cct = automatic_cct_for_device(
-            result.cct,
-            backend,
-            finite("cct_min"),
-            finite("cct_max"),
-            &settings,
-        );
-        let device_percent = brightness_for_light(percent, &node_id, &settings);
+    for (index, (node_id, name, backend, device_cct, device_percent)) in planned.iter().enumerate()
+    {
         println!(
             "  Setting {name} ({node_id}) to {}K at {}%",
-            num(device_cct),
-            num(device_percent)
+            num(*device_cct),
+            num(*device_percent)
         );
         let (message, data) = controller
-            .set_automatic_cct(&node_id, device_cct, device_percent * 10.0)
+            .set_automatic_cct(node_id, *device_cct, *device_percent * 10.0)
             .await
             .map_err(|message| anyhow!(message))?;
         let skipped = data
@@ -285,7 +360,7 @@ pub async fn run(args: AutoCctArgs) -> Result<()> {
         if skipped {
             println!("{}", gray(&format!("  {name}: {message}")));
         }
-        if index < lights.len() - 1 && backend != LightBackend::Ble && !wait.is_zero() {
+        if index < planned.len() - 1 && *backend != LightBackend::Ble && !wait.is_zero() {
             tokio::time::sleep(wait).await;
         }
     }

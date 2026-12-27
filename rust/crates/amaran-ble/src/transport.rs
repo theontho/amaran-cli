@@ -539,7 +539,7 @@ impl Inner {
     async fn configure_filter(&self, data: &[u8], count: u16) -> Result<()> {
         let events = self.events.subscribe();
         let until = tokio::time::Instant::now() + Duration::from_millis(4000);
-        self.send_network(0, data, true, true, None).await?;
+        self.send_network(0, data, true, true).await?;
         self.wait(events, until, "filter", |event| {
             Ok(match event {
                 Event::Filter(value)
@@ -556,26 +556,27 @@ impl Inner {
         .await
     }
 
-    async fn send_network(
+    #[allow(clippy::too_many_arguments)]
+    async fn write_network_locked(
         &self,
+        _writing: &tokio::sync::MutexGuard<'_, ()>,
+        expected_input: Option<u64>,
         destination: u16,
         transport: &[u8],
         control: bool,
         proxy: bool,
-        sequence: Option<u32>,
+        sequence: u32,
     ) -> Result<()> {
-        let sequence = match sequence {
-            Some(sequence) => sequence,
-            None => self.take_sequence()?,
-        };
-        let (iv, input, peripheral, without_response) = {
+        let (iv, peripheral, without_response) = {
             let st = self.state.lock().unwrap();
+            if expected_input.is_none() || expected_input != st.input || st.closing {
+                return Err(BleError::msg("BLE proxy is disconnected"));
+            }
             let iv = st
                 .iv
                 .ok_or_else(|| BleError::msg("No authenticated network beacon"))?;
             (
                 iv,
-                st.input,
                 st.peripheral.as_ref().map(|(_, p)| p.clone()),
                 st.without_response,
             )
@@ -592,10 +593,9 @@ impl Inner {
             },
             proxy,
         )?;
-        let _writing = self.write_lock.lock().await;
         let disconnected = || {
             let st = self.state.lock().unwrap();
-            input.is_none() || input != st.input || st.closing
+            expected_input.is_none() || expected_input != st.input || st.closing
         };
         let result = async {
             let Some(peripheral) = peripheral else {
@@ -625,10 +625,62 @@ impl Inner {
         result
     }
 
+    async fn send_network(
+        &self,
+        destination: u16,
+        transport: &[u8],
+        control: bool,
+        proxy: bool,
+    ) -> Result<()> {
+        let expected_input = {
+            let st = self.state.lock().unwrap();
+            if st.iv.is_none() {
+                return Err(BleError::msg("No authenticated network beacon"));
+            }
+            st.input
+        };
+        let writing = self.write_lock.lock().await;
+        {
+            let st = self.state.lock().unwrap();
+            if expected_input.is_none() || expected_input != st.input || st.closing {
+                return Err(BleError::msg("BLE proxy is disconnected"));
+            }
+        }
+        let sequence = self.take_sequence()?;
+        self.write_network_locked(
+            &writing,
+            expected_input,
+            destination,
+            transport,
+            control,
+            proxy,
+            sequence,
+        )
+        .await
+    }
+
     async fn send(&self, destination: u16, payload: &[u8]) -> Result<()> {
-        let iv = self.state.lock().unwrap().iv;
-        let (true, Some(iv)) = (self.ready(), iv) else {
-            return Err(BleError::msg("BLE proxy is not ready"));
+        let expected_input = {
+            let st = self.state.lock().unwrap();
+            if !(st.initialized
+                && st
+                    .peripheral
+                    .as_ref()
+                    .is_some_and(|(_, p)| p.state() == PeripheralState::Connected))
+                || st.iv.is_none()
+            {
+                return Err(BleError::msg("BLE proxy is not ready"));
+            }
+            st.input
+        };
+        let writing = self.write_lock.lock().await;
+        let iv = {
+            let st = self.state.lock().unwrap();
+            if expected_input.is_none() || expected_input != st.input || st.closing {
+                return Err(BleError::msg("BLE proxy is disconnected"));
+            }
+            st.iv
+                .ok_or_else(|| BleError::msg("No authenticated network beacon"))?
         };
         let sequence = self.take_sequence()?;
         let mut access = vec![0x26];
@@ -637,8 +689,16 @@ impl Inner {
         let lower = self
             .crypto
             .access(&access, sequence, source, destination, iv)?;
-        self.send_network(destination, &lower, false, false, Some(sequence))
-            .await
+        self.write_network_locked(
+            &writing,
+            expected_input,
+            destination,
+            &lower,
+            false,
+            false,
+            sequence,
+        )
+        .await
     }
 
     async fn read_packet<T>(
@@ -672,9 +732,18 @@ impl Inner {
         if !self.ready() {
             self.connect().await?;
         }
-        let iv = self.state.lock().unwrap().iv;
-        let (true, Some(iv)) = (self.ready(), iv) else {
-            return Err(BleError::msg("BLE proxy is not ready"));
+        let expected_input = {
+            let st = self.state.lock().unwrap();
+            if !(st.initialized
+                && st
+                    .peripheral
+                    .as_ref()
+                    .is_some_and(|(_, p)| p.state() == PeripheralState::Connected))
+                || st.iv.is_none()
+            {
+                return Err(BleError::msg("BLE proxy is not ready"));
+            }
+            st.input
         };
         let (key, source) = {
             let config = self.config.read().unwrap();
@@ -688,42 +757,61 @@ impl Inner {
         let key = key.ok_or_else(|| {
             BleError::msg("Device Key is unavailable; import matching Desktop keys first")
         })?;
-        let sequence = self.take_sequence()?;
-        let pdus = if request.len() > 11 {
-            // Segmented device-key message (e.g. Config AppKey Add): every
-            // segment carries its own network sequence; the first is SeqAuth.
-            let device_key = amaran_mesh::util::decode_hex_key(&key)
-                .ok_or_else(|| BleError::msg("Invalid Device Key"))?;
-            let segments = amaran_mesh::provision::segment_device_access(
-                &device_key,
-                request,
-                sequence,
-                source,
-                address,
-                iv,
-            )?;
-            let mut pdus = Vec::with_capacity(segments.len());
-            for (index, segment) in segments.into_iter().enumerate() {
-                let sequence = if index == 0 {
-                    sequence
-                } else {
-                    self.take_sequence()?
-                };
-                pdus.push((sequence, segment));
-            }
-            pdus
-        } else {
-            vec![(
-                sequence,
-                self.crypto
-                    .device_access(&key, request, sequence, source, address, iv)?,
-            )]
-        };
         let events = self.events.subscribe();
         let until = tokio::time::Instant::now() + Duration::from_millis(5000);
-        for (sequence, payload) in pdus {
-            self.send_network(address, &payload, false, false, Some(sequence))
+        {
+            let writing = self.write_lock.lock().await;
+            let iv = {
+                let st = self.state.lock().unwrap();
+                if expected_input.is_none() || expected_input != st.input || st.closing {
+                    return Err(BleError::msg("BLE proxy is disconnected"));
+                }
+                st.iv
+                    .ok_or_else(|| BleError::msg("No authenticated network beacon"))?
+            };
+            let sequence = self.take_sequence()?;
+            let pdus = if request.len() > 11 {
+                // Segmented device-key message (e.g. Config AppKey Add): every
+                // segment carries its own network sequence; the first is SeqAuth.
+                let device_key = amaran_mesh::util::decode_hex_key(&key)
+                    .ok_or_else(|| BleError::msg("Invalid Device Key"))?;
+                let segments = amaran_mesh::provision::segment_device_access(
+                    &device_key,
+                    request,
+                    sequence,
+                    source,
+                    address,
+                    iv,
+                )?;
+                let mut pdus = Vec::with_capacity(segments.len());
+                for (index, segment) in segments.into_iter().enumerate() {
+                    let sequence = if index == 0 {
+                        sequence
+                    } else {
+                        self.take_sequence()?
+                    };
+                    pdus.push((sequence, segment));
+                }
+                pdus
+            } else {
+                vec![(
+                    sequence,
+                    self.crypto
+                        .device_access(&key, request, sequence, source, address, iv)?,
+                )]
+            };
+            for (sequence, payload) in pdus {
+                self.write_network_locked(
+                    &writing,
+                    expected_input,
+                    address,
+                    &payload,
+                    false,
+                    false,
+                    sequence,
+                )
                 .await?;
+            }
         }
         let debug = self.debug;
         self.wait(events, until, "access", |event| {
@@ -882,7 +970,7 @@ impl Inner {
         let inner = self.clone();
         let source = message.source;
         tokio::spawn(async move {
-            if let Err(error) = inner.send_network(source, &ack, true, false, None).await {
+            if let Err(error) = inner.send_network(source, &ack, true, false).await {
                 eprintln!("Segment acknowledgement failed: {error}");
             }
         });

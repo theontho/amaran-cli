@@ -21,7 +21,7 @@ use axum::response::Response;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use indexmap::IndexMap;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast, watch};
 
 use amaran_mesh::capabilities::{capabilities, validate_action};
@@ -31,7 +31,9 @@ use amaran_mesh::{FanMode, FixtureState};
 
 use crate::circadian::CircadianService;
 use crate::clock::{Signal, deadline, iso_now};
-use crate::controller::{Args, MAX_OVERRIDE_MINUTES, NO_EXPIRY, NativeAction, VerifiedController};
+use crate::controller::{
+    Args, AutomaticTarget, MAX_OVERRIDE_MINUTES, NO_EXPIRY, NativeAction, VerifiedController,
+};
 use crate::dashboard::{
     DashboardStatus, DashboardStore, JsNumber, LuxSettings, estimate_lux, read_dashboard_asset,
     read_dashboard_binary_asset, simulated_cct_for_state,
@@ -745,6 +747,7 @@ impl AppState {
             "fanTargets": true,
             "fanManualRpm": true,
             "automaticCct": true,
+            "automaticCctBatch": true,
             "productInfo": true,
             "transitions": true,
             "effectTrigger": true,
@@ -1394,6 +1397,64 @@ async fn dispatch(
                 .await?,
         );
     }
+    if route == "/auto-cct" && post {
+        let value = body.object(65536).await?;
+        strict(&value, &["targets"])?;
+        let raw_targets = match value.get("targets") {
+            Some(Value::Array(items)) if !items.is_empty() => items,
+            Some(Value::Array(_)) => {
+                return Err(BleError::msg(
+                    "targets: Array must contain at least 1 element(s)",
+                ));
+            }
+            _ => return Err(BleError::msg("targets: Expected array")),
+        };
+        let mut targets = Vec::with_capacity(raw_targets.len());
+        for entry in raw_targets {
+            let Value::Object(map) = entry else {
+                return Err(BleError::msg("targets: Expected object"));
+            };
+            strict(map, &["key", "kelvin", "brightness", "gm"])?;
+            let key = required_string(map, "key")?;
+            if key.is_empty() {
+                return Err(BleError::msg(
+                    "key: String must contain at least 1 character(s)",
+                ));
+            }
+            let kelvin = match map.get("kelvin").and_then(Value::as_f64) {
+                Some(v) => v,
+                None => return Err(BleError::msg("kelvin: Expected number")),
+            };
+            let brightness = match map.get("brightness") {
+                None => None,
+                Some(Value::Number(n)) => Some(n.as_f64().unwrap_or(f64::NAN)),
+                Some(_) => return Err(BleError::msg("brightness: Expected number")),
+            };
+            let gm = match map.get("gm") {
+                None => None,
+                Some(Value::Number(n)) => Some(n.as_f64().unwrap_or(f64::NAN)),
+                Some(_) => return Err(BleError::msg("gm: Expected number")),
+            };
+            targets.push(AutomaticTarget {
+                key,
+                kelvin,
+                brightness,
+                gm,
+            });
+        }
+        let results = controller
+            .automatic_cct_batch(targets, Some(signal.clone()))
+            .await?;
+        let applied = results.values().any(|item| item.is_applied());
+        return Ok(reply(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "verified": applied,
+                "result": { "results": results }
+            }),
+        ));
+    }
     if let Some(parts) = captures(route, "/lights/") {
         if let [key, "disconnect"] = parts.as_slice()
             && post
@@ -1449,17 +1510,25 @@ async fn dispatch(
             && !key.is_empty()
         {
             let key = decode_component(key)?;
-            if key.starts_with("group:") {
-                let keys = state.keys(&Targets::Keys(vec![key]))?;
+            if key == "all" || key.starts_with("group:") {
+                let targets = if key == "all" {
+                    Targets::All(amaran_mesh::programs::AllTargets::All)
+                } else {
+                    Targets::Keys(vec![key.clone()])
+                };
+                let keys = state.keys(&targets)?;
                 if keys.is_empty() {
-                    return Err(BleError::msg("Group has no fixtures"));
+                    return Err(BleError::msg(if key == "all" {
+                        "No fixtures configured"
+                    } else {
+                        "Group has no fixtures"
+                    }));
                 }
-                let mut result = Map::new();
-                for member in keys {
-                    let info = controller.product_info(&member).await?;
-                    result.insert(member, serde_json::to_value(info)?);
-                }
-                return verified(result);
+                return verified(
+                    controller
+                        .product_info_batch(keys, Some(signal.clone()))
+                        .await?,
+                );
             }
             return verified(controller.product_info(&key).await?);
         }

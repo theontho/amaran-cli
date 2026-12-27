@@ -69,6 +69,17 @@ export interface LibraryImport {
 const OverrideExpirySchema = z.number().int().nonnegative();
 const FlagSchema = z.boolean();
 
+function sameNativeGroup(a: LightingGroup['native'], b: LightingGroup['native']): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.address === b.address &&
+    a.status === b.status &&
+    a.managed.length === b.managed.length &&
+    a.managed.every((key, index) => key === b.managed[index])
+  );
+}
+
 export function sameFixtureState(a: FixtureState, b: FixtureState): boolean {
   return (
     a.sleep === b.sleep &&
@@ -210,6 +221,7 @@ export class LocalLibrary implements SteadyHistory {
   }
   setNativeGroup(key: string, native: LightingGroup['native']): LightingGroup {
     const group = this.group(key);
+    if (sameNativeGroup(group.native, native)) return group;
     group.native = native;
     this.commit({ ...this.data, groups: this.data.groups.map((item) => (item.id === group.id ? group : item)) });
     return group;

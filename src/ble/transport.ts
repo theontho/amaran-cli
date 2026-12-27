@@ -106,6 +106,7 @@ export class MeshTransport {
     private readonly debug = false
   ) {
     this.crypto = new MeshCrypto(config.netKey, config.appKey);
+    this.events.setMaxListeners(0);
   }
 
   get ready(): boolean {

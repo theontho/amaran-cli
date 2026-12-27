@@ -1812,6 +1812,9 @@ async fn batches_restore_now_across_multiple_lights_with_single_sleep_per_phase(
     let link = FakeLink::new(&cfg);
     for light in &cfg.lights {
         awake(&link, light.address);
+        link.fixtures.update_fan(light.address, |fan| {
+            fan.supported.silent = true;
+        });
     }
     let control = VerifiedController::new(
         shared_config(cfg.clone()),
@@ -1897,4 +1900,206 @@ async fn exposes_reachability_order_cooldown_and_recovers_silent_lights() {
     let (recovered, _) = control.dashboard_snapshot(None, None).await.unwrap();
     assert!(recovered.contains_key("desk"));
     assert!(!control.was_silent_key("desk"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn automatic_cct_batch_preserves_safety_and_isolates_offline_lights() {
+    use amaran_ble::controller::{AutomaticBatchItem, AutomaticTarget};
+
+    let mut cfg = config();
+    cfg.lights = (0..5)
+        .map(|i| amaran_mesh::MeshLight {
+            key: format!("l{}", i + 1),
+            name: format!("Light {}", i + 1),
+            mac: String::new(),
+            address: 6 + (i as u16) * 4,
+            model: if i % 2 == 0 {
+                amaran_mesh::LightModel::Amaran200xS
+            } else {
+                amaran_mesh::LightModel::Amaran150c
+            },
+            device_key: None,
+        })
+        .collect();
+    let link = FakeLink::new(&cfg);
+    for light in &cfg.lights {
+        awake(&link, light.address);
+        link.fixtures.update_fan(light.address, |fan| {
+            fan.supported.silent = true;
+        });
+    }
+    // l3: stopped cooling; l4: thermal protection; l5: offline (silent)
+    link.fixtures.update_fan(14, |fan| {
+        fan.mode = FanMode::Off.code();
+        fan.speed = 0;
+    });
+    link.fixtures.update_fan(18, |fan| {
+        fan.high_temperature = true;
+    });
+    link.silent.lock().unwrap().insert(22);
+
+    let dir = temp_dir();
+    let library = Arc::new(LocalLibrary::open(dir.path()).unwrap());
+    let control = VerifiedController::new(
+        shared_config(cfg),
+        link.clone() as Arc<dyn MeshLink>,
+        Some(library),
+    );
+    let targets = vec![
+        AutomaticTarget {
+            key: "l1".into(),
+            kelvin: 5000.0,
+            brightness: Some(60.0),
+            gm: None,
+        },
+        AutomaticTarget {
+            key: "l2".into(),
+            kelvin: 2000.0,
+            brightness: Some(20.0),
+            gm: None,
+        },
+        AutomaticTarget {
+            key: "l3".into(),
+            kelvin: 5000.0,
+            brightness: Some(60.0),
+            gm: None,
+        },
+        AutomaticTarget {
+            key: "l4".into(),
+            kelvin: 5000.0,
+            brightness: Some(60.0),
+            gm: None,
+        },
+        AutomaticTarget {
+            key: "l5".into(),
+            kelvin: 5000.0,
+            brightness: Some(60.0),
+            gm: None,
+        },
+    ];
+    let results = control.automatic_cct_batch(targets, None).await.unwrap();
+    let order: Vec<&str> = results.keys().map(String::as_str).collect();
+    assert_eq!(order, vec!["l1", "l2", "l3", "l4", "l5"]);
+    match &results["l1"] {
+        AutomaticBatchItem::Outcome(r) => {
+            assert!(!r.skipped);
+            assert_eq!(r.strategy, Some(Strategy::Cct));
+            assert_eq!(r.state.as_ref().unwrap().cct, Some(5000));
+        }
+        other => panic!("unexpected l1: {other:?}"),
+    }
+    match &results["l2"] {
+        AutomaticBatchItem::Outcome(r) => {
+            assert!(!r.skipped);
+            assert_eq!(r.strategy, Some(Strategy::Hsi));
+        }
+        other => panic!("unexpected l2: {other:?}"),
+    }
+    match &results["l3"] {
+        AutomaticBatchItem::Outcome(r) => {
+            assert!(r.skipped);
+            assert_eq!(r.reason, Some(SkipReason::StoppedCooling));
+        }
+        other => panic!("unexpected l3: {other:?}"),
+    }
+    match &results["l4"] {
+        AutomaticBatchItem::Outcome(r) => {
+            assert!(r.skipped);
+            assert_eq!(r.reason, Some(SkipReason::ThermalProtection));
+        }
+        other => panic!("unexpected l4: {other:?}"),
+    }
+    assert!(matches!(results["l5"], AutomaticBatchItem::Error { .. }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn batches_scene_fans_skips_non_effect_prereads_and_enforces_thermal_protection() {
+    let mut cfg = config();
+    cfg.lights = (0..4)
+        .map(|i| amaran_mesh::MeshLight {
+            key: format!("l{}", i + 1),
+            name: format!("Light {}", i + 1),
+            mac: String::new(),
+            address: 6 + (i as u16) * 4,
+            model: if i % 2 == 0 {
+                amaran_mesh::LightModel::Amaran200xS
+            } else {
+                amaran_mesh::LightModel::Amaran150c
+            },
+            device_key: None,
+        })
+        .collect();
+    let link = FakeLink::new(&cfg);
+    for light in &cfg.lights {
+        awake(&link, light.address);
+        link.fixtures.update_fan(light.address, |fan| {
+            fan.supported.silent = true;
+        });
+    }
+    let library = Arc::new(LocalLibrary::in_memory());
+    let control = VerifiedController::new(
+        shared_config(cfg.clone()),
+        link.clone() as Arc<dyn MeshLink>,
+        Some(library.clone()),
+    );
+    let mut scene = indexmap::IndexMap::new();
+    for light in &cfg.lights {
+        let mut s = link.fixtures.state(light.address);
+        s.sleep = false;
+        s.mode = Mode::Cct;
+        s.cct = Some(4500);
+        s.intensity = 600;
+        s.fan = Some(amaran_mesh::telink::FixtureFan {
+            mode: FanMode::Silent,
+            rpm: None,
+        });
+        scene.insert(light.key.clone(), s);
+    }
+    // 4 lights smart -> silent: 1 shared 300ms fan settle + 1 shared 200ms light settle (~500ms, not 1400ms+).
+    let t0 = tokio::time::Instant::now();
+    let restored = control.restore(scene.clone(), None).await.unwrap();
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(700),
+        "batched fan restore should share one 300ms settle (took {elapsed:?})"
+    );
+    assert_eq!(restored["l1"].cct, Some(4500));
+    assert_eq!(library.get_steady("l1").unwrap().cct, Some(4500));
+
+    // silent -> silent: skips all fan writes and 300ms fan settle (~200ms only).
+    link.clear_sends();
+    let t1 = tokio::time::Instant::now();
+    control.restore(scene.clone(), None).await.unwrap();
+    let noop_elapsed = t1.elapsed();
+    assert!(
+        noop_elapsed < Duration::from_millis(350),
+        "unchanged fan restore should skip 300ms fan settle (took {noop_elapsed:?})"
+    );
+    assert!(
+        link.sends
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, payload)| payload[9] != 0x89),
+        "unchanged non-manual fan should emit zero fan packets"
+    );
+
+    // Thermal protection refuses batched fan restore.
+    link.fixtures.update_fan(10, |fan| {
+        fan.high_temperature = true;
+    });
+    let err = fails(control.restore(scene, None).await, "Thermal protection");
+    assert!(matches!(err, BleError::Thermal(_)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn product_info_batch_reads_connected_fixtures_in_order() {
+    let link = FakeLink::new(&config());
+    let control = controller(&link, None);
+    let result = control
+        .product_info_batch(keys(&["back", "desk"]), None)
+        .await
+        .unwrap();
+    let order: Vec<&str> = result.keys().map(String::as_str).collect();
+    assert_eq!(order, vec!["back", "desk"]);
 }

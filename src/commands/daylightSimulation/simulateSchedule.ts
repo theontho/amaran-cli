@@ -98,8 +98,9 @@ function handleSimulateSchedule(deps: CommandDeps) {
 
     // 2. Connect to controller and find device
     const controller = await createController(options.url, options.clientId, options.debug, options.backend);
+    const isAll = deviceQuery.toLowerCase() === 'all';
     let devices: Device[];
-    if (deviceQuery.toLowerCase() === 'all') {
+    if (isAll) {
       devices = getLightDevices(controller.getDevices());
     } else {
       const device = findDevice(controller, deviceQuery);
@@ -116,6 +117,17 @@ function handleSimulateSchedule(deps: CommandDeps) {
       console.error(chalk.red(ERROR_MESSAGES.deviceNotFound(deviceQuery)));
       await controller.disconnect();
       process.exit(1);
+    }
+
+    const isBleAll = isAll && devices.every((device) => device.backend === 'ble');
+    if (isBleAll) {
+      const connected = devices.filter((device) => device.disconnected !== true);
+      if (connected.length === 0) {
+        console.error(chalk.red('No connected BLE lights available'));
+        await controller.disconnect();
+        process.exit(1);
+      }
+      devices = connected;
     }
 
     const targetLabel =
@@ -137,11 +149,15 @@ function handleSimulateSchedule(deps: CommandDeps) {
 
     // 3. Render the schedule by making the lights execute it
     console.log(chalk.yellow(`Turning on ${targetLabel}...`));
-    await Promise.all(
-      devices.map((device) =>
-        commandCallbackPromise((callback) => controller.turnLightOn(device.node_id as string, callback))
-      )
-    );
+    if (isBleAll) {
+      await commandCallbackPromise((callback) => controller.turnOnAllLights(callback));
+    } else {
+      await Promise.all(
+        devices.map((device) =>
+          commandCallbackPromise((callback) => controller.turnLightOn(device.node_id as string, callback))
+        )
+      );
+    }
 
     const _cfg = (loadConfig?.() ?? {}) as Record<string, unknown>;
     const pause = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
@@ -162,13 +178,19 @@ function handleSimulateSchedule(deps: CommandDeps) {
           `\r${chalk.gray(`[${progress}% | ${timeStr}] `)}${chalk.green(`Setting ${targetLabel} to ${val.cct}K at ${percent}%`)}          `
         );
 
-        await Promise.all(
-          devices.map((device) =>
-            commandCallbackPromise((callback) =>
-              controller.setCCT(device.node_id as string, val.cct, val.intensity, callback)
+        if (isBleAll) {
+          await commandCallbackPromise((callback) =>
+            controller.setCCTAndIntensityForAllLights(val.cct, val.intensity, callback)
+          );
+        } else {
+          await Promise.all(
+            devices.map((device) =>
+              commandCallbackPromise((callback) =>
+                controller.setCCT(device.node_id as string, val.cct, val.intensity, callback)
+              )
             )
-          )
-        );
+          );
+        }
 
         if (i < schedule.points.length - 1) {
           await pause(updateInterval);

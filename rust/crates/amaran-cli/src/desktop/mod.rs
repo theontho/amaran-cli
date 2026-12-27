@@ -184,14 +184,14 @@ impl Inner {
         }
     }
 
-    /// `sendCommand`.
+    /// `sendCommand`. Returns the registered `(key, seq)` callback handle if any.
     fn send_command(
         &self,
         node_id: Option<&str>,
         kind: &str,
         args: Option<Value>,
         callback: Option<Callback>,
-    ) {
+    ) -> Option<(String, u64)> {
         let mut state = self.state.lock().unwrap();
         if !state.open {
             drop(state);
@@ -200,7 +200,7 @@ impl Inner {
             if let Some(callback) = callback {
                 callback(failure(DISCONNECTED));
             }
-            return;
+            return None;
         }
         let mut command = Map::new();
         command.insert("version".into(), json!(1));
@@ -217,13 +217,16 @@ impl Inner {
         let key = node_id.map_or_else(|| kind.to_string(), |n| format!("{kind}_{n}"));
         let seq = state.sent;
         state.sent += 1;
-        if let Some(callback) = callback {
+        let handle = if let Some(callback) = callback {
             state
                 .callbacks
                 .entry(key.clone())
                 .or_default()
                 .push_back((seq, callback));
-        }
+            Some((key.clone(), seq))
+        } else {
+            None
+        };
         drop(state);
         let text = Message::Text(Value::Object(command).to_string().into());
         if self.tx.send(text).is_err() {
@@ -231,9 +234,10 @@ impl Inner {
             if let Some(callback) = self.remove_callback(&key, seq) {
                 callback(failure(DISCONNECTED));
             }
-            return;
+            return None;
         }
         self.log(&format!("Sent command: {kind}"));
+        handle
     }
 
     fn pop_callback(&self, key: &str) -> Option<Callback> {
@@ -333,6 +337,14 @@ impl Inner {
             .is_some_and(|c| c == 0.0);
         if !code_ok {
             eprintln!("Error from server: {}", console_arg(message.as_ref()));
+            if key.is_none() && truthy(action.as_ref()) && !truthy(node_id.as_ref()) {
+                let prefix = format!("{}_", to_js_string(action.as_ref()));
+                let state = self.state.lock().unwrap();
+                let mut matches = state.callbacks.keys().filter(|k| k.starts_with(&prefix));
+                if let (Some(first), None) = (matches.next(), matches.next()) {
+                    key = Some(first.clone());
+                }
+            }
             if let Some(callback) = key.and_then(|k| self.pop_callback(&k)) {
                 callback(Reply {
                     success: false,
@@ -851,8 +863,19 @@ impl Desktop {
     }
 
     async fn reply(&self, node_id: Option<&str>, kind: &str, args: Option<Value>) -> Reply {
+        struct CallbackGuard {
+            inner: Arc<Inner>,
+            entry: Option<(String, u64)>,
+        }
+        impl Drop for CallbackGuard {
+            fn drop(&mut self) {
+                if let Some((key, seq)) = self.entry.take() {
+                    self.inner.remove_callback(&key, seq);
+                }
+            }
+        }
         let (tx, rx) = oneshot::channel();
-        self.inner.send_command(
+        let entry = self.inner.send_command(
             node_id,
             kind,
             args,
@@ -860,7 +883,13 @@ impl Desktop {
                 let _ = tx.send(reply);
             })),
         );
-        rx.await.unwrap_or_else(|_| failure(DISCONNECTED))
+        let mut guard = CallbackGuard {
+            inner: self.inner.clone(),
+            entry,
+        };
+        let reply = rx.await.unwrap_or_else(|_| failure(DISCONNECTED));
+        guard.entry = None;
+        reply
     }
 
     /// `applyToAllLights`, followed by the wait `disconnect()` does for outstanding callbacks.
@@ -1316,5 +1345,75 @@ mod tests {
             "0".parse::<u64>().ok().map(Duration::from_millis),
             Some(Duration::ZERO)
         );
+    }
+
+    #[tokio::test]
+    async fn dropped_reply_cleans_up_callback_so_disconnect_is_instant_and_handles_missing_node_id_error()
+     {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let parsed: Value = serde_json::from_str(&text).unwrap();
+                let kind = parsed["type"].as_str().unwrap_or("");
+                let node_id = parsed.get("node_id").and_then(Value::as_str);
+                if kind == "get_device_list" {
+                    let reply = json!({
+                        "code": 0,
+                        "action": "get_device_list",
+                        "message": "OK",
+                        "data": { "data": [
+                            { "node_id": "400J5-ERR001", "device_name": "Error Light" },
+                            { "node_id": "400J5-DEAD01", "device_name": "Dead Light" }
+                        ]}
+                    });
+                    let _ = ws.send(Message::Text(reply.to_string().into())).await;
+                } else if kind == "get_sleep" && node_id == Some("400J5-ERR001") {
+                    // Error reply missing node_id.
+                    let reply = json!({
+                        "code": -1,
+                        "action": "get_sleep",
+                        "message": "Device offline"
+                    });
+                    let _ = ws.send(Message::Text(reply.to_string().into())).await;
+                }
+                // Deliberately ignore get_sleep for 400J5-DEAD01.
+            }
+        });
+
+        let desktop = Desktop::connect(&ConnectOptions {
+            url: format!("ws://127.0.0.1:{}", addr.port()),
+            client_id: "test".into(),
+            debug: false,
+        })
+        .await
+        .unwrap();
+
+        // Error reply missing node_id resolves cleanly with Err("Device offline").
+        let err = desktop
+            .get_light_sleep_status("400J5-ERR001")
+            .await
+            .unwrap_err();
+        assert_eq!(err, "Device offline");
+
+        // Timed-out get_sleep drops the reply future; CallbackGuard removes it immediately.
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(50),
+            desktop.get_light_sleep_status("400J5-DEAD01"),
+        )
+        .await;
+        assert!(timed_out.is_err());
+        assert_eq!(desktop.inner.pending(), 0);
+
+        let start = std::time::Instant::now();
+        desktop.disconnect().await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "disconnect should not wait 5000ms for dropped callback (took {elapsed:?})"
+        );
+        server.abort();
     }
 }
