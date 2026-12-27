@@ -1,6 +1,6 @@
 //! The current circadian target for the configured location (port of `currentCct.ts`).
 
-use crate::cct::calculate_cct;
+use crate::cct::{SolarDayCache, calculate_cct_with_solar};
 use crate::constants::{DEFAULT_CURVE, EXTERNAL_FETCH_TIMEOUT, cct_defaults, validation};
 use crate::error::DaylightError;
 use crate::geoip::{self, Location, PUBLIC_IP_URL};
@@ -171,7 +171,9 @@ pub async fn calculate_current_cct<D: CurrentCctDeps>(
         max_lux: system_max_lux.clone(),
         simulation_max_lux: None,
     };
-    let result = calculate_cct(
+    let mut solar_cache = SolarDayCache::new(lat, lon);
+    let solar_ctx = solar_cache.point_context(time);
+    let result = calculate_cct_with_solar(
         lat,
         lon,
         time,
@@ -180,6 +182,7 @@ pub async fn calculate_current_cct<D: CurrentCctDeps>(
             ..base.clone()
         },
         curve_type,
+        &solar_ctx,
     );
 
     let mut effective = None;
@@ -200,7 +203,11 @@ pub async fn calculate_current_cct<D: CurrentCctDeps>(
             ),
         };
         effective = Some(eff);
-        original_result = Some(calculate_cct(lat, lon, time, &base, curve_type));
+        original_result = Some(if limit_max_lux.is_none() {
+            result
+        } else {
+            calculate_cct_with_solar(lat, lon, time, &base, curve_type, &solar_ctx)
+        });
     }
 
     let raw_percent = result.intensity / 10.0;

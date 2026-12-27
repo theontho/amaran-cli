@@ -2,7 +2,8 @@
 //! in-daemon circadian scheduler and the circadian dashboard routes.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use amaran_ble::circadian::{CircadianContext, CircadianFactory, CircadianService};
 use amaran_ble::controller::{Args, VerifiedController};
@@ -22,6 +23,7 @@ use crate::config::{Config, home_dir, load_config_in, save_config_in};
 use crate::dashboard_settings::{SettingsDeps, update_circadian_dashboard_settings};
 use crate::dashboard_status::{
     StatusDeps, get_circadian_dashboard_status, get_circadian_schedule_table,
+    invalidate_service_file_cache,
 };
 use crate::service::{
     LAUNCHD_LABEL, Platform, Runner, SYSTEMD_SERVICE, SYSTEMD_TIMER, SystemRunner,
@@ -54,19 +56,79 @@ pub fn live_calculate(deps: Arc<LiveDeps<ReqwestClient>>) -> Calculate {
     })
 }
 
-fn launchd_loaded() -> bool {
+const SERVICE_PROBE_TTL: Duration = Duration::from_secs(5);
+
+fn launchd_probe_cache() -> &'static Mutex<Option<(Instant, bool)>> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn systemd_probe_cache() -> &'static Mutex<Option<(Instant, bool)>> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn invalidate_service_probe_cache() {
+    *launchd_probe_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    *systemd_probe_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    invalidate_service_file_cache();
+}
+
+fn launchd_loaded_uncached() -> bool {
     SystemRunner
         .run("launchctl", &["list"])
         .is_ok_and(|out| out.contains(LAUNCHD_LABEL))
 }
 
-fn systemd_timer_active() -> bool {
+fn launchd_loaded() -> bool {
+    let now = Instant::now();
+    {
+        let cache = launchd_probe_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((at, loaded)) = *cache
+            && now.duration_since(at) < SERVICE_PROBE_TTL
+        {
+            return loaded;
+        }
+    }
+    let loaded = launchd_loaded_uncached();
+    *launchd_probe_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((now, loaded));
+    loaded
+}
+
+fn systemd_timer_active_uncached() -> bool {
     SystemRunner
         .run(
             "systemctl",
             &["--user", "is-active", "--quiet", SYSTEMD_TIMER],
         )
         .is_ok()
+}
+
+fn systemd_timer_active() -> bool {
+    let now = Instant::now();
+    {
+        let cache = systemd_probe_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((at, active)) = *cache
+            && now.duration_since(at) < SERVICE_PROBE_TTL
+        {
+            return active;
+        }
+    }
+    let active = systemd_timer_active_uncached();
+    *systemd_probe_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((now, active));
+    active
 }
 
 fn systemd_log() -> Result<String, String> {
@@ -206,15 +268,16 @@ impl CircadianService for DaemonCircadian {
             load_config: &load_current,
             save_config: &mut save,
             run_launchctl: &launchctl,
-            is_service_loaded: &launchd_loaded,
+            is_service_loaded: &launchd_loaded_uncached,
             run_systemctl: &systemctl,
-            is_systemd_timer_active: &systemd_timer_active,
+            is_systemd_timer_active: &systemd_timer_active_uncached,
             fixture_keys: Some(self.fixture_keys.clone()),
         };
         // Sync the runtime default from whatever was saved, even when a later
         // service update (e.g. daemon-reload) fails; that error is still returned.
         let result = update_circadian_dashboard_settings(&Value::Object(body), &mut deps)
             .map_err(BleError::msg);
+        invalidate_service_probe_cache();
         if let Ok(Some(cfg)) = load_config_in(&self.config_dir) {
             let _ = self
                 .controller

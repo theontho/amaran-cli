@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 import { z } from 'zod';
 import { type Config, ConfigSchema } from '../config.js';
 import { parseCurveType } from './cctUtil.js';
+import { invalidateCircadianServiceCache } from './dashboardStatus.js';
 import { CurveType } from './types.js';
 
 const execFileAsync = promisify(execFile);
@@ -91,6 +92,7 @@ export async function updateCircadianDashboardSettings(value: unknown, deps: Cir
     };
   }
   deps.saveConfig(ConfigSchema.parse(config));
+  invalidateCircadianServiceCache();
   if (daemon) return;
 
   const homeDir = deps.homeDir ?? homedir();

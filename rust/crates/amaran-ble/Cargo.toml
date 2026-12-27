@@ -23,6 +23,7 @@ amaran-mesh.workspace = true
 async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
 btleplug = { version = "0.13", optional = true }
+flate2 = "1"
 futures = "0.3"
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

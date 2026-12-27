@@ -53,6 +53,7 @@ export class ScheduleMaker {
   async makeSchedule(options: MakeScheduleOptions): Promise<Schedule> {
     const { getLocationFromIP } = await import('./geoipUtil.js');
     const { calculateCCT, CurveType, parseCurveType } = await import('./cctUtil.js');
+    const { SolarDayCache } = await import('./solarCache.js');
     const SunCalc = (await import('suncalc')).default;
     const { getTimes } = SunCalc;
     const { loadConfig } = this.deps;
@@ -210,13 +211,18 @@ export class ScheduleMaker {
       throw new Error('Location is required for schedule points');
     }
 
+    const solarCache = new SolarDayCache(lat, lon);
+    solarCache.seed(date, times);
+    const resolvedCurves = curveTypes.map((curve) => ({ key: curve, type: CurveType[curve] }));
+
     const points: SchedulePoint[] = uniqueTimes.map((t) => {
       const currentTime = new Date(t);
       const values = new Map<string, CCTResult>();
+      const solarContext = solarCache.pointContext(currentTime);
 
-      for (const curve of curveTypes) {
-        const result = calculateCCT(lat, lon, currentTime, cctOpts, CurveType[curve]);
-        values.set(curve, result);
+      for (const curve of resolvedCurves) {
+        const result = calculateCCT(lat, lon, currentTime, cctOpts, curve.type, solarContext);
+        values.set(curve.key, result);
       }
 
       const eventKey = specialTimesMap.get(t);

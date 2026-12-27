@@ -2,6 +2,8 @@
 
 use crate::storage::LightModel;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use crate::error::{Error, Result};
 use crate::util::js_round;
@@ -31,26 +33,10 @@ const COLORS: [(&str, &str); 15] = [
     ("teal", "008080"),
 ];
 
-/// Converts a color name, `#RGB` or `#RRGGBB` (the `#` is optional) to HSI.
-pub fn color_to_hsi(value: &str) -> Result<Hsi> {
-    let lower = value.to_lowercase();
-    let mut hex = COLORS
-        .iter()
-        .find(|(name, _)| *name == lower)
-        .map(|(_, hex)| (*hex).to_owned())
-        .unwrap_or_else(|| value.strip_prefix('#').unwrap_or(value).to_owned());
-    let is_hex =
-        |text: &str, len: usize| text.len() == len && text.bytes().all(|b| b.is_ascii_hexdigit());
-    if is_hex(&hex, 3) {
-        hex = hex.chars().flat_map(|c| [c, c]).collect();
-    }
-    if !is_hex(&hex, 6) {
-        return Err(Error::Invalid(format!("Unsupported color: {value}")));
-    }
-    let channel = |offset: usize| {
-        f64::from(u8::from_str_radix(&hex[offset..offset + 2], 16).expect("validated hex")) / 255.0
-    };
-    let (r, g, b) = (channel(0), channel(2), channel(4));
+fn rgb_bytes_to_hsi(r_byte: u8, g_byte: u8, b_byte: u8) -> Result<Hsi> {
+    let r = f64::from(r_byte) / 255.0;
+    let g = f64::from(g_byte) / 255.0;
+    let b = f64::from(b_byte) / 255.0;
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
     if max == 0.0 {
@@ -74,6 +60,27 @@ pub fn color_to_hsi(value: &str) -> Result<Hsi> {
         hue: (js_round((hue + 360.0) % 360.0) % 360.0) as u32,
         saturation: js_round(delta / max * 100.0) as u32,
     })
+}
+
+/// Converts a color name, `#RGB` or `#RRGGBB` (the `#` is optional) to HSI.
+pub fn color_to_hsi(value: &str) -> Result<Hsi> {
+    let lower = value.to_lowercase();
+    let mut hex = COLORS
+        .iter()
+        .find(|(name, _)| *name == lower)
+        .map(|(_, hex)| (*hex).to_owned())
+        .unwrap_or_else(|| value.strip_prefix('#').unwrap_or(value).to_owned());
+    let is_hex =
+        |text: &str, len: usize| text.len() == len && text.bytes().all(|b| b.is_ascii_hexdigit());
+    if is_hex(&hex, 3) {
+        hex = hex.chars().flat_map(|c| [c, c]).collect();
+    }
+    if !is_hex(&hex, 6) {
+        return Err(Error::Invalid(format!("Unsupported color: {value}")));
+    }
+    let channel =
+        |offset: usize| u8::from_str_radix(&hex[offset..offset + 2], 16).expect("validated hex");
+    rgb_bytes_to_hsi(channel(0), channel(2), channel(4))
 }
 
 pub const SIMULATED_CCT_MIN: f64 = 1000.0;
@@ -186,11 +193,71 @@ pub fn kelvin_to_hsi_for(kelvin: f64, model: Option<LightModel>) -> Result<Hsi> 
     } else {
         138.5177312231 * (temperature - 10.0).ln() - 305.0447927307
     };
-    let hex: String = [red, green, blue]
-        .iter()
-        .map(|value| format!("{:02x}", js_round(*value).clamp(0.0, 255.0) as u8))
-        .collect();
-    color_to_hsi(&hex)
+    let r_byte = js_round(red).clamp(0.0, 255.0) as u8;
+    let g_byte = js_round(green).clamp(0.0, 255.0) as u8;
+    let b_byte = js_round(blue).clamp(0.0, 255.0) as u8;
+    rgb_bytes_to_hsi(r_byte, g_byte, b_byte)
+}
+
+struct ReverseKelvinTable {
+    anchors: HashMap<u32, Vec<u32>>,
+    grid: HashMap<u32, Vec<u32>>,
+}
+
+fn hsi_key(hue: u32, saturation: u32) -> u32 {
+    hue * 101 + saturation
+}
+
+fn build_reverse_table(model: Option<LightModel>) -> ReverseKelvinTable {
+    let mut anchors: HashMap<u32, Vec<u32>> = HashMap::new();
+    for candidate in low_anchors(model).iter().chain(HIGH_CCT_ANCHORS.iter()) {
+        let key = hsi_key(candidate.hue as u32, candidate.saturation as u32);
+        anchors
+            .entry(key)
+            .or_default()
+            .push(candidate.kelvin as u32);
+    }
+    let mut grid: HashMap<u32, Vec<u32>> = HashMap::new();
+    for kelvin in (SIMULATED_CCT_MIN as u32..=SIMULATED_CCT_MAX as u32).step_by(100) {
+        let target =
+            kelvin_to_hsi_for(f64::from(kelvin), model).expect("kelvin within simulated range");
+        let key = hsi_key(target.hue, target.saturation);
+        grid.entry(key).or_default().push(kelvin);
+    }
+    ReverseKelvinTable { anchors, grid }
+}
+
+fn lookup_reverse_table(
+    table: &ReverseKelvinTable,
+    key: u32,
+    native_min: f64,
+    native_max: f64,
+) -> Option<u32> {
+    let outside = |kelvin: u32| {
+        let k = f64::from(kelvin);
+        k < native_min || k > native_max
+    };
+    if let Some(matches) = table.anchors.get(&key)
+        && let Some(&kelvin) = matches.iter().find(|&&k| outside(k))
+    {
+        return Some(kelvin);
+    }
+    if let Some(matches) = table.grid.get(&key)
+        && let Some(&kelvin) = matches.iter().find(|&&k| outside(k))
+    {
+        return Some(kelvin);
+    }
+    None
+}
+
+fn default_reverse_table() -> &'static ReverseKelvinTable {
+    static TABLE: OnceLock<ReverseKelvinTable> = OnceLock::new();
+    TABLE.get_or_init(|| build_reverse_table(None))
+}
+
+fn ray_reverse_table() -> &'static ReverseKelvinTable {
+    static TABLE: OnceLock<ReverseKelvinTable> = OnceLock::new();
+    TABLE.get_or_init(|| build_reverse_table(Some(LightModel::AmaranRay120c)))
 }
 
 /// Recovers the simulated kelvin that produced `hue`/`saturation` on a
@@ -213,42 +280,164 @@ pub fn infer_simulated_kelvin_for(
     model: Option<LightModel>,
 ) -> Option<u32> {
     let (hue, saturation) = (hue?, saturation?);
-    let outside = |kelvin: f64| kelvin < native_min || kelvin > native_max;
-    if let Some(anchor) = low_anchors(model)
-        .iter()
-        .chain(HIGH_CCT_ANCHORS.iter())
-        .find(|candidate| {
-            outside(candidate.kelvin)
-                && candidate.hue == f64::from(hue)
-                && candidate.saturation == f64::from(saturation)
-        })
+    if hue >= 360 || saturation > 100 {
+        return None;
+    }
+    let key = hsi_key(hue, saturation);
+    let is_ray = model.is_some() && !std::ptr::eq(low_anchors(model), low_anchors(None));
+    if is_ray
+        && let Some(kelvin) = lookup_reverse_table(ray_reverse_table(), key, native_min, native_max)
     {
-        return Some(anchor.kelvin as u32);
-    }
-    let mut best: Option<(u32, u32)> = None;
-    for kelvin in (SIMULATED_CCT_MIN as u32..=SIMULATED_CCT_MAX as u32).step_by(100) {
-        if !outside(f64::from(kelvin)) {
-            continue;
-        }
-        let target =
-            kelvin_to_hsi_for(f64::from(kelvin), model).expect("kelvin within simulated range");
-        let distance = target.hue.abs_diff(hue) + target.saturation.abs_diff(saturation);
-        if best.is_none_or(|(_, best)| distance < best) {
-            best = Some((kelvin, distance));
-        }
-    }
-    if let Some((kelvin, 0)) = best {
         return Some(kelvin);
     }
-    // Scenes saved before a model got its own table hold the default table's HSI.
-    if model.is_some() && !std::ptr::eq(low_anchors(model), low_anchors(None)) {
-        return infer_simulated_kelvin_for(
-            Some(hue),
-            Some(saturation),
-            native_min,
-            native_max,
-            None,
+    lookup_reverse_table(default_reverse_table(), key, native_min, native_max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn brute_infer(
+        hue: u32,
+        sat: u32,
+        native_min: f64,
+        native_max: f64,
+        model: Option<LightModel>,
+        grid_default: &[(u32, Hsi)],
+        grid_ray: &[(u32, Hsi)],
+    ) -> Option<u32> {
+        let outside = |kelvin: f64| kelvin < native_min || kelvin > native_max;
+        if let Some(anchor) = low_anchors(model)
+            .iter()
+            .chain(HIGH_CCT_ANCHORS.iter())
+            .find(|c| {
+                outside(c.kelvin) && c.hue == f64::from(hue) && c.saturation == f64::from(sat)
+            })
+        {
+            return Some(anchor.kelvin as u32);
+        }
+        let is_ray = model.is_some() && !std::ptr::eq(low_anchors(model), low_anchors(None));
+        let grid = if is_ray { grid_ray } else { grid_default };
+        let mut best: Option<(u32, u32)> = None;
+        for &(kelvin, target) in grid {
+            if !outside(f64::from(kelvin)) {
+                continue;
+            }
+            let distance = target.hue.abs_diff(hue) + target.saturation.abs_diff(sat);
+            if best.is_none_or(|(_, b)| distance < b) {
+                best = Some((kelvin, distance));
+            }
+        }
+        if let Some((kelvin, 0)) = best {
+            return Some(kelvin);
+        }
+        if is_ray {
+            return brute_infer(
+                hue,
+                sat,
+                native_min,
+                native_max,
+                None,
+                grid_default,
+                grid_ray,
+            );
+        }
+        None
+    }
+
+    #[test]
+    fn kelvin_to_hsi_and_infer_exhaustive_grid_parity() {
+        // Verify direct RGB->HSI matches hex roundtrip across 2501..7499K.
+        for k in 2501..=7499 {
+            let kelvin = f64::from(k);
+            let temperature = kelvin / 100.0;
+            let red = if temperature <= 66.0 {
+                255.0
+            } else {
+                329.698727446 * (temperature - 60.0).powf(-0.1332047592)
+            };
+            let green = if temperature <= 66.0 {
+                99.4708025861 * temperature.ln() - 161.1195681661
+            } else {
+                288.1221695283 * (temperature - 60.0).powf(-0.0755148492)
+            };
+            let blue = if temperature >= 66.0 {
+                255.0
+            } else if temperature <= 19.0 {
+                0.0
+            } else {
+                138.5177312231 * (temperature - 10.0).ln() - 305.0447927307
+            };
+            let hex: String = [red, green, blue]
+                .iter()
+                .map(|v| format!("{:02x}", js_round(*v).clamp(0.0, 255.0) as u8))
+                .collect();
+            assert_eq!(kelvin_to_hsi(kelvin).unwrap(), color_to_hsi(&hex).unwrap());
+        }
+
+        // Verify exhaustive 360 x 101 hue/sat grid parity for 150c and ray-120c.
+        let grid_default: Vec<(u32, Hsi)> = (1000..=20000)
+            .step_by(100)
+            .map(|k| (k, kelvin_to_hsi_for(f64::from(k), None).unwrap()))
+            .collect();
+        let grid_ray: Vec<(u32, Hsi)> = (1000..=20000)
+            .step_by(100)
+            .map(|k| {
+                (
+                    k,
+                    kelvin_to_hsi_for(f64::from(k), Some(LightModel::AmaranRay120c)).unwrap(),
+                )
+            })
+            .collect();
+        for hue in 0..360u32 {
+            for sat in 0..=100u32 {
+                assert_eq!(
+                    infer_simulated_kelvin_for(
+                        Some(hue),
+                        Some(sat),
+                        2500.0,
+                        7500.0,
+                        Some(LightModel::Amaran150c),
+                    ),
+                    brute_infer(
+                        hue,
+                        sat,
+                        2500.0,
+                        7500.0,
+                        Some(LightModel::Amaran150c),
+                        &grid_default,
+                        &grid_ray,
+                    ),
+                    "150c mismatch at hue={hue}, sat={sat}"
+                );
+                assert_eq!(
+                    infer_simulated_kelvin_for(
+                        Some(hue),
+                        Some(sat),
+                        2300.0,
+                        10000.0,
+                        Some(LightModel::AmaranRay120c),
+                    ),
+                    brute_infer(
+                        hue,
+                        sat,
+                        2300.0,
+                        10000.0,
+                        Some(LightModel::AmaranRay120c),
+                        &grid_default,
+                        &grid_ray,
+                    ),
+                    "ray-120c mismatch at hue={hue}, sat={sat}"
+                );
+            }
+        }
+        assert_eq!(
+            infer_simulated_kelvin(Some(360), Some(50), 2500.0, 7500.0),
+            None
+        );
+        assert_eq!(
+            infer_simulated_kelvin(Some(32), Some(101), 2500.0, 7500.0),
+            None
         );
     }
-    None
 }

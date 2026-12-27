@@ -91,20 +91,23 @@ export async function calculateCurrentCCT(
       ? `circadian curve scaled to ${limitMaxLux} lux peak (capacity: ${Math.round(effectiveMaxLux)} lux)`
       : `max lux output of light system (${Math.round(effectiveMaxLux)} lux @ ${result.cct}K)`;
 
-    originalResult = calculateCCT(
-      lat,
-      lon,
-      time,
-      {
-        cctMinK: bounds.minK,
-        cctMaxK: bounds.maxK,
-        intensityMinPct: bounds.minPct,
-        intensityMaxPct: bounds.maxPct,
-        maxLux: systemMaxLux,
-        weather: weather.options,
-      },
-      CurveType[curveType]
-    );
+    originalResult =
+      limitMaxLux === undefined
+        ? { ...result }
+        : calculateCCT(
+            lat,
+            lon,
+            time,
+            {
+              cctMinK: bounds.minK,
+              cctMaxK: bounds.maxK,
+              intensityMinPct: bounds.minPct,
+              intensityMaxPct: bounds.maxPct,
+              maxLux: systemMaxLux,
+              weather: weather.options,
+            },
+            CurveType[curveType]
+          );
   }
 
   const rawPercent = result.intensity / 10;

@@ -53,6 +53,7 @@ dependencies = [
  "async-trait",
  "axum",
  "btleplug",
+ "flate2",
  "futures",
  "http-body-util",
  "indexmap",
