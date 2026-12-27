@@ -53,7 +53,7 @@ impl Desktop {
 
     /// Runs a command with `--backend desktop --url <server>`.
     fn run(&self, server: &MockLightServer, args: &[&str]) -> Run {
-        self.run_with_env(server, args, &[])
+        self.run_with_env(server, args, &[("AMARAN_DESKTOP_THROTTLE_MS", "0")])
     }
 
     /// Runs a command with `--backend desktop --url <server>` and extra environment variables.
@@ -636,7 +636,10 @@ fn withholding_server(
 #[test]
 fn fails_all_light_commands_that_are_never_acknowledged() {
     let desktop = Desktop::new();
-    let fast_timeout = [("AMARAN_DESKTOP_PENDING_TIMEOUT_MS", "200")];
+    let fast_timeout = [
+        ("AMARAN_DESKTOP_PENDING_TIMEOUT_MS", "200"),
+        ("AMARAN_DESKTOP_THROTTLE_MS", "0"),
+    ];
     let server = withholding_server("set_sleep", LIGHT_2, NO_REPLY);
     let off = desktop.run_with_env(&server, &["off", "all"], &fast_timeout);
     assert_eq!(off.status, 1, "{}", off.output());
@@ -682,7 +685,11 @@ fn fails_pending_and_later_commands_when_desktop_disconnects() {
 
     // The connection closes on the first light, so the second light's command is sent after it.
     let server = withholding_server("set_system_effect", LIGHT_1, CLOSE);
-    let effect = desktop.run(&server, &["effect", "set", "all", "lightning"]);
+    let effect = desktop.run_with_env(
+        &server,
+        &["effect", "set", "all", "lightning"],
+        &[("AMARAN_DESKTOP_THROTTLE_MS", "250")],
+    );
     assert_eq!(effect.status, 1, "{}", effect.output());
     assert!(!effect.stdout.contains("set on all"), "{}", effect.stdout);
     assert_eq!(

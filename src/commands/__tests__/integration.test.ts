@@ -10,13 +10,17 @@ const WS_URL = `ws://localhost:${TEST_PORT}`;
 
 describe('CLI Integration Tests', () => {
   let server: MockLightServer;
+  const previousThrottle = process.env.AMARAN_DESKTOP_THROTTLE_MS;
 
   beforeAll(async () => {
+    process.env.AMARAN_DESKTOP_THROTTLE_MS = '0';
     server = new MockLightServer(TEST_PORT);
     await new Promise((resolve) => setTimeout(resolve, 500));
   });
 
   afterAll(async () => {
+    if (previousThrottle === undefined) Reflect.deleteProperty(process.env, 'AMARAN_DESKTOP_THROTTLE_MS');
+    else process.env.AMARAN_DESKTOP_THROTTLE_MS = previousThrottle;
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
     });
@@ -376,5 +380,19 @@ describe('CLI Integration Tests', () => {
     expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Current configuration:'));
 
     consoleSpy.mockRestore();
+  });
+
+  it('defaults command throttle to 250ms unless AMARAN_DESKTOP_THROTTLE_MS overrides it', async () => {
+    const { commandThrottleDelayMs } = await import('../../deviceControl/constants.js');
+    const saved = process.env.AMARAN_DESKTOP_THROTTLE_MS;
+    try {
+      Reflect.deleteProperty(process.env, 'AMARAN_DESKTOP_THROTTLE_MS');
+      expect(commandThrottleDelayMs()).toBe(250);
+      process.env.AMARAN_DESKTOP_THROTTLE_MS = '0';
+      expect(commandThrottleDelayMs()).toBe(0);
+    } finally {
+      if (saved === undefined) Reflect.deleteProperty(process.env, 'AMARAN_DESKTOP_THROTTLE_MS');
+      else process.env.AMARAN_DESKTOP_THROTTLE_MS = saved;
+    }
   });
 });

@@ -1,4 +1,4 @@
-import { DEVICE_DEFAULTS } from './constants.js';
+import { commandThrottleDelayMs } from './constants.js';
 import type { CommandArgs, CommandCallback, CommandType, Device } from './types.js';
 
 export abstract class LightControllerCommands {
@@ -36,7 +36,7 @@ export abstract class LightControllerCommands {
 
       this.log(`${commandName} for ${lightDevices.length} light(s)`);
 
-      const waitTimeMs = DEVICE_DEFAULTS.commandThrottleDelay;
+      const waitTimeMs = commandThrottleDelayMs();
       for (let i = 0; i < lightDevices.length; i++) {
         const device = lightDevices[i];
         const displayName = device.device_name || device.name || device.node_id || 'Unknown';
@@ -50,7 +50,7 @@ export abstract class LightControllerCommands {
           commandFn(device.node_id);
         }
 
-        if (i < lightDevices.length - 1) {
+        if (i < lightDevices.length - 1 && waitTimeMs > 0) {
           await this.sleep(waitTimeMs);
         }
       }

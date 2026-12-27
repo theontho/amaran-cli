@@ -8,6 +8,15 @@ export const DEVICE_DEFAULTS = {
   statusCheckDelay: 250, // milliseconds for device status checks
 };
 
+export function commandThrottleDelayMs(): number {
+  const raw = process.env.AMARAN_DESKTOP_THROTTLE_MS;
+  if (raw !== undefined) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+  }
+  return DEVICE_DEFAULTS.commandThrottleDelay;
+}
+
 // Validation ranges
 export const VALIDATION_RANGES = {
   cct: { min: 1000, max: 20000 },

@@ -14,12 +14,12 @@ pub mod discovery;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Map, Value, json};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -30,6 +30,12 @@ use crate::style::{blue, green, red, yellow};
 
 /// `DEVICE_DEFAULTS.commandThrottleDelay`.
 const COMMAND_THROTTLE: Duration = Duration::from_millis(250);
+fn command_throttle() -> Duration {
+    std::env::var("AMARAN_DESKTOP_THROTTLE_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map_or(COMMAND_THROTTLE, Duration::from_millis)
+}
 /// `connectWithUrl`'s timeout in `cli.ts`.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 /// `disconnect()` waits this long for outstanding callbacks.
@@ -90,6 +96,7 @@ struct State {
 
 struct Inner {
     state: Mutex<State>,
+    pending_notify: Notify,
     tx: mpsc::UnboundedSender<Message>,
     client_id: String,
     debug: bool,
@@ -233,8 +240,15 @@ impl Inner {
         let mut state = self.state.lock().unwrap();
         let queue = state.callbacks.get_mut(key)?;
         let callback = queue.pop_front().map(|(_, callback)| callback);
-        if queue.is_empty() {
+        let cleared = if queue.is_empty() {
             state.callbacks.remove(key);
+            state.callbacks.is_empty()
+        } else {
+            false
+        };
+        drop(state);
+        if cleared {
+            self.pending_notify.notify_waiters();
         }
         callback
     }
@@ -244,8 +258,15 @@ impl Inner {
         let queue = state.callbacks.get_mut(key)?;
         let index = queue.iter().position(|(s, _)| *s == seq)?;
         let callback = queue.remove(index).map(|(_, callback)| callback);
-        if queue.is_empty() {
+        let cleared = if queue.is_empty() {
             state.callbacks.remove(key);
+            state.callbacks.is_empty()
+        } else {
+            false
+        };
+        drop(state);
+        if cleared {
+            self.pending_notify.notify_waiters();
         }
         callback
     }
@@ -253,6 +274,7 @@ impl Inner {
     /// Fails every outstanding callback with `message`, in the order the commands were sent.
     fn fail_pending(&self, message: &str) {
         let callbacks = std::mem::take(&mut self.state.lock().unwrap().callbacks);
+        self.pending_notify.notify_waiters();
         let mut callbacks: Vec<(u64, Callback)> = callbacks.into_values().flatten().collect();
         callbacks.sort_by_key(|(seq, _)| *seq);
         for (_, callback) in callbacks {
@@ -449,9 +471,15 @@ impl Inner {
     /// `waitForPendingCommands`, except that callbacks still pending at the timeout fail with
     /// [`TIMED_OUT`] (`LightController` dropped them and reported success).
     async fn wait_for_pending(&self, timeout: Duration) {
-        let start = Instant::now();
-        while self.pending() != 0 && start.elapsed() < timeout {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.pending_notify.notified();
+            if self.pending() == 0 {
+                break;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                break;
+            }
         }
         self.fail_pending(TIMED_OUT);
     }
@@ -717,6 +745,7 @@ impl Desktop {
         let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
         let inner = Arc::new(Inner {
             state: Mutex::new(State::default()),
+            pending_notify: Notify::new(),
             tx,
             client_id: options.client_id.clone(),
             debug: options.debug,
@@ -889,8 +918,9 @@ impl Desktop {
                 args.clone(),
                 Some(Box::new(move |reply| callback(reply.into_result()))),
             );
-            if index + 1 < lights.len() {
-                tokio::time::sleep(COMMAND_THROTTLE).await;
+            let throttle = command_throttle();
+            if index + 1 < lights.len() && !throttle.is_zero() {
+                tokio::time::sleep(throttle).await;
             }
         }
         self.inner.wait_for_pending(pending_timeout()).await;
@@ -1291,5 +1321,15 @@ mod tests {
         assert!(is_light_node_id("400J5-F2C008"));
         assert!(!is_light_node_id("ALL"));
         assert!(!is_light_node_id("a-b-c"));
+    }
+
+    #[test]
+    fn command_throttle_defaults_to_250ms() {
+        // Test the default parsing contract without mutating process-wide env across parallel tests.
+        assert_eq!(COMMAND_THROTTLE, Duration::from_millis(250));
+        assert_eq!(
+            "0".parse::<u64>().ok().map(Duration::from_millis),
+            Some(Duration::ZERO)
+        );
     }
 }
