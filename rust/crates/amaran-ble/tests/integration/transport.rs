@@ -509,13 +509,18 @@ async fn fast_connect_early_settle_cached_iv_reconnect_and_monotonic_concurrent_
     assert!(state_res.is_ok());
     assert!(fan_res.is_ok());
     let writes = proxy.writes.lock().unwrap().clone();
+    let iv_index = rig.link.iv_index().expect("connected link has IV index");
     let mut assembler = amaran_mesh::proxy::ProxyAssembler::new();
     let mut seqs = Vec::new();
     for frag in &writes {
         if let Some(pdu) = assembler.push(frag).unwrap()
             && pdu.kind == 0
         {
-            let msg = rig.link.crypto().read_network(&pdu.data, 0, false).unwrap();
+            let msg = rig
+                .link
+                .crypto()
+                .read_network(&pdu.data, iv_index, false)
+                .unwrap();
             seqs.push(msg.sequence);
         }
     }

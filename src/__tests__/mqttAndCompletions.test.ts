@@ -409,6 +409,10 @@ describe('MQTT bridge SSE streaming and resilience', () => {
           const frame = encodePublishPacket(topic, payload, false);
           for (const s of [...sockets]) if (!s.destroyed) s.write(frame);
         },
+        injectMany(messages: Array<{ topic: string; payload: string }>) {
+          const frame = Buffer.concat(messages.map((m) => encodePublishPacket(m.topic, m.payload, false)));
+          for (const s of [...sockets]) if (!s.destroyed) s.write(frame);
+        },
         waitForCount(predicate: (m: { topic: string; payload: string }) => boolean, count: number, timeoutMs = 5000) {
           let matched = published.filter(predicate).length;
           if (matched >= count) return Promise.resolve();
@@ -699,8 +703,10 @@ describe('MQTT bridge SSE streaming and resilience', () => {
       // 5. Partial batch failure reconciles state via /dashboard/status!
       broker.published.length = 0;
       stats.batchFailureMode = 'partial';
-      broker.inject('amaran/light-0/set', JSON.stringify({ brightness: 91 }));
-      broker.inject('amaran/light-1/set', JSON.stringify({ brightness: 91 }));
+      broker.injectMany([
+        { topic: 'amaran/light-0/set', payload: JSON.stringify({ brightness: 91 }) },
+        { topic: 'amaran/light-1/set', payload: JSON.stringify({ brightness: 91 }) },
+      ]);
       await broker.waitForCount(
         (m) => m.topic === 'amaran/light-0/state' && JSON.parse(m.payload).brightness === 91,
         1,
@@ -711,8 +717,10 @@ describe('MQTT bridge SSE streaming and resilience', () => {
       // 6. Pre-delivery batch failure (one light disconnected) falls back per-light so healthy light-0 succeeds!
       broker.published.length = 0;
       stats.batchFailureMode = 'disconnected';
-      broker.inject('amaran/light-0/set', JSON.stringify({ brightness: 42 }));
-      broker.inject('amaran/light-1/set', JSON.stringify({ brightness: 42 }));
+      broker.injectMany([
+        { topic: 'amaran/light-0/set', payload: JSON.stringify({ brightness: 42 }) },
+        { topic: 'amaran/light-1/set', payload: JSON.stringify({ brightness: 42 }) },
+      ]);
       await broker.waitForCount(
         (m) => m.topic === 'amaran/light-0/state' && JSON.parse(m.payload).brightness === 42,
         1,
@@ -727,8 +735,10 @@ describe('MQTT bridge SSE streaming and resilience', () => {
       const singleBeforeDrop = stats.single;
       const batchBeforeDrop = stats.batch;
       stats.batchFailureMode = 'unavailable';
-      broker.inject('amaran/light-0/set', JSON.stringify({ state: 'OFF' }));
-      broker.inject('amaran/light-1/set', JSON.stringify({ state: 'OFF' }));
+      broker.injectMany([
+        { topic: 'amaran/light-0/set', payload: JSON.stringify({ state: 'OFF' }) },
+        { topic: 'amaran/light-1/set', payload: JSON.stringify({ state: 'OFF' }) },
+      ]);
       await delay(60);
       expect(stats.batch).toBe(batchBeforeDrop + 1);
       expect(stats.single).toBe(singleBeforeDrop);
@@ -737,8 +747,10 @@ describe('MQTT bridge SSE streaming and resilience', () => {
       // Subsequent burst after daemon recovers still succeeds via POST /batch!
       broker.published.length = 0;
       const batchBeforeRecover = stats.batch;
-      broker.inject('amaran/light-0/set', JSON.stringify({ brightness: 55 }));
-      broker.inject('amaran/light-1/set', JSON.stringify({ brightness: 55 }));
+      broker.injectMany([
+        { topic: 'amaran/light-0/set', payload: JSON.stringify({ brightness: 55 }) },
+        { topic: 'amaran/light-1/set', payload: JSON.stringify({ brightness: 55 }) },
+      ]);
       await broker.waitForCount((m) => m.topic.endsWith('/state') && JSON.parse(m.payload).brightness === 55, 2, 5000);
       expect(stats.batch).toBe(batchBeforeRecover + 1);
     } finally {
@@ -790,6 +802,10 @@ describe('MQTT bridge SSE streaming and resilience', () => {
         published,
         inject(topic: string, payload: string) {
           const frame = encodePublishPacket(topic, payload, false);
+          for (const s of [...sockets]) if (!s.destroyed) s.write(frame);
+        },
+        injectMany(messages: Array<{ topic: string; payload: string }>) {
+          const frame = Buffer.concat(messages.map((m) => encodePublishPacket(m.topic, m.payload, false)));
           for (const s of [...sockets]) if (!s.destroyed) s.write(frame);
         },
         waitForPublish(predicate: (m: { topic: string; payload: string }) => boolean, timeoutMs = 3000) {
@@ -955,8 +971,10 @@ describe('MQTT bridge SSE streaming and resilience', () => {
       stats.mode = 'unavailable';
       const batchBefore = stats.batch;
       broker.published.length = 0;
-      broker.inject('amaran/light-0/set', JSON.stringify({ state: 'OFF' }));
-      broker.inject('amaran/light-1/set', JSON.stringify({ state: 'OFF' }));
+      broker.injectMany([
+        { topic: 'amaran/light-0/set', payload: JSON.stringify({ state: 'OFF' }) },
+        { topic: 'amaran/light-1/set', payload: JSON.stringify({ state: 'OFF' }) },
+      ]);
       await waitUntil(() => stats.batch > batchBefore && stats.inFlight === 0);
       await delay(15);
       lighting['light-2'].intensity = 660;
@@ -968,8 +986,10 @@ describe('MQTT bridge SSE streaming and resilience', () => {
       stats.mode = 'pre_delivery_fail';
       const singlesBefore = stats.single;
       broker.published.length = 0;
-      broker.inject('amaran/light-0/set', JSON.stringify({ brightness: 44 }));
-      broker.inject('amaran/light-1/set', JSON.stringify({ brightness: 44 }));
+      broker.injectMany([
+        { topic: 'amaran/light-0/set', payload: JSON.stringify({ brightness: 44 }) },
+        { topic: 'amaran/light-1/set', payload: JSON.stringify({ brightness: 44 }) },
+      ]);
       await waitUntil(() => stats.single >= singlesBefore + 2 && stats.inFlight === 0);
       await delay(15);
       lighting['light-2'].intensity = 580;

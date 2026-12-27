@@ -237,15 +237,15 @@ impl MeshConfig {
         if n <= 16 {
             let mut overlap = false;
             let mut dup_key = false;
-            for i in 0..n {
-                let ai = u32::from(self.lights[i].address);
-                let ki = self.lights[i].key.as_str();
-                for j in (i + 1)..n {
-                    let aj = u32::from(self.lights[j].address);
+            for (i, light) in self.lights.iter().enumerate() {
+                let ai = u32::from(light.address);
+                let ki = light.key.as_str();
+                for other in &self.lights[(i + 1)..] {
+                    let aj = u32::from(other.address);
                     if !overlap && (ai == aj || ai + 1 == aj || ai == aj + 1) {
                         overlap = true;
                     }
-                    if !dup_key && ki == self.lights[j].key.as_str() {
+                    if !dup_key && ki == other.key.as_str() {
                         dup_key = true;
                     }
                     if overlap && dup_key {

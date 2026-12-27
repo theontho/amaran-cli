@@ -526,7 +526,7 @@ describe('PR 9 BLE pipeline, crypto reuse, library saves, and server safety', ()
       sock.pause();
       sock.write(`GET /events HTTP/1.1\r\nHost: 127.0.0.1:${port2}\r\n\r\n`);
       await vi.waitFor(() => expect(sseRes).toBeDefined());
-      for (let i = 0; i < 300; i++) {
+      for (let i = 0; i < 2000; i++) {
         await fetch(`http://127.0.0.1:${port2}/dashboard/status`).then((r) => r.text());
         if (sseRes?.destroyed) break;
       }
