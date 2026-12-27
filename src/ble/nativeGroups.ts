@@ -1,3 +1,4 @@
+import { MESH_PIPELINE_WIDTH, mapBounded } from './async.js';
 import {
   type ConfigurationLink,
   changeSubscription,
@@ -17,32 +18,33 @@ export class NativeGroups {
   ) {}
 
   async inspect() {
-    const result = [];
-    for (const light of this.config.lights) {
+    return mapBounded(this.config.lights, MESH_PIPELINE_WIDTH, async (light) => {
       const data = await readComposition(this.link, light.address);
       const model = data.models.find(
         (item) => item.element === light.address && item.company === undefined && item.model === 0x1000
       );
       if (!model || !(await modelBindings(this.link, light.address, model)).includes(0))
         throw new Error(`${light.name}: no supported, bound native group model`);
-      const groups = await subscriptions(this.link, light.address, model);
-      const phase = await readConfiguration(
-        this.link,
-        light.address,
-        Buffer.from([0x80, 0x15, 0, 0]),
-        (data) => data.length === 6 && data[0] === 0x80 && data[1] === 0x17 && data.readUInt16LE(3) === 0
-      );
+      const [groups, phase] = await Promise.all([
+        subscriptions(this.link, light.address, model),
+        readConfiguration(
+          this.link,
+          light.address,
+          Buffer.from([0x80, 0x15, 0, 0]),
+          (payload) =>
+            payload.length === 6 && payload[0] === 0x80 && payload[1] === 0x17 && payload.readUInt16LE(3) === 0
+        ),
+      ]);
       if (phase[2] !== 0) throw new Error(`${light.name}: key-refresh phase query failed (${phase[2]})`);
-      result.push({
+      return {
         key: light.key,
         address: light.address,
         composition: data,
         model,
         groups,
         keyRefreshPhase: phase[5],
-      });
-    }
-    return result;
+      };
+    });
   }
 
   async enable(key: string, address?: number): Promise<LightingGroup> {

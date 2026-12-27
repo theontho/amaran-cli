@@ -9,7 +9,7 @@
 
 use std::convert::Infallible;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -47,6 +47,8 @@ const MAX_HEALTH_WAIT_MS: u64 = 60_000;
 /// Maximum age of a live status snapshot served when a `/dashboard/status` poll
 /// hits the 2 s HTTP wait while the BLE queue is busy (e.g. during a circadian tick).
 const DASHBOARD_FRESH_STATUS_MS: u64 = 15_000;
+/// Keep background 10s monitor polling active for 60s after a `/dashboard/*` HTTP read.
+const DASHBOARD_ACTIVITY_WINDOW_MS: u64 = 60_000;
 
 pub use crate::controller::PersistMesh;
 
@@ -167,9 +169,23 @@ struct AppState {
     live_refresh: Arc<Mutex<LiveRefreshState>>,
     monitoring: AtomicBool,
     monitor_stop: Notify,
+    monitor_wake: Notify,
+    has_initial_status: AtomicBool,
+    sse_clients: AtomicUsize,
+    last_dashboard_read_at: Mutex<Option<tokio::time::Instant>>,
     ready_notify: Notify,
     events: broadcast::Sender<SseEvent>,
     events_stop: watch::Sender<bool>,
+}
+
+struct SseClientGuard {
+    state: Arc<AppState>,
+}
+
+impl Drop for SseClientGuard {
+    fn drop(&mut self) {
+        self.state.sse_clients.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// The HTTP API. Clone handles share state.
@@ -277,6 +293,10 @@ impl BleServer {
                 live_refresh,
                 monitoring: AtomicBool::new(false),
                 monitor_stop: Notify::new(),
+                monitor_wake: Notify::new(),
+                has_initial_status: AtomicBool::new(false),
+                sse_clients: AtomicUsize::new(0),
+                last_dashboard_read_at: Mutex::new(None),
                 ready_notify: Notify::new(),
                 events,
                 events_stop,
@@ -305,13 +325,44 @@ impl BleServer {
         }
         let state = self.state.clone();
         tokio::spawn(async move {
+            let mut ready_rx = state.controller.link().subscribe_ready();
             while state.monitoring.load(Ordering::SeqCst) {
-                if let Err(error) = refresh_status(&state).await {
-                    eprintln!("BLE background readback unavailable: {error}");
+                let should_poll = !state.has_initial_status.load(Ordering::SeqCst)
+                    || !state.controller.link().ready()
+                    || state.has_active_dashboard();
+                if should_poll {
+                    if let Err(error) = refresh_status(&state).await {
+                        eprintln!("BLE background readback unavailable: {error}");
+                    }
+                    state.ready_notify.notify_waiters();
+                    if !state.monitoring.load(Ordering::SeqCst) {
+                        break;
+                    }
                 }
-                state.ready_notify.notify_waiters();
-                if !state.monitoring.load(Ordering::SeqCst) {
-                    break;
+                let still_should_poll = !state.has_initial_status.load(Ordering::SeqCst)
+                    || !state.controller.link().ready()
+                    || state.has_active_dashboard();
+                if !still_should_poll {
+                    // Idle with connected proxy and initial cache warm: park with zero BLE traffic
+                    // until an SSE client connects, a /dashboard/* read arrives, or the proxy drops.
+                    if let Some(rx) = ready_rx.as_mut() {
+                        tokio::select! {
+                            () = state.monitor_stop.notified() => break,
+                            () = state.monitor_wake.notified() => continue,
+                            changed = rx.changed() => {
+                                if changed.is_err() {
+                                    ready_rx = None;
+                                }
+                                continue;
+                            }
+                        }
+                    } else {
+                        tokio::select! {
+                            () = state.monitor_stop.notified() => break,
+                            () = state.monitor_wake.notified() => continue,
+                            () = tokio::time::sleep(Duration::from_secs(10)) => continue,
+                        }
+                    }
                 }
                 let next_retry = state
                     .controller
@@ -321,6 +372,7 @@ impl BleServer {
                 let wait = 10_000.max(crate::transport::retry_remaining(next_retry)) as u64;
                 tokio::select! {
                     () = tokio::time::sleep(Duration::from_millis(wait)) => {}
+                    () = state.monitor_wake.notified() => {}
                     () = state.monitor_stop.notified() => break,
                 }
             }
@@ -403,6 +455,7 @@ async fn refresh_once(state: &AppState) -> Result<DashboardStatus> {
         simulated_cct,
         estimated_lux,
     })?;
+    state.has_initial_status.store(true, Ordering::SeqCst);
     if saved.connected {
         let mut live = state.live_refresh.lock().unwrap();
         if live.in_flight_mutations == 0 && live.generation == generation {
@@ -638,6 +691,24 @@ impl AppState {
         let _ = self.events.send(event);
     }
 
+    fn has_active_dashboard(&self) -> bool {
+        if self.sse_clients.load(Ordering::SeqCst) > 0 {
+            return true;
+        }
+        self.last_dashboard_read_at
+            .lock()
+            .unwrap()
+            .is_some_and(|at| at.elapsed() <= Duration::from_millis(DASHBOARD_ACTIVITY_WINDOW_MS))
+    }
+
+    fn note_dashboard_read(&self) {
+        let was_active = self.has_active_dashboard();
+        *self.last_dashboard_read_at.lock().unwrap() = Some(tokio::time::Instant::now());
+        if !was_active {
+            self.monitor_wake.notify_one();
+        }
+    }
+
     fn begin_mutation(self: &Arc<Self>) -> MutationGuard {
         let mut live = self.live_refresh.lock().unwrap();
         live.generation = live.generation.wrapping_add(1);
@@ -701,6 +772,9 @@ impl AppState {
         let selected = parse_fan_mode_value(mode)?;
         validate_fan_rpm(selected, rpm)?;
         if selected != FanMode::Off && !(selected == FanMode::Manual && rpm == Some(0.0)) {
+            return Ok(());
+        }
+        if !self.programs.has_active_targets(keys) {
             return Ok(());
         }
         let states = self
@@ -852,16 +926,23 @@ fn authorized(state: &AppState, method: &Method, route: &str, headers: &HeaderMa
 fn sse_response(state: &Arc<AppState>) -> Response {
     let rx = state.events.subscribe();
     let stop = state.events_stop.subscribe();
+    let prev = state.sse_clients.fetch_add(1, Ordering::SeqCst);
+    let guard = SseClientGuard {
+        state: state.clone(),
+    };
+    if prev == 0 {
+        state.monitor_wake.notify_one();
+    }
     let initial = state
         .dashboard
         .status()
         .and_then(|s| SseEvent::status(&s))
         .map_or_else(|| ": connected\n\n".to_owned(), |e| e.frame());
     let stream = futures::stream::unfold(
-        (Some(initial), rx, stop),
-        |(mut initial, mut rx, mut stop)| async move {
+        (Some(initial), rx, stop, guard),
+        |(mut initial, mut rx, mut stop, guard)| async move {
             if let Some(chunk) = initial.take() {
-                return Some((Ok::<String, Infallible>(chunk), (None, rx, stop)));
+                return Some((Ok::<String, Infallible>(chunk), (None, rx, stop, guard)));
             }
             if *stop.borrow() {
                 return None;
@@ -876,15 +957,15 @@ fn sse_response(state: &Arc<AppState>) -> Response {
                     }
                     received = rx.recv() => {
                         match received {
-                            Ok(event) => return Some((Ok(event.frame()), (None, rx, stop))),
+                            Ok(event) => return Some((Ok(event.frame()), (None, rx, stop, guard))),
                             Err(broadcast::error::RecvError::Lagged(_)) => {
-                                return Some((Ok(SseEvent::changed("status").frame()), (None, rx, stop)));
+                                return Some((Ok(SseEvent::changed("status").frame()), (None, rx, stop, guard)));
                             }
                             Err(broadcast::error::RecvError::Closed) => return None,
                         }
                     }
                     () = tokio::time::sleep(Duration::from_secs(SSE_KEEPALIVE_SECS)) => {
-                        return Some((Ok(": keepalive\n\n".to_owned()), (None, rx, stop)));
+                        return Some((Ok(": keepalive\n\n".to_owned()), (None, rx, stop, guard)));
                     }
                 }
             }
@@ -1082,6 +1163,7 @@ async fn dispatch(
     let accepts_html =
         header_text(header::ACCEPT).is_some_and(|accept| accept.contains("text/html"));
     if get && (route == "/dashboard" || (route == "/" && accepts_html)) {
+        state.note_dashboard_read();
         return Ok(respond(
             StatusCode::OK,
             "text/html; charset=utf-8",
@@ -1143,6 +1225,7 @@ async fn dispatch(
         }
     }
     if route == "/dashboard/status-cache" && get {
+        state.note_dashboard_read();
         let cached = state
             .dashboard
             .status()
@@ -1190,6 +1273,7 @@ async fn dispatch(
         return ok(updated);
     }
     if route == "/dashboard/status" && get {
+        state.note_dashboard_read();
         let refresh = refresh_status(state);
         match deadline(refresh, DASHBOARD_READBACK_TIMEOUT_MS, "Dashboard readback").await {
             Ok(result) => return verified(result),

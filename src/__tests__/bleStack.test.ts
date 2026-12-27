@@ -915,7 +915,8 @@ describe('verified command execution', () => {
       fan.mode = 4;
     });
     let reads = 0;
-    link.readFan.mockImplementation(async () => ({ ...fan, highTemperature: ++reads >= 8 }));
+    // 1 pre-read + 5 verification reads = 6; the 7th read is the recovery probe before Smart recovery.
+    link.readFan.mockImplementation(async () => ({ ...fan, highTemperature: ++reads >= 7 }));
     await expect(fastController(config, link).fan('desk', 'medium')).rejects.toThrow('Thermal protection');
     expect(link.send).toHaveBeenCalledOnce();
   });

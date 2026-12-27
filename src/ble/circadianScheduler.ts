@@ -9,7 +9,7 @@ import {
   daemonCircadianSettings,
 } from '../daylightSimulation/daemonCircadianSettings.js';
 import { BleUnavailableError } from './availability.js';
-import { capabilities } from './controller.js';
+import { type AutomaticCctBatchOutcome, capabilities } from './controller.js';
 import type { MeshLight } from './storage.js';
 
 /** How often a disabled scheduler re-reads the config, so `config --circadian-daemon true` applies without a restart. */
@@ -21,6 +21,10 @@ type AutomaticResult = { skipped: true; reason: string } | { skipped: false; str
 export interface CircadianSchedulerDeps {
   controller: {
     automaticCct(key: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<AutomaticResult>;
+    automaticCctBatch?(
+      targets: Array<{ key: string; body: Record<string, unknown> }>,
+      signal?: AbortSignal
+    ): Promise<Record<string, AutomaticCctBatchOutcome>>;
     orderKeys?(keys: string[]): string[];
     isCooling?(key: string): boolean;
     wasSilent?(key: string): boolean;
@@ -152,11 +156,60 @@ export class CircadianScheduler {
       let anyAnswered = false;
       let reprobedSilentFailed = false;
       let bleUnavailable = false;
-      for (const light of orderedLights) {
-        abort.signal.throwIfAborted();
+      const targetFor = (light: MeshLight) => {
         const caps = capabilities(light);
         const kelvin = automaticCctForDevice(calculation.result.cct, 'ble', caps.cct_min, caps.cct_max, config);
         const brightness = Math.min(calculation.percent, config.circadianMaxByLight?.[light.key] ?? 100);
+        return { kelvin, brightness };
+      };
+
+      const remainingSequential: MeshLight[] = [];
+      if (this.deps.controller.automaticCctBatch && nonSilent.length > 0) {
+        abort.signal.throwIfAborted();
+        const planned = nonSilent.map((light) => ({ light, ...targetFor(light) }));
+        const batchOutcomes = await this.deps.controller.automaticCctBatch(
+          planned.map(({ light, kelvin, brightness }) => ({ key: light.key, body: { kelvin, brightness } })),
+          abort.signal
+        );
+        for (const { light, kelvin, brightness } of planned) {
+          const outcome = batchOutcomes[light.key];
+          if (!outcome) continue;
+          if (outcome.ok) {
+            const result = outcome.result;
+            if (
+              !result.skipped ||
+              (result.reason !== 'disconnected' &&
+                result.reason !== 'manual-override' &&
+                result.reason !== 'ble-unavailable')
+            ) {
+              anyAnswered = true;
+            }
+            if (result.skipped && result.reason === 'ble-unavailable') {
+              bleUnavailable = true;
+            }
+            resultsByKey.set(light.key, {
+              key: light.key,
+              kelvin,
+              brightness,
+              outcome: result.skipped ? `skipped (${result.reason})` : result.strategy,
+            });
+          } else {
+            const error = outcome.error;
+            if (abort.signal.aborted) throw error;
+            const message = error.message;
+            failures.push(`${light.key}: ${message}`);
+            resultsByKey.set(light.key, { key: light.key, kelvin, brightness, outcome: `failed (${message})` });
+            if (error instanceof BleUnavailableError) bleUnavailable = true;
+          }
+        }
+        remainingSequential.push(...rotatedExpired, ...coolingSilent);
+      } else {
+        remainingSequential.push(...orderedLights);
+      }
+
+      for (const light of remainingSequential) {
+        abort.signal.throwIfAborted();
+        const { kelvin, brightness } = targetFor(light);
         if (bleUnavailable) {
           resultsByKey.set(light.key, {
             key: light.key,

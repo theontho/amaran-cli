@@ -730,8 +730,8 @@ async fn coalesces_blocked_dashboard_polls_while_serving_the_page_and_health() {
     }
     assert_eq!(
         api.link.state_reads.load(Ordering::SeqCst),
-        1,
-        "one readback serves every poll"
+        2,
+        "one pipelined readback (2 fixtures) serves every coalesced poll"
     );
     open.send_replace(true);
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1486,4 +1486,59 @@ async fn serves_bundled_atkinson_hyperlegible_fonts_and_persists_font_setting() 
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&bytes[..4], b"wOF2", "{path} should be valid WOFF2");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn monitor_gates_idle_ble_polls_with_zero_clients_and_wakes_immediately_on_sse() {
+    let config = config();
+    let link = FakeLink::new(&config);
+    let controller = VerifiedController::new(
+        shared_config(config.clone()),
+        link.clone() as Arc<dyn MeshLink>,
+        None,
+    );
+    let dashboard = Arc::new(DashboardStore::new(None, &["desk".into(), "back".into()]).unwrap());
+    let server = BleServer::new(
+        controller.clone(),
+        Arc::new(LocalLibrary::in_memory()),
+        ServerOptions {
+            dashboard: Some(dashboard.clone()),
+            monitor: true,
+            ..ServerOptions::default()
+        },
+    )
+    .unwrap();
+    let router = server.router();
+    server.start_monitoring();
+
+    // Initial startup refresh populates cache once (2 lights = 2 state reads).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(dashboard.status().is_some());
+    let after_init = link.state_reads.load(Ordering::SeqCst);
+    assert_eq!(after_init, 2);
+
+    // 30s with 0 SSE clients and 0 /dashboard/* reads -> ZERO idle BLE polls!
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(
+        link.state_reads.load(Ordering::SeqCst),
+        after_init,
+        "idle monitor must not poll BLE with 0 clients"
+    );
+
+    // Connecting GET /events wakes the monitor immediately!
+    let sse = router
+        .clone()
+        .oneshot(Request::get("/events").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(sse.status(), StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        link.state_reads.load(Ordering::SeqCst) > after_init,
+        "SSE connect must wake idle monitor immediately"
+    );
+
+    drop(sse);
+    server.stop_monitoring();
+    controller.stop().await;
 }

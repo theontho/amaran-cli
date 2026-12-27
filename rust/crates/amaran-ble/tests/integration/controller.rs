@@ -1898,3 +1898,126 @@ async fn exposes_reachability_order_cooldown_and_recovers_silent_lights() {
     assert!(recovered.contains_key("desk"));
     assert!(!control.was_silent_key("desk"));
 }
+
+#[tokio::test(start_paused = true)]
+async fn skips_prereads_on_self_contained_batch_and_batches_fans_transition_and_automatic_cct() {
+    let mut cfg = amaran_mesh::MeshConfig {
+        net_key: NET_KEY.into(),
+        app_key: APP_KEY.into(),
+        source: 32766,
+        lights: Vec::new(),
+    };
+    for i in 0..8 {
+        cfg.lights.push(light(
+            &format!("light-{i}"),
+            &format!("Light {i}"),
+            10 + i as u16,
+            amaran_mesh::LightModel::Amaran150c,
+        ));
+    }
+    let dir = temp_dir();
+    let library = Arc::new(LocalLibrary::open(dir.path()).unwrap());
+    let link = FakeLink::new(&cfg);
+    for l in &cfg.lights {
+        awake(&link, l.address);
+        link.fixtures.update_fan(l.address, |fan| {
+            fan.supported.silent = true;
+            fan.supported.off = true;
+        });
+    }
+    let control = VerifiedController::new(
+        shared_config(cfg.clone()),
+        link.clone() as Arc<dyn MeshLink>,
+        Some(library.clone()),
+    );
+    let all_keys: Vec<String> = cfg.lights.iter().map(|l| l.key.clone()).collect();
+
+    // 1. Self-contained batch CCT with explicit brightness + gm: 0 pre-reads (only 8 verify reads)!
+    link.state_reads.store(0, Ordering::SeqCst);
+    control
+        .batch(
+            all_keys.clone(),
+            "cct",
+            args(json!({"kelvin": 5000, "brightness": 70, "gm": 0})),
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(link.state_reads.load(Ordering::SeqCst), 8);
+    assert_eq!(library.get_steady("light-0").unwrap().cct, Some(5000));
+
+    // Relative toggle MUST still pre-read (8 pre-reads + 8 verify reads = 16).
+    link.state_reads.store(0, Ordering::SeqCst);
+    control
+        .batch(all_keys.clone(), "toggle", Args::new(), false, None, None)
+        .await
+        .unwrap();
+    assert_eq!(link.state_reads.load(Ordering::SeqCst), 16);
+    // Turn back on
+    control
+        .batch(all_keys.clone(), "on", Args::new(), false, None, None)
+        .await
+        .unwrap();
+
+    // 2. Batched fans() shares ONE 300ms settle sleep across all 8 lights (not 8 * 300ms = 2400ms)!
+    let start_fans = tokio::time::Instant::now();
+    let fan_states = control
+        .fans(all_keys.clone(), Some(json!("silent")), None, None)
+        .await
+        .unwrap();
+    assert_eq!(fan_states.len(), 8);
+    assert!(
+        start_fans.elapsed() < Duration::from_millis(500),
+        "8-light batched fans should share one 300ms settle sleep, took {:?}",
+        start_fans.elapsed()
+    );
+
+    // 3. transition_now() direct verify tail avoids redundant restore_now resend!
+    link.sends.lock().unwrap().clear();
+    let start_trans = tokio::time::Instant::now();
+    let trans = control
+        .transition(
+            all_keys.clone(),
+            "cct",
+            args(json!({"kelvin": 4200, "brightness": 60})),
+            0.5,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(trans.states.len(), 8);
+    assert_eq!(link.sends.lock().unwrap().len(), 8);
+    assert!(
+        start_trans.elapsed() < Duration::from_millis(900),
+        "0.5s transition should take ~700ms (500ms step + 200ms verify), took {:?}",
+        start_trans.elapsed()
+    );
+
+    // 4. automatic_cct_batch shares ONE 200ms settle sleep across all 8 lights!
+    control
+        .override_hold(all_keys.clone(), Some(0.0), None)
+        .await
+        .unwrap();
+    let batch_targets: Vec<(String, Args)> = all_keys
+        .iter()
+        .map(|k| (k.clone(), args(json!({"kelvin": 4800, "brightness": 55}))))
+        .collect();
+    let start_circ = tokio::time::Instant::now();
+    let outcomes = control
+        .automatic_cct_batch(batch_targets, None)
+        .await
+        .unwrap();
+    assert_eq!(outcomes.len(), 8);
+    for key in &all_keys {
+        let res = outcomes[key].as_ref().unwrap();
+        assert!(!res.skipped);
+        assert_eq!(res.strategy, Some(Strategy::Cct));
+    }
+    assert!(
+        start_circ.elapsed() < Duration::from_millis(400),
+        "8-light automatic_cct_batch should share one 200ms settle sleep, took {:?}",
+        start_circ.elapsed()
+    );
+}
