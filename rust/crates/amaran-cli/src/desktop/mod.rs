@@ -34,6 +34,13 @@ const COMMAND_THROTTLE: Duration = Duration::from_millis(250);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 /// `disconnect()` waits this long for outstanding callbacks.
 const PENDING_TIMEOUT: Duration = Duration::from_millis(5000);
+fn pending_timeout() -> Duration {
+    std::env::var("AMARAN_DESKTOP_PENDING_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map_or(PENDING_TIMEOUT, Duration::from_millis)
+}
 /// How long `disconnect()` waits for the server's close frame before giving up.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The URL used when nothing is configured and discovery finds nothing.
@@ -812,7 +819,7 @@ impl Desktop {
             eprintln!("WebSocket is not open or already closed");
             return;
         }
-        self.inner.wait_for_pending(PENDING_TIMEOUT).await;
+        self.inner.wait_for_pending(pending_timeout()).await;
         self.inner.state.lock().unwrap().open = false;
         let _ = self.inner.tx.send(Message::Close(None));
         self.inner.log("WebSocket connection closed");
@@ -886,7 +893,7 @@ impl Desktop {
                 tokio::time::sleep(COMMAND_THROTTLE).await;
             }
         }
-        self.inner.wait_for_pending(PENDING_TIMEOUT).await;
+        self.inner.wait_for_pending(pending_timeout()).await;
         lights.len()
     }
 
