@@ -1,11 +1,44 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { CONFIG_DIR_ENV } from '../config.js';
 
-function runCli(args: string[], configDir: string) {
-  return spawnSync('npx', ['tsx', 'src/cli.ts', ...args], {
+function newestSourceMtimeMs(dir: string): number {
+  let latest = 0;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === '__tests__' || entry.name === 'test') continue;
+    const fullPath = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      latest = Math.max(latest, newestSourceMtimeMs(fullPath));
+    } else if (entry.name.endsWith('.ts')) {
+      latest = Math.max(latest, statSync(fullPath).mtimeMs);
+    }
+  }
+  return latest;
+}
+
+function resolveCliEntrypoint(): string[] {
+  const builtPath = join(process.cwd(), 'dist', 'cli.js');
+  if (existsSync(builtPath) && statSync(builtPath).mtimeMs >= newestSourceMtimeMs(join(process.cwd(), 'src'))) {
+    return [builtPath];
+  }
+  return ['--import', 'tsx', 'src/cli.ts'];
+}
+
+const BUILT_OR_DEV_ENTRY = resolveCliEntrypoint();
+
+function spawnCli(entrypoint: string[], args: string[], configDir: string) {
+  return spawnSync(process.execPath, [...entrypoint, ...args], {
     encoding: 'utf8',
     env: {
       ...process.env,
@@ -14,6 +47,14 @@ function runCli(args: string[], configDir: string) {
       NODE_ENV: 'test',
     },
   });
+}
+
+function runCli(args: string[], configDir: string) {
+  return spawnCli(BUILT_OR_DEV_ENTRY, args, configDir);
+}
+
+function runDevCli(args: string[], configDir: string) {
+  return spawnCli(['--import', 'tsx', 'src/cli.ts'], args, configDir);
 }
 
 describe('CLI config integration', () => {
@@ -31,7 +72,7 @@ describe('CLI config integration', () => {
   });
 
   it('shows help output', () => {
-    const proc = runCli(['--help'], configDir);
+    const proc = runDevCli(['--help'], configDir);
 
     expect(proc.status).toBe(0);
     expect(proc.stdout).toContain('Amaran Light Control CLI - v');
