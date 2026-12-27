@@ -79,6 +79,7 @@ export function createBleServer(
     circadianTable?: (params: URLSearchParams) => Promise<CircadianScheduleTable>;
     updateCircadianSettings?: (value: Record<string, unknown>) => Promise<CircadianDashboardStatus>;
     monitor?: boolean;
+    dashboardReadbackTimeoutMs?: number;
     dashboardDir?: string;
     apiKey?: string;
   } = {}
@@ -441,7 +442,11 @@ export function createBleServer(
         return;
       }
       if (route === '/dashboard/status' && request.method === 'GET') {
-        const result = await deadline(refreshStatus(), 2000, 'Dashboard readback');
+        const result = await deadline(
+          refreshStatus(),
+          options.dashboardReadbackTimeoutMs ?? 2000,
+          'Dashboard readback'
+        );
         reply(200, { ok: true, verified: true, result });
         return;
       }

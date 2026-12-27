@@ -17,18 +17,6 @@ vi.mock('../daylightSimulation/cctUtil', () => ({
   },
 }));
 
-// Mock constants to speed up simulation for tests
-vi.mock('../constants', async (importOriginal) => {
-  const actual = await importOriginal();
-  return {
-    ...(actual as Record<string, unknown>),
-    DEVICE_DEFAULTS: {
-      updateInterval: 200, // 5 updates per second
-      statusCheckDelay: 0,
-    },
-  };
-});
-
 describe('simulate-schedule command', () => {
   const originalFetch = global.fetch;
   const mockFetch = vi.fn();
@@ -82,6 +70,7 @@ describe('simulate-schedule command', () => {
           fn(...args),
       loadConfig: () => ({}) as Record<string, unknown>,
       saveWsUrl: undefined,
+      sleep: async () => Promise.resolve(),
     };
 
     const program = new Command();

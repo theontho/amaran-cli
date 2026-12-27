@@ -144,6 +144,7 @@ function handleSimulateSchedule(deps: CommandDeps) {
     );
 
     const _cfg = (loadConfig?.() ?? {}) as Record<string, unknown>;
+    const pause = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
 
     const runSimulation = async () => {
       const curve = schedule.curves[0];
@@ -170,7 +171,7 @@ function handleSimulateSchedule(deps: CommandDeps) {
         );
 
         if (i < schedule.points.length - 1) {
-          await new Promise((resolve) => setTimeout(resolve, updateInterval));
+          await pause(updateInterval);
         }
       }
       console.log();
