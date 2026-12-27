@@ -40,6 +40,7 @@ export default class BleHttpController {
   private readonly apiKey?: string;
   private devices: Device[] = [];
   private features: NonNullable<BleLightsResponse['features']> = {};
+  private initialHealth?: BleLightsResponse;
 
   constructor(baseUrl = DEFAULT_BLE_URL, apiKey?: string) {
     this.baseUrl = trimTrailingSlashes(baseUrl);
@@ -58,6 +59,70 @@ export default class BleHttpController {
 
   public getDevices(): Device[] {
     return this.devices;
+  }
+
+  public getInitialHealth(): BleLightsResponse | undefined {
+    return this.initialHealth;
+  }
+
+  public getDeviceCapabilities(nodeId: string, callback?: CommandCallback): void {
+    const device = this.devices.find((entry) => entry.node_id === nodeId || entry.id === nodeId);
+    if (!device) {
+      callback?.(false, `Device "${nodeId}" not found`);
+      return;
+    }
+    const capabilities = typeof device.capabilities === 'object' && device.capabilities ? device.capabilities : {};
+    callback?.(true, 'OK', { data: { ...device, ...capabilities } });
+  }
+
+  public async getBulkNodeConfigs(devices: Device[]): Promise<Map<string, Record<string, unknown>> | null> {
+    if (!this.features.state || !this.features.dashboardStatus) {
+      return null;
+    }
+    const response = await this.request<BleCommandResponse>('/dashboard/status', { method: 'GET' });
+    if (response.ok !== true) {
+      throw new Error(response.error || 'BLE dashboard status query failed');
+    }
+    const result = z.object({ lighting: z.record(z.unknown()).optional() }).parse(response.result ?? {});
+    const lighting = result.lighting ?? {};
+    const configs = new Map<string, Record<string, unknown>>();
+    const missing: Device[] = [];
+
+    for (const device of devices) {
+      const nodeId = device.node_id;
+      if (!nodeId || device.disconnected === true) continue;
+      if (Object.hasOwn(lighting, nodeId) && lighting[nodeId] !== undefined && lighting[nodeId] !== null) {
+        const capabilities = typeof device.capabilities === 'object' && device.capabilities ? device.capabilities : {};
+        configs.set(nodeId, { ...device, ...capabilities, ...this.stateRecord(lighting[nodeId]) });
+      } else {
+        missing.push(device);
+      }
+    }
+
+    if (missing.length > 0) {
+      await Promise.all(
+        missing.map(
+          (device) =>
+            new Promise<void>((resolve, reject) => {
+              const nodeId = device.node_id as string;
+              this.getNodeConfig(nodeId, (success, message, data) => {
+                if (!success) {
+                  reject(new Error(message));
+                  return;
+                }
+                const config =
+                  ((data as Record<string, unknown>)?.data as Record<string, unknown>) ||
+                  (data as Record<string, unknown>) ||
+                  {};
+                configs.set(nodeId, config);
+                resolve();
+              });
+            })
+        )
+      );
+    }
+
+    return configs;
   }
 
   public getFixtureList(callback?: CommandCallback) {
@@ -738,6 +803,7 @@ export default class BleHttpController {
     if (response.ok !== true) {
       throw new Error(response.error || 'BLE backend returned an error');
     }
+    this.initialHealth = response;
     const lights = z
       .array(
         z

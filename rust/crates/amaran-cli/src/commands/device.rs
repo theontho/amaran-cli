@@ -2,6 +2,7 @@
 //! (ports of `src/commands/deviceControl/{list,power,intensity,cct,hsi,color,status,info}.ts`).
 
 use anyhow::Result;
+use futures_util::future::{join_all, try_join_all};
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -836,16 +837,43 @@ fn print_device_status(device: &Device, config: &Map<String, Value>) {
     }
 }
 
-/// Fills `sleep`, `cct` and `intensity` from individual state reads when missing.
+/// Fills `sleep`, `cct` and `intensity` from individual state reads concurrently when missing.
 async fn fill_status(
     controller: &Controller,
     id: &str,
     config: &mut Map<String, Value>,
     include_aliases: bool,
 ) {
-    if !config.contains_key("sleep")
-        && let Ok(d) = controller.get_light_sleep_status(id).await
-    {
+    let need_sleep = !config.contains_key("sleep");
+    let need_cct = !config.contains_key("cct");
+    let need_intensity = !config.contains_key("intensity")
+        && (!include_aliases || (!config.contains_key("int") && !config.contains_key("i")));
+
+    let (sleep_res, cct_res, intensity_res) = tokio::join!(
+        async {
+            if need_sleep {
+                controller.get_light_sleep_status(id).await.ok()
+            } else {
+                None
+            }
+        },
+        async {
+            if need_cct {
+                controller.get_cct(id).await.ok()
+            } else {
+                None
+            }
+        },
+        async {
+            if need_intensity {
+                controller.get_intensity(id).await.ok()
+            } else {
+                None
+            }
+        },
+    );
+
+    if let Some(d) = sleep_res {
         let inner = d
             .as_ref()
             .and_then(|v| defined(get(v, "data").as_ref()).cloned())
@@ -859,16 +887,12 @@ async fn fill_status(
             config.insert("sleep".into(), v);
         }
     }
-    if !config.contains_key("cct")
-        && let Ok(d) = controller.get_cct(id).await
+    if let Some(d) = cct_res
         && let Some(v) = state_field(d.as_ref(), "cct")
     {
         config.insert("cct".into(), v);
     }
-    let missing_intensity = !config.contains_key("intensity")
-        && (!include_aliases || (!config.contains_key("int") && !config.contains_key("i")));
-    if missing_intensity
-        && let Ok(d) = controller.get_intensity(id).await
+    if let Some(d) = intensity_res
         && let Some(v) = state_field(d.as_ref(), "intensity")
     {
         config.insert("intensity".into(), v);
@@ -882,11 +906,11 @@ async fn fetch_node_status(
     single: bool,
 ) -> Result<Map<String, Value>> {
     let id = nid(device);
+    let is_ble =
+        controller.is_ble() || device.get("backend").and_then(Value::as_str) == Some("ble");
     let result = controller.get_node_config(&id).await;
     let mut config = match result {
-        Err(message) if device.get("backend").and_then(Value::as_str) == Some("ble") => {
-            anyhow::bail!(message)
-        }
+        Err(message) if is_ble => anyhow::bail!(message),
         Err(_) => {
             if single && debug {
                 println!(
@@ -903,10 +927,55 @@ async fn fetch_node_status(
             _ => Map::new(),
         },
     };
-    if !(single && device.get("device_type").and_then(Value::as_str) == Some("ble-group")) {
+    // BLE `/lights/:id/state` already returns the complete fixture state; skip fallback reads.
+    if !is_ble
+        && !(single && device.get("device_type").and_then(Value::as_str) == Some("ble-group"))
+    {
         fill_status(controller, &id, &mut config, single).await;
     }
     Ok(config)
+}
+
+async fn fetch_all_node_statuses(
+    controller: &Controller,
+    lights: &[Device],
+    debug: bool,
+) -> Result<Vec<(Device, Option<Map<String, Value>>)>> {
+    let targets: Vec<Device> = lights
+        .iter()
+        .filter(|d| truthy(d.get("node_id")))
+        .cloned()
+        .collect();
+    let connected: Vec<Device> = targets
+        .iter()
+        .filter(|d| d.get("disconnected") != Some(&Value::Bool(true)))
+        .cloned()
+        .collect();
+    let bulk = if connected.is_empty() {
+        None
+    } else {
+        controller
+            .get_bulk_node_configs(&connected)
+            .await
+            .map_err(|message| anyhow::anyhow!(message))?
+    };
+
+    try_join_all(targets.into_iter().map(|device| {
+        let bulk_entry = bulk
+            .as_ref()
+            .and_then(|map| map.get(&nid(&device)).cloned());
+        async move {
+            if device.get("disconnected") == Some(&Value::Bool(true)) {
+                return Ok::<_, anyhow::Error>((device, None));
+            }
+            let config = match bulk_entry {
+                Some(config) => config,
+                None => fetch_node_status(controller, &device, debug, false).await?,
+            };
+            Ok((device, Some(config)))
+        }
+    }))
+    .await
 }
 
 async fn node_status(
@@ -937,18 +1006,17 @@ pub async fn status(args: DeviceArgs) -> Result<()> {
                 }
                 Target::All => {
                     let lights = light_devices(controller.devices());
-                    let mut out = Vec::new();
-                    for device in lights.iter().filter(|d| truthy(d.get("node_id"))) {
-                        if device.get("disconnected") == Some(&Value::Bool(true)) {
-                            out.push(json!({
+                    let fetched = fetch_all_node_statuses(&controller, &lights, false).await?;
+                    let out: Vec<Value> = fetched
+                        .into_iter()
+                        .map(|(device, config)| match config {
+                            None => json!({
                                 "device": device,
                                 "status": { "disconnected": true },
-                            }));
-                            continue;
-                        }
-                        let config = fetch_node_status(&controller, device, false, false).await?;
-                        out.push(json!({ "device": device, "status": config }));
-                    }
+                            }),
+                            Some(config) => json!({ "device": device, "status": config }),
+                        })
+                        .collect();
                     println!("{}", serde_json::to_string_pretty(&out)?);
                 }
             }
@@ -962,18 +1030,27 @@ pub async fn status(args: DeviceArgs) -> Result<()> {
                         "{}",
                         bold(&format!("Fetching status for {} light(s)...", lights.len()))
                     );
-                    for device in lights.iter().filter(|d| truthy(d.get("node_id"))) {
-                        if device.get("disconnected") == Some(&Value::Bool(true)) {
-                            println!(
-                                "{}",
-                                blue(&format!("Status for {} ({}):", name(device), nid(device)))
-                            );
-                            println!("  State: {}", yellow("Disconnected (away)"));
-                            println!();
-                            continue;
+                    let fetched =
+                        fetch_all_node_statuses(&controller, &lights, args.std.debug).await?;
+                    for (device, config) in fetched {
+                        match config {
+                            None => {
+                                println!(
+                                    "{}",
+                                    blue(&format!(
+                                        "Status for {} ({}):",
+                                        name(&device),
+                                        nid(&device)
+                                    ))
+                                );
+                                println!("  State: {}", yellow("Disconnected (away)"));
+                                println!();
+                            }
+                            Some(config) => {
+                                print_device_status(&device, &config);
+                                println!();
+                            }
                         }
-                        node_status(&controller, device, args.std.debug, false).await?;
-                        println!();
                     }
                 }
             }
@@ -1077,9 +1154,8 @@ fn display_config(device: &Device, data: Option<&Value>) {
     println!("  GM v2 Support:      {}", yes_no("gm_v2_support"));
 }
 
-async fn print_info(controller: &Controller, device: &Device, trailing_newline: bool) {
-    let id = to_js_string(device.get("node_id"));
-    match controller.get_node_config(&id).await {
+fn print_info_result(device: &Device, result: CmdResult, trailing_newline: bool) {
+    match result {
         Ok(data) => {
             display_config(device, data.as_ref());
             if trailing_newline {
@@ -1110,7 +1186,7 @@ pub async fn info(args: DeviceArgs) -> Result<()> {
             match select_target(controller.devices(), args.device.as_deref()) {
                 Target::One(device) => {
                     let id = to_js_string(device.get("node_id"));
-                    let data = ok(controller.get_node_config(&id).await)?;
+                    let data = ok(controller.get_device_capabilities(&id).await)?;
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&json!({
@@ -1120,25 +1196,43 @@ pub async fn info(args: DeviceArgs) -> Result<()> {
                     );
                 }
                 Target::All => {
-                    let mut out = Vec::new();
-                    for device in controller.devices().to_vec() {
+                    let devices = controller.devices().to_vec();
+                    let controller_ref = &controller;
+                    let results = join_all(devices.into_iter().map(|device| async move {
                         let id = to_js_string(device.get("node_id"));
-                        let data = controller.get_node_config(&id).await.ok().flatten();
-                        out.push(json!({ "device": device, "capabilities": data }));
-                    }
-                    println!("{}", serde_json::to_string_pretty(&out)?);
+                        let data = controller_ref
+                            .get_device_capabilities(&id)
+                            .await
+                            .ok()
+                            .flatten();
+                        json!({ "device": device, "capabilities": data })
+                    }))
+                    .await;
+                    println!("{}", serde_json::to_string_pretty(&results)?);
                 }
             }
             return Ok(());
         }
         match select_target(controller.devices(), args.device.as_deref()) {
-            Target::One(device) => print_info(&controller, &device, false).await,
+            Target::One(device) => {
+                let id = to_js_string(device.get("node_id"));
+                let res = controller.get_device_capabilities(&id).await;
+                print_info_result(&device, res, false);
+            }
             Target::All => {
                 if controller.devices().is_empty() {
                     println!("{}", yellow("No devices found."));
                 } else {
-                    for device in controller.devices().to_vec() {
-                        print_info(&controller, &device, true).await;
+                    let devices = controller.devices().to_vec();
+                    let controller_ref = &controller;
+                    let results = join_all(devices.into_iter().map(|device| async move {
+                        let id = to_js_string(device.get("node_id"));
+                        let res = controller_ref.get_device_capabilities(&id).await;
+                        (device, res)
+                    }))
+                    .await;
+                    for (device, res) in results {
+                        print_info_result(&device, res, true);
                     }
                 }
             }

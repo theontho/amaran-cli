@@ -53,6 +53,7 @@ class LightController extends LightControllerCommands {
   private pendingWaiters: Set<() => void> = new Set();
   private pendingQueue: PendingCommand[] = [];
   private onInitializedCallback?: () => void;
+  private initialized: boolean = false;
   private debug: boolean = false;
 
   constructor(wsUrl: string, clientId?: string, onInitialized?: () => void, debug = false) {
@@ -69,8 +70,13 @@ class LightController extends LightControllerCommands {
 
     this.ws.on('open', () => {
       this.log('Connected to WebSocket server');
+      const hasQueuedDeviceList = this.pendingQueue.some(
+        (cmd) => cmd.type === 'get_device_list' || cmd.type === 'get_fixture_list'
+      );
       this.flushPending();
-      this.onConnectionOpen();
+      if (!hasQueuedDeviceList) {
+        this.onConnectionOpen();
+      }
     });
 
     this.ws.on('message', (data) => this.handleMessage(data));
@@ -163,13 +169,17 @@ class LightController extends LightControllerCommands {
   private handleDeviceList(data: { data: Device[] }) {
     this.deviceList = data.data;
     this.log('Device List:', JSON.stringify(this.deviceList, null, 2));
-    this.getSceneList();
+    if (!this.initialized) {
+      this.initialized = true;
+      if (this.onInitializedCallback) {
+        this.onInitializedCallback();
+      }
+    }
   }
 
   private handleSceneList(data: { data: unknown[] }) {
     this.sceneList = data.data;
     this.log('Scene List:', JSON.stringify(this.sceneList, null, 2));
-    this.getNodeConfigs();
   }
 
   // biome-ignore lint/suspicious/noExplicitAny: Payload can be flat or nested from different server versions
@@ -194,22 +204,7 @@ class LightController extends LightControllerCommands {
 
       this.nodeConfigs.set(nodeId, config);
       this.log('Node Config:', JSON.stringify(config, null, 2));
-
-      if (this.nodeConfigs.size === this.deviceList.length) {
-        this.log('All node configurations have been gathered');
-        if (this.onInitializedCallback) {
-          this.onInitializedCallback();
-        }
-      }
     }
-  }
-
-  private getNodeConfigs() {
-    this.deviceList.forEach((device) => {
-      if (device.node_id) {
-        this.getNodeConfig(device.node_id);
-      }
-    });
   }
 
   // --- Utility & Infrastructure ---
