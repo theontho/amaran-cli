@@ -13,6 +13,15 @@ pub type Device = Map<String, Value>;
 pub type Data = Option<Value>;
 pub type CmdResult = Result<Data, String>;
 
+/// Result of attempting to open the daemon's `/events` SSE stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SseConnectError {
+    /// Endpoint returned 404/405 (older daemon without SSE support).
+    Unsupported(u16),
+    /// Transient transport, timeout, or HTTP error.
+    Transient(String),
+}
+
 pub const DEFAULT_BLE_URL: &str = "http://localhost:2708";
 const REQUEST_TIMEOUT_MS: u64 = 60_000;
 pub const UNSUPPORTED_MESSAGE: &str = "Command is not supported by the BLE backend";
@@ -438,6 +447,54 @@ impl BleHttp {
             return Err(error_or(&response, "BLE backend returned an error"));
         }
         Ok(response.get("result").cloned())
+    }
+
+    pub async fn open_events_stream(&self) -> Result<reqwest::Response, SseConnectError> {
+        let url = format!("{}/events", self.base_url);
+        let mut builder = self
+            .client
+            .get(&url)
+            .header("accept", "text/event-stream")
+            .header("cache-control", "no-cache");
+        if let Some(key) = self.api_key.as_deref().filter(|k| !k.is_empty()) {
+            builder = builder.header("authorization", format!("Bearer {key}"));
+        }
+        let response = tokio::time::timeout(Duration::from_secs(10), builder.send())
+            .await
+            .map_err(|_| {
+                SseConnectError::Transient(format!(
+                    "Timed out connecting to BLE SSE stream at {url}"
+                ))
+            })?
+            .map_err(|err| {
+                SseConnectError::Transient(format!(
+                    "Unable to connect to BLE SSE stream at {url}: {err}"
+                ))
+            })?;
+        let status = response.status();
+        if status.as_u16() == 404 || status.as_u16() == 405 {
+            return Err(SseConnectError::Unsupported(status.as_u16()));
+        }
+        if !status.is_success() {
+            return Err(SseConnectError::Transient(format!(
+                "BLE SSE stream HTTP {}",
+                status.as_u16()
+            )));
+        }
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !content_type
+            .to_ascii_lowercase()
+            .contains("text/event-stream")
+        {
+            return Err(SseConnectError::Transient(format!(
+                "BLE SSE stream unexpected content-type: {content_type}"
+            )));
+        }
+        Ok(response)
     }
 
     pub async fn post_light_action(&self, key: &str, action: &str, body: Value) -> CmdResult {

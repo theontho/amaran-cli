@@ -1,5 +1,45 @@
 import net from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
 import tls from 'node:tls';
+
+export interface SseEvent {
+  event: string;
+  data: string;
+}
+
+export class SseParser {
+  private buffer = '';
+  private eventName = 'message';
+  private dataLines: string[] = [];
+
+  feed(chunk: string): SseEvent[] {
+    this.buffer += chunk;
+    const events: SseEvent[] = [];
+    for (;;) {
+      const nl = this.buffer.indexOf('\n');
+      if (nl === -1) break;
+      let line = this.buffer.slice(0, nl);
+      this.buffer = this.buffer.slice(nl + 1);
+      if (line.endsWith('\r')) line = line.slice(0, -1);
+      if (line === '') {
+        if (this.dataLines.length > 0) {
+          events.push({ event: this.eventName, data: this.dataLines.join('\n') });
+        }
+        this.eventName = 'message';
+        this.dataLines = [];
+        continue;
+      }
+      if (line.startsWith(':')) continue;
+      const colon = line.indexOf(':');
+      const field = colon === -1 ? line : line.slice(0, colon);
+      let value = colon === -1 ? '' : line.slice(colon + 1);
+      if (value.startsWith(' ')) value = value.slice(1);
+      if (field === 'event') this.eventName = value || 'message';
+      else if (field === 'data') this.dataLines.push(value);
+    }
+    return events;
+  }
+}
 
 export interface BrokerEndpoint {
   host: string;
@@ -26,6 +66,9 @@ export interface MqttBridgeOptions {
   pollSeconds?: number;
   bleUrl?: string;
   bleApiKey?: string;
+  signal?: AbortSignal;
+  sseReconnectBaseMs?: number;
+  sseReconnectMaxMs?: number;
 }
 
 export interface PlannedDaemonCall {
@@ -296,6 +339,7 @@ export async function runMqttBridge(opts: MqttBridgeOptions): Promise<void> {
   };
 
   const health = (await fetchJson('/health')) as {
+    features?: { events?: boolean };
     lights?: Array<{
       key: string;
       name?: string;
@@ -303,6 +347,7 @@ export async function runMqttBridge(opts: MqttBridgeOptions): Promise<void> {
       capabilities?: { cct_min?: number; cct_max?: number; hsi_support?: boolean };
     }>;
   };
+  const supportsEvents = health.features?.events !== false;
   const lights: BridgeLight[] = (health.lights ?? []).map((light) => ({
     key: light.key,
     name: light.name ?? light.key,
@@ -326,6 +371,10 @@ export async function runMqttBridge(opts: MqttBridgeOptions): Promise<void> {
       resolve();
     });
   });
+  let stopped = false;
+  socket.on('error', (error: Error) => {
+    if (!stopped) console.error(`MQTT broker socket error: ${error.message}`);
+  });
 
   socket.write(
     encodeConnectPacket({
@@ -341,6 +390,9 @@ export async function runMqttBridge(opts: MqttBridgeOptions): Promise<void> {
   let nextPacketId = 1;
   let rxBuf: Buffer = Buffer.alloc(0);
   const lastPublished = new Map<string, string>();
+  let hasSyncedOnce = false;
+  let sseStarted = false;
+  const sseAbort = new AbortController();
 
   const publishDiscoveryAndSubscribe = () => {
     socket.write(encodePublishPacket(availabilityTopic, 'online', true));
@@ -351,19 +403,180 @@ export async function runMqttBridge(opts: MqttBridgeOptions): Promise<void> {
     }
   };
 
-  const syncStates = async () => {
-    try {
-      const status = (await fetchJson('/dashboard/status')) as { lighting?: Record<string, Record<string, unknown>> };
-      for (const [key, state] of Object.entries(status.lighting ?? {})) {
-        if (!byKey.has(key)) continue;
-        const payload = JSON.stringify(buildStatePayload(state));
-        if (lastPublished.get(key) !== payload) {
-          socket.write(encodePublishPacket(`${prefix}/${key}/state`, payload, true));
-          lastPublished.set(key, payload);
-        }
+  const publishLighting = (lighting: Record<string, Record<string, unknown>> | undefined) => {
+    if (!lighting || stopped || socket.destroyed) return;
+    hasSyncedOnce = true;
+    for (const [key, state] of Object.entries(lighting)) {
+      if (!byKey.has(key)) continue;
+      const payload = JSON.stringify(buildStatePayload(state));
+      if (lastPublished.get(key) !== payload) {
+        socket.write(encodePublishPacket(`${prefix}/${key}/state`, payload, true));
+        lastPublished.set(key, payload);
       }
-    } catch (error) {
-      console.error(`MQTT state poll failed: ${(error as Error).message}`);
+    }
+  };
+
+  let syncInFlight: Promise<void> | undefined;
+  let syncPending = false;
+  const syncStates = (): Promise<void> => {
+    if (stopped || socket.destroyed) return Promise.resolve();
+    if (syncInFlight) {
+      syncPending = true;
+      return syncInFlight;
+    }
+    const run = (async () => {
+      do {
+        syncPending = false;
+        try {
+          const status = (await fetchJson('/dashboard/status')) as {
+            lighting?: Record<string, Record<string, unknown>>;
+          };
+          publishLighting(status.lighting);
+        } catch (error) {
+          if (!stopped) console.error(`MQTT state poll failed: ${(error as Error).message}`);
+        }
+      } while (syncPending && !stopped && !socket.destroyed);
+    })().finally(() => {
+      syncInFlight = undefined;
+    });
+    syncInFlight = run;
+    return run;
+  };
+
+  const pollIntervalMs = Math.max(2, opts.pollSeconds ?? 10) * 1000;
+  let fallbackPollTimer: ReturnType<typeof setInterval> | undefined;
+  const startFallbackPoll = () => {
+    if (stopped || fallbackPollTimer) return;
+    fallbackPollTimer = setInterval(() => {
+      void syncStates();
+    }, pollIntervalMs);
+  };
+  const stopFallbackPoll = () => {
+    if (!fallbackPollTimer) return;
+    clearInterval(fallbackPollTimer);
+    fallbackPollTimer = undefined;
+  };
+
+  const baseBackoffMs = Math.max(10, opts.sseReconnectBaseMs ?? 500);
+  const maxBackoffMs = Math.max(baseBackoffMs, opts.sseReconnectMaxMs ?? 5000);
+  const sseHeaders: Record<string, string> = {
+    accept: 'text/event-stream',
+    'cache-control': 'no-cache',
+  };
+  if (opts.bleApiKey) sseHeaders.authorization = `Bearer ${opts.bleApiKey}`;
+
+  const handleSseEvent = (ev: SseEvent, onStatusReceived: () => void) => {
+    if (ev.event === 'status' || ev.event === 'message') {
+      try {
+        const parsed = JSON.parse(ev.data) as {
+          lighting?: Record<string, Record<string, unknown>>;
+          result?: { lighting?: Record<string, Record<string, unknown>> };
+        };
+        const lighting = parsed.lighting ?? parsed.result?.lighting;
+        if (lighting && typeof lighting === 'object') {
+          onStatusReceived();
+          publishLighting(lighting);
+        }
+      } catch {
+        // Ignore malformed SSE status payload.
+      }
+      return;
+    }
+    if (ev.event === 'changed') {
+      try {
+        const parsed = JSON.parse(ev.data) as { topic?: string };
+        if (!parsed.topic || parsed.topic === 'status') void syncStates();
+      } catch {
+        void syncStates();
+      }
+    }
+  };
+
+  const runSseLoop = async () => {
+    if (!supportsEvents) {
+      startFallbackPoll();
+      void syncStates();
+      return;
+    }
+    let backoffMs = baseBackoffMs;
+    while (!stopped && !sseAbort.signal.aborted && !socket.destroyed) {
+      const attemptAbort = new AbortController();
+      const onStop = () => attemptAbort.abort(new Error('MQTT bridge stopped'));
+      sseAbort.signal.addEventListener('abort', onStop, { once: true });
+      const connectTimer = setTimeout(() => {
+        attemptAbort.abort(new Error('SSE connect timed out'));
+      }, 10_000);
+      let reconcileTimer: ReturnType<typeof setTimeout> | undefined;
+      let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+      try {
+        const res = await fetch(`${bleUrl}/events`, {
+          headers: sseHeaders,
+          signal: attemptAbort.signal,
+        });
+        clearTimeout(connectTimer);
+        if (res.status === 404 || res.status === 405) {
+          void res.body?.cancel().catch(() => undefined);
+          startFallbackPoll();
+          if (!hasSyncedOnce) void syncStates();
+          return;
+        }
+        const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (!res.ok || !res.body || !contentType.includes('text/event-stream')) {
+          void res.body?.cancel().catch(() => undefined);
+          throw new Error(`Unexpected SSE response (${res.status} ${contentType || 'no content-type'})`);
+        }
+        stopFallbackPoll();
+        backoffMs = baseBackoffMs;
+        let receivedInitialStatus = false;
+        const clearReconcile = () => {
+          receivedInitialStatus = true;
+          if (reconcileTimer) {
+            clearTimeout(reconcileTimer);
+            reconcileTimer = undefined;
+          }
+        };
+        // If daemon has no cached status yet (sends only `: connected`), reconcile once immediately.
+        reconcileTimer = setTimeout(() => {
+          reconcileTimer = undefined;
+          if (!receivedInitialStatus && !stopped && !socket.destroyed) void syncStates();
+        }, 150);
+
+        const parser = new SseParser();
+        const decoder = new TextDecoder();
+        reader = res.body.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.length > 0) {
+            const text = decoder.decode(value, { stream: true });
+            for (const ev of parser.feed(text)) handleSseEvent(ev, clearReconcile);
+          }
+        }
+        const tail = decoder.decode();
+        if (tail) {
+          for (const ev of parser.feed(tail)) handleSseEvent(ev, clearReconcile);
+        }
+      } catch (error) {
+        clearTimeout(connectTimer);
+        if (!stopped && !sseAbort.signal.aborted) {
+          console.error(`MQTT SSE stream disconnected: ${(error as Error).message}`);
+        }
+      } finally {
+        clearTimeout(connectTimer);
+        if (reconcileTimer) clearTimeout(reconcileTimer);
+        sseAbort.signal.removeEventListener('abort', onStop);
+        if (reader) void reader.cancel().catch(() => undefined);
+      }
+
+      if (stopped || sseAbort.signal.aborted || socket.destroyed) break;
+      startFallbackPoll();
+      if (!hasSyncedOnce) void syncStates();
+      try {
+        await delay(backoffMs, undefined, { signal: sseAbort.signal });
+      } catch {
+        break;
+      }
+      backoffMs = Math.min(maxBackoffMs, backoffMs * 2);
     }
   };
 
@@ -383,7 +596,10 @@ export async function runMqttBridge(opts: MqttBridgeOptions): Promise<void> {
         console.log(
           `MQTT bridge connected to ${endpoint.host}:${endpoint.port} for ${lights.length} fixture(s) (prefix: ${prefix}, discovery: ${discoveryPrefix})`
         );
-        void syncStates();
+        if (!sseStarted) {
+          sseStarted = true;
+          void runSseLoop();
+        }
       } else if (pkt.type === 3) {
         // PUBLISH
         const { topic, payload } = parsePublishBody(pkt.flags, pkt.body);
@@ -399,8 +615,10 @@ export async function runMqttBridge(opts: MqttBridgeOptions): Promise<void> {
               body: JSON.stringify(cmd.body),
             })) as Record<string, unknown>;
             const nextState = JSON.stringify(buildStatePayload(verified));
-            socket.write(encodePublishPacket(`${prefix}/${key}/state`, nextState, true));
-            lastPublished.set(key, nextState);
+            if (!stopped && !socket.destroyed) {
+              socket.write(encodePublishPacket(`${prefix}/${key}/state`, nextState, true));
+              lastPublished.set(key, nextState);
+            }
           } catch (error) {
             console.error(`MQTT command failed for ${key}: ${(error as Error).message}`);
           }
@@ -412,17 +630,22 @@ export async function runMqttBridge(opts: MqttBridgeOptions): Promise<void> {
   const pingTimer = setInterval(() => {
     if (!socket.destroyed) socket.write(Buffer.from([0xc0, 0x00]));
   }, 20_000);
-  const pollTimer = setInterval(
-    () => {
-      void syncStates();
-    },
-    Math.max(2, opts.pollSeconds ?? 10) * 1000
-  );
 
   await new Promise<void>((resolve) => {
-    const stop = () => {
+    let resolved = false;
+    const cleanup = () => {
+      stopped = true;
+      sseAbort.abort();
       clearInterval(pingTimer);
-      clearInterval(pollTimer);
+      stopFallbackPoll();
+      process.removeListener('SIGINT', stop);
+      process.removeListener('SIGTERM', stop);
+      opts.signal?.removeEventListener('abort', stop);
+    };
+    const stop = () => {
+      if (resolved) return;
+      resolved = true;
+      cleanup();
       if (!socket.destroyed) {
         socket.write(encodePublishPacket(availabilityTopic, 'offline', true));
         socket.write(Buffer.from([0xe0, 0x00]));
@@ -430,14 +653,21 @@ export async function runMqttBridge(opts: MqttBridgeOptions): Promise<void> {
       }
       resolve();
     };
+    const onClose = () => {
+      if (resolved) return;
+      resolved = true;
+      cleanup();
+      resolve();
+    };
     process.once('SIGINT', stop);
     process.once('SIGTERM', stop);
-    socket.once('close', () => {
-      clearInterval(pingTimer);
-      clearInterval(pollTimer);
-      process.removeListener('SIGINT', stop);
-      process.removeListener('SIGTERM', stop);
-      resolve();
-    });
+    if (opts.signal) {
+      if (opts.signal.aborted) {
+        stop();
+        return;
+      }
+      opts.signal.addEventListener('abort', stop, { once: true });
+    }
+    socket.once('close', onClose);
   });
 }
