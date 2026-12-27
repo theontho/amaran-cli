@@ -836,3 +836,51 @@ fn scales_with_many_fixtures_duplicate_names_and_model_dedup() {
         .collect();
     assert_eq!(unique_names.len(), presets.len());
 }
+
+#[test]
+fn desktop_db_skips_non_effect_preset_blobs_and_applies_read_only_tuning() {
+    let cfg = config(&["back"]);
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("desktop-blobs.db");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let huge = format!(r#"{{"thumb":"{}"}}"#, "X".repeat(65_536));
+    conn.execute_batch(SCHEMA_SQL).unwrap();
+    conn.execute(
+        "INSERT INTO mesh VALUES (?1, ?2)",
+        rusqlite::params![cfg.net_key, cfg.app_key],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO fixtures VALUES ('aa01', ?1, '400J5', 10, ?2)",
+        rusqlite::params![cfg.lights[0].mac, "a".repeat(32)],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO presets VALUES ('ee01', 2, 4, 'Flash', '{\"sleep\":false,\"intensity\":50,\"frequency\":5,\"cct\":3200,\"gm\":100}', 1000)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO presets VALUES ('ee02', 1, 1, 'LargeColorBlob', ?1, 1001)",
+        rusqlite::params![huge],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO presets VALUES ('ee03', 3, 1, 'InvalidJsonNonEffect', 'not-json', 1002)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let report = plan_desktop_import(&db_path, &cfg, Some("Desktop")).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.plan.entries.len(), 1);
+    assert_eq!(report.plan.entries[0].entry.name, "Desktop: Flash");
+    assert!(report.warnings.iter().any(|w| w.contains("LargeColorBlob")));
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("InvalidJsonNonEffect"))
+    );
+}

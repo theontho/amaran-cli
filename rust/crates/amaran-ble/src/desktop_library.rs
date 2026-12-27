@@ -931,7 +931,7 @@ fn read_tables_from_db(db: &DesktopDb) -> Result<DesktopTables> {
         },
     )?;
     let presets = db.query_map(
-        "SELECT id, category, type, name, data, update_time FROM presets",
+        "SELECT id, category, type, name, CASE WHEN category = 2 THEN data ELSE '' END AS data, update_time FROM presets",
         |i, row| {
             let name = sql_string(row, 3, "presets", i, "name")?.trim().to_owned();
             if name.is_empty() {
@@ -1077,7 +1077,7 @@ pub fn plan_desktop_import_with(
     let presets = rows(
         &read,
         "presets",
-        "id, category, type, name, data, update_time",
+        "id, category, type, name, CASE WHEN category = 2 THEN data ELSE '' END AS data, update_time",
         |path, row| {
             let name = string(path, row, "name")?.trim().to_owned();
             if name.is_empty() {

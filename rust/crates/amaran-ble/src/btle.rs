@@ -8,7 +8,8 @@
 //! `ServiceDataAdvertisement` and `RssiUpdate` events are used. Peripheral
 //! handles are kept only for proxies seen in the latest scan.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -34,6 +35,93 @@ use crate::error::{BleError, Result};
 
 /// Most proxies remembered from one scan (a mesh rarely has more than a few).
 const SCAN_PEERS: usize = 64;
+/// Bound on foreign device IDs cached per scan to avoid unbounded growth in dense RF environments.
+const MAX_REJECTED: usize = 4096;
+
+/// Outcome of routing a live `CentralEvent::RssiUpdate` through [`ScanEventFilter`].
+#[derive(Debug, PartialEq, Eq)]
+enum RssiAction {
+    /// Device was already checked and does not advertise the target service UUID.
+    Skip,
+    /// Device is an already-matched proxy; emit its cached advertisement with updated RSSI.
+    EmitCached(Advertisement),
+    /// Device has not been inspected in this scan yet; query `peripheral()` and `properties()`.
+    QueryProperties,
+}
+
+/// Outcome of routing a `CentralEvent::ServiceDataAdvertisement` carrying the target UUID.
+#[derive(Debug, PartialEq, Eq)]
+enum ServiceDataAction {
+    /// Device is already in `matched`; emit its cached advertisement with refreshed service data.
+    EmitCached(Advertisement),
+    /// Device is new (or was previously rejected); fetch its peripheral handle and properties.
+    QueryProperties,
+}
+
+/// Per-scan event cache and foreign-device rejection filter.
+///
+/// Prevents BlueZ D-Bus `GetAll` storms and CoreBluetooth property clones on
+/// repeated `RssiUpdate` ticks from foreign BLE devices and already-known proxies.
+struct ScanEventFilter<Id> {
+    rejected: HashSet<Id>,
+    matched: HashMap<Id, Advertisement>,
+    max_peers: usize,
+}
+
+impl<Id: Eq + Hash + Clone> ScanEventFilter<Id> {
+    fn new(max_peers: usize) -> Self {
+        Self {
+            rejected: HashSet::new(),
+            matched: HashMap::new(),
+            max_peers,
+        }
+    }
+
+    fn on_rssi_update(&mut self, id: &Id, rssi: i16) -> RssiAction {
+        if self.rejected.contains(id) {
+            return RssiAction::Skip;
+        }
+        if let Some(cached) = self.matched.get_mut(id) {
+            cached.rssi = Some(rssi);
+            return RssiAction::EmitCached(cached.clone());
+        }
+        RssiAction::QueryProperties
+    }
+
+    fn on_service_data(&mut self, id: &Id, updates: &[(u16, Vec<u8>)]) -> ServiceDataAction {
+        // A matching service-data advertisement always overrides any prior rejection.
+        self.rejected.remove(id);
+        if let Some(cached) = self.matched.get_mut(id) {
+            for (short, data) in updates {
+                if let Some((_, existing)) =
+                    cached.service_data.iter_mut().find(|(u, _)| u == short)
+                {
+                    existing.clone_from(data);
+                } else {
+                    cached.service_data.push((*short, data.clone()));
+                }
+            }
+            return ServiceDataAction::EmitCached(cached.clone());
+        }
+        ServiceDataAction::QueryProperties
+    }
+
+    fn record_rejected(&mut self, id: Id) {
+        if self.rejected.len() < MAX_REJECTED {
+            self.rejected.insert(id);
+        }
+    }
+
+    fn record_matched(&mut self, id: Id, adv: Advertisement) -> bool {
+        if self.matched.len() < self.max_peers || self.matched.contains_key(&id) {
+            self.rejected.remove(&id);
+            self.matched.insert(id, adv);
+            true
+        } else {
+            false
+        }
+    }
+}
 
 fn ble(error: btleplug::Error) -> BleError {
     if matches!(error, btleplug::Error::PermissionDenied) && cfg!(target_os = "macos") {
@@ -48,6 +136,15 @@ fn ble(error: btleplug::Error) -> BleError {
 struct ScanState {
     generation: u64,
     peers: HashMap<String, Peripheral>,
+    task: Option<tokio::task::AbortHandle>,
+}
+
+impl ScanState {
+    fn abort_task(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
 }
 
 type AdapterInit = Shared<BoxFuture<'static, Result<Adapter>>>;
@@ -59,6 +156,14 @@ pub struct BtleplugAdapter {
     init: Arc<Mutex<Option<AdapterInit>>>,
     scan: Arc<Mutex<ScanState>>,
     scans: AtomicU64,
+}
+
+impl Drop for BtleplugAdapter {
+    fn drop(&mut self) {
+        if let Ok(mut scan) = self.scan.lock() {
+            scan.abort_task();
+        }
+    }
 }
 
 impl BtleplugAdapter {
@@ -171,6 +276,7 @@ impl BleAdapter for BtleplugAdapter {
         let generation = self.scans.fetch_add(1, Ordering::SeqCst) + 1;
         {
             let mut scan = self.scan.lock().unwrap();
+            scan.abort_task();
             scan.generation = generation;
             scan.peers.clear();
         }
@@ -184,18 +290,43 @@ impl BleAdapter for BtleplugAdapter {
             .map_err(ble)?;
         let (tx, rx) = mpsc::unbounded_channel();
         let scan = self.scan.clone();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
+            let mut filter = ScanEventFilter::<PeripheralId>::new(SCAN_PEERS);
             while let Some(event) = events.next().await {
                 if scan.lock().unwrap().generation != generation || tx.is_closed() {
                     break;
                 }
-                let id: PeripheralId = match &event {
+                let (id, rssi_override): (PeripheralId, Option<i16>) = match &event {
                     CentralEvent::ServiceDataAdvertisement { id, service_data }
                         if service_data.contains_key(&uuid) =>
                     {
-                        id.clone()
+                        let updates: Vec<(u16, Vec<u8>)> = service_data
+                            .iter()
+                            .filter_map(|(u, data)| {
+                                u.to_ble_u16().map(|short| (short, data.clone()))
+                            })
+                            .collect();
+                        match filter.on_service_data(id, &updates) {
+                            ServiceDataAction::EmitCached(adv) => {
+                                if tx.send(adv).is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            ServiceDataAction::QueryProperties => (id.clone(), None),
+                        }
                     }
-                    CentralEvent::RssiUpdate { id, .. } => id.clone(),
+                    CentralEvent::RssiUpdate { id, rssi } => match filter.on_rssi_update(id, *rssi)
+                    {
+                        RssiAction::Skip => continue,
+                        RssiAction::EmitCached(adv) => {
+                            if tx.send(adv).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        RssiAction::QueryProperties => (id.clone(), Some(*rssi)),
+                    },
                     _ => continue,
                 };
                 let Ok(peripheral) = adapter.peripheral(&id).await else {
@@ -205,30 +336,51 @@ impl BleAdapter for BtleplugAdapter {
                     continue;
                 };
                 if !properties.service_data.contains_key(&uuid) {
+                    filter.record_rejected(id);
                     continue;
                 }
                 let key = id.to_string();
+                let mut adv = advertisement(key.clone(), &properties);
+                if let Some(rssi) = rssi_override {
+                    adv.rssi = Some(rssi);
+                }
                 {
                     let mut scan = scan.lock().unwrap();
                     if scan.generation != generation {
                         break;
                     }
                     if scan.peers.len() < SCAN_PEERS || scan.peers.contains_key(&key) {
-                        scan.peers.insert(key.clone(), peripheral);
+                        scan.peers.insert(key, peripheral);
                     } else {
                         continue;
                     }
                 }
-                if tx.send(advertisement(key, &properties)).is_err() {
+                if !filter.record_matched(id, adv.clone()) {
+                    continue;
+                }
+                if tx.send(adv).is_err() {
                     break;
                 }
             }
         });
+        let abort_handle = handle.abort_handle();
+        {
+            let mut scan = self.scan.lock().unwrap();
+            if scan.generation == generation {
+                scan.task = Some(abort_handle);
+            } else {
+                abort_handle.abort();
+            }
+        }
         Ok(rx)
     }
 
     async fn stop_scan(&self) -> Result<()> {
-        self.scan.lock().unwrap().generation = self.scans.fetch_add(1, Ordering::SeqCst) + 1;
+        {
+            let mut scan = self.scan.lock().unwrap();
+            scan.generation = self.scans.fetch_add(1, Ordering::SeqCst) + 1;
+            scan.abort_task();
+        }
         match self.adapter.get() {
             Some(adapter) => adapter.stop_scan().await.map_err(ble),
             None => Ok(()),
@@ -461,5 +613,86 @@ impl BlePeripheral for BtlePeripheral {
     async fn disconnected(&self) {
         let mut closed = self.closed.subscribe();
         let _ = closed.wait_for(|closed| *closed).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_event_filter_eliminates_noisy_rf_rssi_lookup_storm_and_updates_cached_proxies() {
+        let mut filter = ScanEventFilter::<u32>::new(SCAN_PEERS);
+        let mut property_lookups = 0usize;
+        let mut baseline_lookups = 0usize;
+
+        // 500 foreign devices × 20 RSSI updates = 10,000 events (20,000 D-Bus calls baseline -> 1,000).
+        for tick in 0..20i16 {
+            for dev in 0..500u32 {
+                baseline_lookups += 2; // peripheral() + properties()
+                match filter.on_rssi_update(&dev, -80 - (tick % 10)) {
+                    RssiAction::Skip => {}
+                    RssiAction::QueryProperties => {
+                        property_lookups += 2;
+                        filter.record_rejected(dev);
+                    }
+                    RssiAction::EmitCached(_) => panic!("foreign device should never be cached"),
+                }
+            }
+        }
+        assert_eq!(baseline_lookups, 20_000);
+        assert_eq!(property_lookups, 1_000);
+        assert_eq!(baseline_lookups / property_lookups, 20);
+
+        // A previously rejected device advertising the target service UUID overrides `rejected`.
+        let late_proxy = 42u32;
+        assert_eq!(filter.on_rssi_update(&late_proxy, -65), RssiAction::Skip);
+        assert_eq!(
+            filter.on_service_data(&late_proxy, &[(MESH_PROXY_SERVICE, vec![0x00, 0x01])]),
+            ServiceDataAction::QueryProperties
+        );
+        let adv = Advertisement {
+            id: "proxy-42".into(),
+            rssi: Some(-65),
+            local_name: Some("amaran".into()),
+            service_data: vec![(MESH_PROXY_SERVICE, vec![0x00, 0x01])],
+        };
+        assert!(filter.record_matched(late_proxy, adv));
+
+        // Subsequent RssiUpdates on the matched proxy update cached RSSI with 0 property queries.
+        for tick in 0..20i16 {
+            let expected_rssi = -60 + tick;
+            match filter.on_rssi_update(&late_proxy, expected_rssi) {
+                RssiAction::EmitCached(emitted) => {
+                    assert_eq!(emitted.id, "proxy-42");
+                    assert_eq!(emitted.rssi, Some(expected_rssi));
+                }
+                other => panic!("expected EmitCached for known proxy, got {other:?}"),
+            }
+        }
+
+        // Subsequent ServiceDataAdvertisement refreshes service_data with 0 property queries.
+        match filter.on_service_data(&late_proxy, &[(MESH_PROXY_SERVICE, vec![0x01, 0xaa, 0xbb])]) {
+            ServiceDataAction::EmitCached(emitted) => {
+                assert_eq!(
+                    emitted.service(MESH_PROXY_SERVICE),
+                    Some([0x01u8, 0xaa, 0xbb].as_slice())
+                );
+            }
+            other => panic!("expected EmitCached on service data refresh, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_state_aborts_spawned_scan_task_cleanly_on_stop_or_restart() {
+        let mut state = ScanState::default();
+        let handle = tokio::spawn(std::future::pending::<()>());
+        state.task = Some(handle.abort_handle());
+        assert!(!handle.is_finished());
+
+        state.abort_task();
+        let err = handle.await.unwrap_err();
+        assert!(err.is_cancelled());
+        assert!(state.task.is_none());
     }
 }

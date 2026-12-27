@@ -38,12 +38,16 @@ impl DesktopDb {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(|error| BleError::msg(format!("Unable to open Desktop database: {error}")))?;
-        conn.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;")
-            .map_err(|error| {
-                BleError::msg(format!(
-                    "Unable to configure SQLite read-only mode: {error}"
-                ))
-            })?;
+        conn.execute_batch(
+            "PRAGMA query_only = ON; PRAGMA trusted_schema = OFF; PRAGMA cache_size = -64000; PRAGMA temp_store = MEMORY;",
+        )
+        .map_err(|error| {
+            BleError::msg(format!(
+                "Unable to configure SQLite read-only mode: {error}"
+            ))
+        })?;
+        // Best-effort read-only mmap optimization (no-op or ignored if unsupported by VFS/platform).
+        let _ = conn.execute_batch("PRAGMA mmap_size = 268435456;");
         Ok(Self { conn })
     }
 
