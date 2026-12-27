@@ -302,11 +302,12 @@ async function createController(
     return BleHttpController.connect(url, config?.bleApiKey);
   }
 
-  const [{ default: LightControllerClass }, { discoverLocalWebSocket }, { handleAutostart }] = await Promise.all([
-    import('./deviceControl/lightControl.js'),
-    import('./deviceControl/discovery.js'),
-    import('./deviceControl/autostart.js'),
-  ]);
+  const [{ default: LightControllerClass }, { discoverLocalWebSocket }, { handleAutostart, waitForDesktopWebSocket }] =
+    await Promise.all([
+      import('./deviceControl/lightControl.js'),
+      import('./deviceControl/discovery.js'),
+      import('./deviceControl/autostart.js'),
+    ]);
 
   let url = wsUrl || config?.wsUrl;
   const id = clientId || config?.clientId || 'amaran-cli';
@@ -406,16 +407,14 @@ async function createController(
     // Attempt to start the Amaran desktop app
     const autostartSuccess = await handleAutostart(debugMode);
 
-    if (autostartSuccess) {
-      // Give the app a moment to fully start up and begin listening
-      if (debugMode) {
-        console.log(chalk.blue('Waiting for app to initialize...'));
-      }
-      await new Promise((resolve) => setTimeout(resolve, 3000));
+    if (autostartSuccess && debugMode) {
+      console.log(chalk.blue('Waiting for app to initialize...'));
     }
 
-    // Try discovery again (in case the app started on a different port)
-    const found = await discoverLocalWebSocket('127.0.0.1', debugMode);
+    // Poll for discovery with bounded backoff if autostart ran (or try once otherwise)
+    const found = autostartSuccess
+      ? await waitForDesktopWebSocket(() => discoverLocalWebSocket('127.0.0.1', debugMode), { maxWaitMs: 5000 })
+      : await discoverLocalWebSocket('127.0.0.1', debugMode);
     if (found) {
       if (debugMode) {
         console.log(chalk.green(`✓ Discovered fallback WebSocket at ${found.url}`));

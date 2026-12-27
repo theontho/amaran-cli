@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use amaran_circadian::js::{number_to_string as num, parse_float, parse_int, round};
-use amaran_circadian::schedule::simulation_range;
 use amaran_circadian::text_schedule::format_local_time;
 use amaran_circadian::{
     CloudCoverInput, MakeScheduleOptions, Schedule, TextScheduleOptions, format_location,
@@ -263,31 +262,17 @@ struct SimulateArgs {
 
 async fn simulate(args: SimulateArgs) -> Result<()> {
     let duration = parse_int(&args.duration);
+    let total_updates = ((duration * 1000.0) / UPDATE_INTERVAL_MS as f64).floor();
     let limit = max_lux_limit(args.max_lux.as_deref());
 
-    // The day's bounds come from a first schedule for today (nightEnd to night) ...
-    let base = build(&MakeScheduleOptions {
-        lat: args.lat.clone(),
-        lon: args.lon.clone(),
-        curves: Some(args.curve.clone()),
-        cloud_cover: args.cloud_cover.as_deref().map(CloudCoverInput::from),
-        precipitation: args.precipitation.clone(),
-        max_lux_limit: limit,
-        ..Default::default()
-    })
-    .await;
-    let (start, end, interval_minutes) =
-        simulation_range(&base.times, duration, UPDATE_INTERVAL_MS as f64)
-            .unwrap_or_else(|error| exit_with(&error.to_string()));
-    // ... then a smooth one across them. Like the TypeScript, this one has no weather.
     let schedule = build(&MakeScheduleOptions {
         lat: args.lat.clone(),
         lon: args.lon.clone(),
         curves: Some(args.curve.clone()),
-        start_time: Some(start),
-        end_time: Some(end),
-        interval_minutes: Some(interval_minutes),
+        simulation_steps: Some(total_updates),
         include_special_times: Some(false),
+        cloud_cover: args.cloud_cover.as_deref().map(CloudCoverInput::from),
+        precipitation: args.precipitation.clone(),
         max_lux_limit: limit,
         ..Default::default()
     })

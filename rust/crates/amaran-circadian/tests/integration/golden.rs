@@ -471,6 +471,7 @@ fn schedule_options(v: &Value) -> MakeScheduleOptions {
         buffer_minutes: v["bufferMinutes"].as_f64(),
         start_time: v["startTime"].as_str().map(|s| s.parse().unwrap()),
         end_time: v["endTime"].as_str().map(|s| s.parse().unwrap()),
+        simulation_steps: None,
         cloud_cover: v["cloudCover"].as_str().map(CloudCoverInput::from),
         precipitation: v["precipitation"].as_str().map(str::to_string),
         max_lux_limit: v["maxLuxLimit"].as_f64(),

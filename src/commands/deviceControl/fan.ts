@@ -88,18 +88,32 @@ async function fanAction(
       throw new Error('Extended fan modes require --backend ble for capability and safety checks');
     const lights = device ? [device] : getLightDevices(controller.getDevices());
     if (!lights.length) throw new Error('No lights available for fan control');
-    for (const light of lights) {
-      const key = light.node_id;
-      if (!key) throw new Error('Fan target has no node ID');
-      if (desired !== undefined) {
-        await commandCallbackResult((callback) => controller.setFanMode(key, FAN_MODES[desired], callback));
-        console.log(chalk.green(`Fan mode set to ${FAN_MODES[desired]} (${desired}) on ${light.device_name}`));
-      } else {
-        const mode = await commandCallbackResult((callback) => controller.getFanMode(key, callback));
-        const speed = await commandCallbackResult((callback) => controller.getFanSpeed(key, callback));
+    if (desired === undefined) {
+      const targets = lights.map((light) => {
+        const key = light.node_id;
+        if (!key) throw new Error('Fan target has no node ID');
+        return { light, key };
+      });
+      const results = await Promise.all(
+        targets.map(async ({ light, key }) => {
+          const [mode, speed] = await Promise.all([
+            commandCallbackResult((callback) => controller.getFanMode(key, callback)),
+            commandCallbackResult((callback) => controller.getFanSpeed(key, callback)),
+          ]);
+          return { light, mode, speed };
+        })
+      );
+      for (const { light, mode, speed } of results) {
         console.log(chalk.blue(`Fan Information for ${light.device_name}:`));
         console.log(`  Mode: ${mode}\n  Reported RPM: ${speed}`);
       }
+      return;
+    }
+    for (const light of lights) {
+      const key = light.node_id;
+      if (!key) throw new Error('Fan target has no node ID');
+      await commandCallbackResult((callback) => controller.setFanMode(key, FAN_MODES[desired], callback));
+      console.log(chalk.green(`Fan mode set to ${FAN_MODES[desired]} (${desired}) on ${light.device_name}`));
     }
   };
   await runDeviceAction(

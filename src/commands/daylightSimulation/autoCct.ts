@@ -287,14 +287,17 @@ function handleAutoCct(deps: CommandDeps) {
       });
     };
 
-    for (const device of lightDevices) {
-      const nodeId = device.node_id as string;
-      if (device.backend === 'ble') {
-        activeDevices.push(device);
-        continue;
-      }
-      const sleep = await getSleepStatus(nodeId);
-      if (sleep === false) {
+    const sleepChecks = await Promise.all(
+      lightDevices.map(async (device) => {
+        if (device.backend === 'ble') {
+          return { device, active: true };
+        }
+        const sleep = await getSleepStatus(device.node_id as string);
+        return { device, active: sleep === false };
+      })
+    );
+    for (const { device, active } of sleepChecks) {
+      if (active) {
         activeDevices.push(device);
       } else {
         offDevices.push(device);

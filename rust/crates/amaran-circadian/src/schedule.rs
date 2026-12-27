@@ -59,6 +59,8 @@ pub struct MakeScheduleOptions {
     pub buffer_minutes: Option<f64>,
     pub start_time: Option<Timestamp>,
     pub end_time: Option<Timestamp>,
+    /// Compress the day (`nightEnd`..`night`) into this many uniform steps in a single pass.
+    pub simulation_steps: Option<f64>,
     pub cloud_cover: Option<CloudCoverInput>,
     /// Unknown values behave like `"none"`.
     pub precipitation: Option<String>,
@@ -211,33 +213,54 @@ pub async fn make_schedule<D: CurrentCctDeps>(
         set_special(t, "nadir");
     }
 
-    let (gen_start, gen_end) = match (options.start_time, options.end_time) {
-        (Some(s), Some(e)) => (s.as_millisecond() as f64, e.as_millisecond() as f64),
-        (start, end) => {
-            let range: Vec<i64> = special
-                .iter()
-                .filter(|(_, k)| *k != "nadir")
-                .map(|(t, _)| *t)
-                .collect();
-            let (Some(min), Some(max)) = (range.iter().min(), range.iter().max()) else {
-                return Err(DaylightError::Other(
-                    "Could not calculate special times for range".into(),
-                ));
-            };
-            let buffer_ms = options.buffer_minutes.unwrap_or(30.0) * 60.0 * 1000.0;
-            (
-                start
-                    .map(|s| s.as_millisecond() as f64)
-                    .unwrap_or(*min as f64 - buffer_ms),
-                end.map(|e| e.as_millisecond() as f64)
-                    .unwrap_or(*max as f64 + buffer_ms),
-            )
+    let (gen_start, gen_end, interval_ms) = if let Some(steps) = options.simulation_steps {
+        if !steps.is_finite() || steps <= 0.0 {
+            return Err(DaylightError::Invalid(
+                "Simulation steps must be a positive finite number".into(),
+            ));
         }
+        let (Some(night_end), Some(night)) = (times.night_end, times.night) else {
+            return Err(DaylightError::Other(
+                "Night times unavailable for this location/date".into(),
+            ));
+        };
+        let day_ms = (night.as_millisecond() - night_end.as_millisecond()) as f64;
+        (
+            night_end.as_millisecond() as f64,
+            night.as_millisecond() as f64,
+            day_ms / steps,
+        )
+    } else {
+        let (gen_start, gen_end) = match (options.start_time, options.end_time) {
+            (Some(s), Some(e)) => (s.as_millisecond() as f64, e.as_millisecond() as f64),
+            (start, end) => {
+                let range: Vec<i64> = special
+                    .iter()
+                    .filter(|(_, k)| *k != "nadir")
+                    .map(|(t, _)| *t)
+                    .collect();
+                let (Some(min), Some(max)) = (range.iter().min(), range.iter().max()) else {
+                    return Err(DaylightError::Other(
+                        "Could not calculate special times for range".into(),
+                    ));
+                };
+                let buffer_ms = options.buffer_minutes.unwrap_or(30.0) * 60.0 * 1000.0;
+                (
+                    start
+                        .map(|s| s.as_millisecond() as f64)
+                        .unwrap_or(*min as f64 - buffer_ms),
+                    end.map(|e| e.as_millisecond() as f64)
+                        .unwrap_or(*max as f64 + buffer_ms),
+                )
+            }
+        };
+        (
+            gen_start,
+            gen_end,
+            options.interval_minutes.unwrap_or(30.0) * 60.0 * 1000.0,
+        )
     };
-
-    let interval_ms = options.interval_minutes.unwrap_or(30.0) * 60.0 * 1000.0;
-    if interval_ms.is_nan() || interval_ms <= 0.0 {
-        // The TypeScript would loop forever here.
+    if !interval_ms.is_finite() || interval_ms <= 0.0 {
         return Err(DaylightError::Invalid(
             "Schedule interval must be a positive number of minutes".into(),
         ));
@@ -340,4 +363,83 @@ pub fn simulation_range(
     let day_ms = (night.as_millisecond() - night_end.as_millisecond()) as f64;
     let step_ms = day_ms / total_updates;
     Ok((night_end, night, step_ms / (60.0 * 1000.0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geoip::Location;
+    use crate::weather::WeatherData;
+    use serde_json::Value;
+
+    struct NoopDeps;
+
+    impl CurrentCctDeps for NoopDeps {
+        async fn fetch_json(&self, _url: &str) -> Result<Value, DaylightError> {
+            Err(DaylightError::Http("unused".into()))
+        }
+
+        fn location_from_ip(&self, _ip: Option<&str>) -> Result<Option<Location>, DaylightError> {
+            Ok(None)
+        }
+
+        async fn weather_data(
+            &self,
+            _lat: f64,
+            _lon: f64,
+            _time: Timestamp,
+        ) -> Result<WeatherData, DaylightError> {
+            unreachable!("weather_data is not used by make_schedule")
+        }
+    }
+
+    #[tokio::test]
+    async fn make_schedule_rejects_non_positive_or_non_finite_simulation_steps() {
+        let settings = DaylightSettings::default();
+        let tz = TimeZone::UTC;
+
+        for bad_steps in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let options = MakeScheduleOptions {
+                lat: Some("40.7".into()),
+                lon: Some("-74.0".into()),
+                date: Some("2025-06-21".into()),
+                simulation_steps: Some(bad_steps),
+                include_special_times: Some(false),
+                ..Default::default()
+            };
+            let err = make_schedule(&options, &settings, &NoopDeps, &tz)
+                .await
+                .expect_err(&format!("expected error for simulation_steps={bad_steps}"));
+            assert!(
+                matches!(err, DaylightError::Invalid(_)),
+                "expected Invalid error for simulation_steps={bad_steps}, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn make_schedule_rejects_non_positive_or_non_finite_interval_minutes() {
+        let settings = DaylightSettings::default();
+        let tz = TimeZone::UTC;
+
+        for bad_interval in [0.0, -5.0, f64::NAN, f64::INFINITY] {
+            let options = MakeScheduleOptions {
+                lat: Some("40.7".into()),
+                lon: Some("-74.0".into()),
+                date: Some("2025-06-21".into()),
+                interval_minutes: Some(bad_interval),
+                include_special_times: Some(false),
+                ..Default::default()
+            };
+            let err = make_schedule(&options, &settings, &NoopDeps, &tz)
+                .await
+                .expect_err(&format!(
+                    "expected error for interval_minutes={bad_interval}"
+                ));
+            assert!(
+                matches!(err, DaylightError::Invalid(_)),
+                "expected Invalid error for interval_minutes={bad_interval}, got {err:?}"
+            );
+        }
+    }
 }

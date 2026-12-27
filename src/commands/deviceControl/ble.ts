@@ -4,7 +4,13 @@ import chalk from 'chalk';
 import type { Command } from 'commander';
 import { z } from 'zod';
 import type { CommandDeps, CommandOptions } from '../../deviceControl/types.js';
-import { addStandardOptions, commandCallbackResult, requireBleController, runDeviceAction } from '../cmdUtils.js';
+import {
+  addStandardOptions,
+  commandCallbackResult,
+  mapWithConcurrency,
+  requireBleController,
+  runDeviceAction,
+} from '../cmdUtils.js';
 import { registerPrograms } from './program.js';
 
 export default function registerBle(program: Command, deps: CommandDeps): void {
@@ -350,19 +356,16 @@ export default function registerBle(program: Command, deps: CommandDeps): void {
           );
         },
         async (controller) => {
-          for (const device of controller
+          const ble = requireBleController(controller);
+          const devices = controller
             .getDevices()
-            .filter((item) => item.device_type === 'ble-light' && item.disconnected !== true))
-            console.log(
-              device.node_id,
-              JSON.stringify(
-                await commandCallbackResult((cb) =>
-                  requireBleController(controller).getProductInfo(device.node_id as string, cb)
-                ),
-                null,
-                2
-              )
-            );
+            .filter((item) => item.device_type === 'ble-light' && item.disconnected !== true);
+          const infos = await mapWithConcurrency(devices, 6, (device) =>
+            commandCallbackResult((cb) => ble.getProductInfo(device.node_id as string, cb))
+          );
+          for (let i = 0; i < devices.length; i++) {
+            console.log(devices[i].node_id, JSON.stringify(infos[i], null, 2));
+          }
         }
       );
     })

@@ -1232,13 +1232,19 @@ pub async fn create_controller(
         );
     }
     let started = autostart::handle_autostart(debug).await;
-    if started {
+    let found = if started {
         if debug {
             println!("{}", blue("Waiting for app to initialize..."));
         }
-        tokio::time::sleep(Duration::from_secs(3)).await;
-    }
-    if let Some(found) = discovery::discover_local_websocket(debug).await {
+        autostart::wait_for_desktop_websocket(
+            || discovery::discover_local_websocket(debug),
+            Duration::from_secs(5),
+        )
+        .await
+    } else {
+        discovery::discover_local_websocket(debug).await
+    };
+    if let Some(found) = found {
         if debug {
             println!(
                 "{}",

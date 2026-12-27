@@ -63,12 +63,6 @@ function handlePrintSchedule(deps: CommandDeps) {
       process.exit(1);
     }
 
-    const output = textSchedule(schedule, {
-      csv: options.csv,
-      privacyOff: options.privacyOff,
-      interval: options.interval,
-    });
-
     if (options.output) {
       try {
         const cleanOutput = textSchedule(schedule, {
@@ -84,6 +78,11 @@ function handlePrintSchedule(deps: CommandDeps) {
         process.exit(1);
       }
     } else {
+      const output = textSchedule(schedule, {
+        csv: options.csv,
+        privacyOff: options.privacyOff,
+        interval: options.interval,
+      });
       console.log(output);
     }
   };

@@ -34,6 +34,8 @@ export interface MakeScheduleOptions {
   bufferMinutes?: number;
   startTime?: Date;
   endTime?: Date;
+  /** Compress the day (`nightEnd`..`night`) into this many uniform steps in a single call. */
+  simulationSteps?: number;
   cloudCover?: string | number; // 0-1 or '50%'
   precipitation?: string; // 'none', 'rain', 'snow'
   maxLuxLimit?: number; // Simulation peak in lux
@@ -155,8 +157,21 @@ export class ScheduleMaker {
     // Determine generation bounds
     let genStart = options.startTime;
     let genEnd = options.endTime;
+    let intervalMs = (options.intervalMinutes ?? 30) * 60 * 1000;
 
-    if (!genStart || !genEnd) {
+    if (options.simulationSteps !== undefined) {
+      if (!Number.isFinite(options.simulationSteps) || options.simulationSteps <= 0) {
+        throw new Error('Simulation steps must be a positive finite number');
+      }
+      const nightEnd = times.nightEnd;
+      const night = times.night;
+      if (!nightEnd || !night || Number.isNaN(nightEnd.getTime()) || Number.isNaN(night.getTime())) {
+        throw new Error('Night times unavailable for this location/date');
+      }
+      genStart = nightEnd;
+      genEnd = night;
+      intervalMs = (night.getTime() - nightEnd.getTime()) / options.simulationSteps;
+    } else if (!genStart || !genEnd) {
       const rangeTimes = Array.from(specialTimesMap.entries())
         .filter(([_, key]) => key !== 'nadir')
         .map(([t, _]) => t);
@@ -171,7 +186,10 @@ export class ScheduleMaker {
       if (!genEnd) genEnd = new Date(maxTime + bufferMs);
     }
 
-    const intervalMs = (options.intervalMinutes ?? 30) * 60 * 1000;
+    if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
+      throw new Error('Schedule interval must be a positive finite number');
+    }
+
     const allTimeStamps = new Set<number>();
 
     // Add intervals

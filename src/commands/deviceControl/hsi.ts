@@ -1,7 +1,68 @@
 import chalk from 'chalk';
 import type { Command } from 'commander';
-import type { CommandDeps, CommandOptions, Device } from '../../deviceControl/types.js';
-import { addStandardOptions, commandCallbackPromise, getLightDevices, runDeviceAction } from '../cmdUtils.js';
+import type { CommandDeps, CommandOptions, Device, LightController } from '../../deviceControl/types.js';
+import {
+  addStandardOptions,
+  commandCallbackPromise,
+  fetchAllLightStates,
+  getLightDevices,
+  runDeviceAction,
+} from '../cmdUtils.js';
+
+function formatHsiLine(displayName: string, config: Record<string, unknown>): string {
+  const h = (config.hue as number | undefined) ?? (config.h as number | undefined);
+  const s =
+    (config.saturation as number | undefined) ?? (config.sat as number | undefined) ?? (config.s as number | undefined);
+  const i =
+    (config.intensity as number | undefined) ?? (config.int as number | undefined) ?? (config.i as number | undefined);
+
+  let output = `✓ ${displayName}: `;
+  if (h !== undefined && s !== undefined) {
+    output += `H:${h} S:${s} I:${i !== undefined ? i / 10 : '?'}`;
+  } else if (i !== undefined) {
+    output += `Intensity: ${i / 10}% (HSI unknown)`;
+  } else {
+    output += 'Unknown state';
+  }
+  return output;
+}
+
+async function fetchHsiConfig(device: Device, controller: LightController): Promise<Record<string, unknown>> {
+  return new Promise((resolve) => {
+    controller.getNodeConfig(device.node_id as string, async (_success, _message, data) => {
+      const config = {
+        ...(((data as Record<string, unknown>)?.data as Record<string, unknown>) ||
+          (data as Record<string, unknown>) ||
+          {}),
+      };
+
+      const h = (config.hue as number | undefined) ?? (config.h as number | undefined);
+      const s =
+        (config.saturation as number | undefined) ??
+        (config.sat as number | undefined) ??
+        (config.s as number | undefined);
+
+      // BLE /lights/:id/state already returns the complete fixture state; skip redundant fallback reads.
+      if (h === undefined && s === undefined && device.backend !== 'ble') {
+        await new Promise<void>((r) => {
+          controller.getIntensity(device.node_id as string, (ok, _msg, d) => {
+            if (ok) {
+              const inner = (d as Record<string, unknown>)?.data ?? d;
+              const val =
+                typeof inner === 'number'
+                  ? inner
+                  : ((inner as Record<string, unknown>)?.intensity as number | undefined);
+              if (val !== undefined) config.intensity = val;
+            }
+            r();
+          });
+        });
+      }
+
+      resolve(config);
+    });
+  });
+}
 
 export function registerHsi(program: Command, deps: CommandDeps) {
   const { asyncCommand } = deps;
@@ -41,62 +102,9 @@ function handleHsi(deps: CommandDeps) {
           actionName: 'get HSI color',
         },
         async (device, controller) => {
-          return new Promise((resolve) => {
-            controller.getNodeConfig(device.node_id as string, async (_success, _messagee, data) => {
-              const displayName = device.device_name || device.name || device.id || device.node_id || 'Unknown';
-
-              const config =
-                ((data as Record<string, unknown>)?.data as Record<string, unknown>) ||
-                (data as Record<string, unknown>) ||
-                {};
-
-              const h = (config.hue as number | undefined) ?? (config.h as number | undefined);
-              const s =
-                (config.saturation as number | undefined) ??
-                (config.sat as number | undefined) ??
-                (config.s as number | undefined);
-              let i =
-                (config.intensity as number | undefined) ??
-                (config.int as number | undefined) ??
-                (config.i as number | undefined);
-
-              // If state is missing, try explicit getters
-              // We skip getHSI as it is invalid on server
-              if (h === undefined && s === undefined) {
-                // Optimization: In CCT mode, we might not have hue/sat.
-                // But if the server provides no HSI getter, we can only rely on config or context.
-                // If config is empty, we try getting Intensity at least.
-
-                await new Promise<void>((r) => {
-                  controller.getIntensity(device.node_id as string, (ok, _msg, d) => {
-                    if (ok) {
-                      const inner = (d as Record<string, unknown>)?.data ?? d;
-                      const val =
-                        typeof inner === 'number'
-                          ? inner
-                          : ((inner as Record<string, unknown>)?.intensity as number | undefined);
-                      if (val !== undefined) i = val;
-                    }
-                    r();
-                  });
-                });
-              }
-
-              let output = `✓ ${displayName}: `;
-              if (h !== undefined && s !== undefined) {
-                output += `H:${h} S:${s} I:${i !== undefined ? i / 10 : '?'}`;
-              } else {
-                if (i !== undefined) {
-                  output += `Intensity: ${i / 10}% (HSI unknown)`;
-                } else {
-                  output += 'Unknown state';
-                }
-              }
-
-              console.log(chalk.green(output));
-              resolve();
-            });
-          });
+          const displayName = device.device_name || device.name || device.id || device.node_id || 'Unknown';
+          const config = await fetchHsiConfig(device, controller);
+          console.log(chalk.green(formatHsiLine(displayName, config)));
         },
         async (controller) => {
           const devices = controller.getDevices();
@@ -113,56 +121,24 @@ function handleHsi(deps: CommandDeps) {
             return;
           }
 
-          for (const device of lightDevices) {
-            if (device.node_id) {
-              await new Promise<void>((resolve) => {
-                controller.getNodeConfig(device.node_id as string, async (_success, _messagee, data) => {
-                  const displayName = device.device_name || device.name || device.id || device.node_id || 'Unknown';
-                  const config =
-                    ((data as Record<string, unknown>)?.data as Record<string, unknown>) ||
-                    (data as Record<string, unknown>) ||
-                    {};
+          const fetched = await fetchAllLightStates(
+            controller,
+            lightDevices,
+            (bulk) => bulk,
+            (device) => fetchHsiConfig(device, controller)
+          );
 
-                  const h = (config.hue as number | undefined) ?? (config.h as number | undefined);
-                  const s =
-                    (config.saturation as number | undefined) ??
-                    (config.sat as number | undefined) ??
-                    (config.s as number | undefined);
-                  let i =
-                    (config.intensity as number | undefined) ??
-                    (config.int as number | undefined) ??
-                    (config.i as number | undefined);
-
-                  if (h === undefined && s === undefined) {
-                    await new Promise<void>((r) => {
-                      controller.getIntensity(device.node_id as string, (ok, _msg, d) => {
-                        if (ok) {
-                          const inner = (d as Record<string, unknown>)?.data ?? d;
-                          const val =
-                            typeof inner === 'number'
-                              ? inner
-                              : ((inner as Record<string, unknown>)?.intensity as number | undefined);
-                          if (val !== undefined) i = val;
-                        }
-                        r();
-                      });
-                    });
-                  }
-
-                  let output = `✓ ${displayName}: `;
-                  if (h !== undefined && s !== undefined) {
-                    output += `H:${h} S:${s} I:${i !== undefined ? i / 10 : '?'}`;
-                  } else {
-                    if (i !== undefined) {
-                      output += `Intensity: ${i / 10}% (HSI unknown)`;
-                    } else {
-                      output += 'Unknown state';
-                    }
-                  }
-                  console.log(chalk.green(output));
-                  resolve();
-                });
-              });
+          for (const entry of fetched) {
+            const displayName =
+              entry.device.device_name || entry.device.name || entry.device.id || entry.device.node_id || 'Unknown';
+            if (entry.kind === 'disconnected') {
+              console.log(chalk.yellow(`⚠ ${displayName}: Disconnected (away)`));
+            } else if (entry.kind === 'unreachable') {
+              console.log(chalk.yellow(`⚠ ${displayName}: Unreachable (silent/cooling)`));
+            } else if (entry.kind === 'error') {
+              console.error(chalk.red(`✗ ${displayName}: Failed to get HSI color: ${entry.error.message}`));
+            } else {
+              console.log(chalk.green(formatHsiLine(displayName, entry.data)));
             }
           }
         }
