@@ -262,10 +262,16 @@ export class Programs {
     }
     await Promise.all([...this.jobs.values()].map((job) => job.done));
   }
-  private async command(job: Running, action: string, args: Record<string, unknown>) {
+  private async command(job: Running, action: string, args: Record<string, unknown>, persistSteady = true) {
     job.cancel.signal.throwIfAborted();
     job.changed = true;
-    await this.controller.batch(job.status.targets, action, args, false, job.cancel.signal);
+    if (persistSteady) {
+      await this.controller.batch(job.status.targets, action, args, false, job.cancel.signal);
+    } else {
+      await this.controller.batch(job.status.targets, action, args, false, job.cancel.signal, undefined, {
+        persistSteady: false,
+      });
+    }
     job.status.frames++;
   }
   private async run(job: Running): Promise<void> {
@@ -330,11 +336,11 @@ export class Programs {
             job.status.lastSample = sample;
             if ('rms' in sample) {
               smoothed = 0.35 * Math.min(1, sample.rms * program.gain) + 0.65 * smoothed;
-              await this.command(job, 'brightness', { value: Math.round(smoothed * program.maxBrightness) });
+              await this.command(job, 'brightness', { value: Math.round(smoothed * program.maxBrightness) }, false);
             } else {
               const hex = sample.rgb.map((value) => value.toString(16).padStart(2, '0')).join('');
-              if (hex === '000000') await this.command(job, 'brightness', { value: 0 });
-              else await this.command(job, 'color', { color: `#${hex}`, brightness: program.maxBrightness });
+              if (hex === '000000') await this.command(job, 'brightness', { value: 0 }, false);
+              else await this.command(job, 'color', { color: `#${hex}`, brightness: program.maxBrightness }, false);
             }
             next = Date.now() + this.scaledMs(500);
           }

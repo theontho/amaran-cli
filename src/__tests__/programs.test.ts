@@ -4,7 +4,7 @@ import * as media from '../ble/media.js';
 
 afterEach(() => vi.restoreAllMocks());
 
-import { decodeAudio, decodeImage, MediaSourceSchema } from '../ble/media.js';
+import { decodeAudio, decodeImage, FrameAssembler, MediaSourceSchema } from '../ble/media.js';
 import { ProgramSchema, Programs } from '../ble/programs.js';
 import type { MeshConfig } from '../ble/storage.js';
 import type { FixtureState } from '../ble/telink.js';
@@ -68,7 +68,9 @@ describe('bounded media programs', () => {
       'color',
       { color: '#00ff00', brightness: 100 },
       false,
-      expect.any(AbortSignal)
+      expect.any(AbortSignal),
+      undefined,
+      { persistSteady: false }
     );
     expect(() => jobs.sample(job.id, { rms: 0.5 })).toThrow('kind');
     expect(() => jobs.sample(job.id, { rgb: [0, 256, 0] })).toThrow();
@@ -116,9 +118,27 @@ describe('bounded media programs', () => {
     pcm.writeFloatLE(0.5);
     pcm.writeFloatLE(-0.5, 4);
     expect(decodeAudio(pcm)).toEqual({ rms: 0.5 });
+    // Unaligned subarray (byteOffset % 4 !== 0) matches aligned Float32Array fast path.
+    const padded = Buffer.alloc(10);
+    pcm.copy(padded, 1);
+    expect(decodeAudio(padded.subarray(1, 9))).toEqual({ rms: 0.5 });
     pcm.writeFloatLE(NaN);
     expect(() => decodeAudio(pcm)).toThrow('Nonfinite');
     expect(decodeImage(Buffer.from([0, 255, 0, 255, 0, 0]))).toEqual({ rgb: [128, 128, 0] });
+    expect(() => decodeImage(Buffer.from([1, 2]))).toThrow('Invalid RGB frame');
+
+    // FrameAssembler handles split chunks, exact frames, and multi-frame chunks identically.
+    const frame1 = Buffer.from([10, 20, 30, 30, 40, 50]);
+    const frame2 = Buffer.from([100, 150, 200, 100, 150, 200]);
+    const assembler = new FrameAssembler(6, decodeImage);
+    expect(assembler.push(frame1.subarray(0, 2))).toBeUndefined();
+    expect(assembler.push(frame1.subarray(2, 5))).toBeUndefined();
+    expect(assembler.push(Buffer.concat([frame1.subarray(5), frame2.subarray(0, 2)]))).toEqual({
+      rgb: [20, 30, 40],
+    });
+    expect(assembler.push(frame2.subarray(2))).toEqual({ rgb: [100, 150, 200] });
+    // Multi-frame single chunk returns latest decoded frame.
+    expect(assembler.push(Buffer.concat([frame1, frame2]))).toEqual({ rgb: [100, 150, 200] });
   });
   it('runs a timeline and restores the original settings and override', async () => {
     const control = controller();

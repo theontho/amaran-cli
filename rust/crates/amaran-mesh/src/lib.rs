@@ -28,6 +28,6 @@ pub use capabilities::{Capabilities, capabilities, validate_action};
 pub use crypto::{MeshCrypto, NetworkMessage};
 pub use error::{Error, Result};
 pub use storage::{
-    LightModel, MeshConfig, MeshLight, SequenceStore, atomic_json, load_mesh_config,
+    LightModel, MeshConfig, MeshLight, SequenceStore, atomic_json, atomic_write, load_mesh_config,
 };
 pub use telink::{FanMode, FanState, FixtureState, Mode};

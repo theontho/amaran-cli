@@ -1715,3 +1715,177 @@ async fn monitor_gates_idle_ble_polls_with_zero_clients_and_wakes_immediately_on
     server.stop_monitoring();
     controller.stop().await;
 }
+
+#[tokio::test]
+async fn program_samples_do_not_trigger_mutation_guard_or_sse_changed_storm() {
+    use futures::StreamExt;
+
+    let api = api();
+    for addr in [6u16, 10u16] {
+        let mut s = api.link.fixtures.state(addr);
+        s.sleep = false;
+        api.link.fixtures.set_state(addr, &s);
+    }
+
+    // Populate live status so last_live_at is fresh.
+    let status = api.get("/dashboard/status").await;
+    assert_eq!(status.status, StatusCode::OK);
+
+    // Start a live-sample audio program.
+    let started = api
+        .post(
+            "/programs",
+            json!({
+                "kind": "audio",
+                "targets": "all",
+                "duration": 60,
+                "source": { "kind": "samples", "media": "audio" }
+            }),
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::ACCEPTED);
+    let id = started.json()["result"]["id"].as_str().unwrap().to_owned();
+    for _ in 0..100 {
+        if api.server.programs().get(&id).unwrap().state
+            == amaran_ble::programs::ProgramState::Running
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Refresh live status AFTER program start so last_live_at is populated.
+    let fresh_status = api.get("/dashboard/status").await;
+    assert_eq!(fresh_status.status, StatusCode::OK);
+
+    // Subscribe to /events SSE stream and drain the initial status frame.
+    let sse = api
+        .router
+        .clone()
+        .oneshot(Request::get("/events").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(sse.status(), StatusCode::OK);
+    let mut stream = sse.into_body().into_data_stream();
+    let initial = tokio::time::timeout(Duration::from_millis(200), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&initial).contains("event: status"));
+
+    // Push 20 rapid samples — POST /programs/:id/sample must NOT emit event: changed!
+    for i in 0..20 {
+        let res = api
+            .post(
+                &format!("/programs/{id}/sample"),
+                json!({ "rms": (i % 10) as f64 / 10.0 }),
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::OK);
+    }
+
+    let mut changed_count = 0usize;
+    while let Ok(Some(Ok(chunk))) =
+        tokio::time::timeout(Duration::from_millis(60), stream.next()).await
+    {
+        changed_count += String::from_utf8_lossy(&chunk)
+            .matches("event: changed")
+            .count();
+    }
+    assert_eq!(
+        changed_count, 0,
+        "POST /programs/:id/sample must not broadcast spurious event: changed frames"
+    );
+
+    api.server.stop_programs().await;
+    api.server.stop_monitoring();
+}
+
+#[tokio::test]
+async fn precomputed_session_cookie_authenticates_repeated_requests_and_rejects_invalid() {
+    use axum::http::header;
+
+    let api_key = "test-secret-api-key-pr11";
+    let api = api_with(
+        config(),
+        ServerOptions {
+            api_key: Some(api_key.into()),
+            ..ServerOptions::default()
+        },
+    );
+    let router = api.router;
+
+    // Unauthenticated request fails with 401.
+    let unauth = router
+        .clone()
+        .oneshot(Request::get("/effects").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Login sets deterministic session cookie.
+    let login = router
+        .clone()
+        .oneshot(
+            Request::post("/dashboard/auth")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "apiKey": api_key }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::OK);
+    let cookie = login
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // Valid cookie works across repeated requests; wrong cookie is rejected.
+    for _ in 0..5 {
+        let res = router
+            .clone()
+            .oneshot(
+                Request::get("/effects")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+    let bad_cookie = router
+        .clone()
+        .oneshot(
+            Request::get("/effects")
+                .header(
+                    header::COOKIE,
+                    "amaran_session=00000000000000000000000000000000",
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_cookie.status(), StatusCode::UNAUTHORIZED);
+
+    // Bearer token still accepted.
+    let bearer = router
+        .clone()
+        .oneshot(
+            Request::get("/effects")
+                .header(header::AUTHORIZATION, format!("Bearer {api_key}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bearer.status(), StatusCode::OK);
+}

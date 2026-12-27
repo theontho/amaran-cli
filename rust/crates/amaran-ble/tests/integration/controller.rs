@@ -2381,3 +2381,145 @@ async fn automatic_cct_batch_aborts_promptly_when_read_fan_hangs() {
         "automatic_cct_batch hung on read_fan after abort: took {elapsed:?}"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn quantizes_automatic_holds_preserves_explicit_precision_and_zero_fsync_media_frames() {
+    use std::time::SystemTime;
+
+    let dir = temp_dir();
+    let library = Arc::new(LocalLibrary::open(dir.path()).unwrap());
+    let file = dir.path().join("library.json");
+    let link = FakeLink::new(&config());
+    awake(&link, 6);
+    awake(&link, 10);
+    let mut desk = link.fixtures.state(6);
+    desk.intensity = 500;
+    link.fixtures.set_state(6, &desk);
+    let control = controller(&link, Some(library.clone()));
+
+    let sentinel = SystemTime::UNIX_EPOCH + Duration::from_secs(946_684_800);
+    let reset_mtime = || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(sentinel)
+            .unwrap();
+    };
+    let mtime = || std::fs::metadata(&file).unwrap().modified().unwrap();
+
+    // First manual command writes override + steady to library.json.
+    control
+        .execute("desk", "brightness", args(json!({"value": 50})), None)
+        .await
+        .unwrap();
+    let first_expiry = library.get_override("desk").unwrap();
+    assert!(first_expiry > 0);
+    reset_mtime();
+
+    // Rapid repeated commands within 60s window must NOT rewrite library.json.
+    for _ in 0..10 {
+        tokio::time::advance(Duration::from_millis(500)).await;
+        control
+            .execute("desk", "brightness", args(json!({"value": 50})), None)
+            .await
+            .unwrap();
+    }
+    assert_eq!(mtime(), sentinel);
+    assert_eq!(library.get_override("desk"), Some(first_expiry));
+
+    // After >= 60s, automatic hold advances and persists.
+    tokio::time::advance(Duration::from_secs(60)).await;
+    control
+        .execute("desk", "brightness", args(json!({"value": 50})), None)
+        .await
+        .unwrap();
+    assert!(mtime() > sentinel);
+    assert!(library.get_override("desk").unwrap() >= first_expiry + 60_000);
+
+    // Longer explicit override is never shortened by automatic hold.
+    control
+        .override_hold(keys(&["desk"]), Some(120.0), None)
+        .await
+        .unwrap();
+    let long_expiry = library.get_override("desk").unwrap();
+    reset_mtime();
+    tokio::time::advance(Duration::from_secs(120)).await;
+    control
+        .execute("desk", "brightness", args(json!({"value": 50})), None)
+        .await
+        .unwrap();
+    assert_eq!(library.get_override("desk"), Some(long_expiry));
+    assert_eq!(mtime(), sentinel);
+
+    // Explicit override_hold(replace=true) always persists exact ms immediately.
+    tokio::time::advance(Duration::from_millis(500)).await;
+    control
+        .override_hold(keys(&["desk"]), Some(10.0), None)
+        .await
+        .unwrap();
+    assert!(mtime() > sentinel);
+    let exact_expiry = library.get_override("desk").unwrap();
+    assert!(exact_expiry < long_expiry);
+
+    // 2Hz audio program frames produce zero library.json writes and restore snapshot on stop.
+    control
+        .batch(
+            keys(&["desk", "back"]),
+            "cct",
+            args(json!({"kelvin": 4300, "brightness": 40})),
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let steady_before = library.get_steady("desk").unwrap();
+
+    let programs = amaran_ble::programs::Programs::new(
+        control.clone(),
+        Arc::new(|_| Ok(keys(&["desk", "back"]))),
+    );
+    let job = programs
+        .start(&json!({
+            "kind": "audio",
+            "targets": "all",
+            "duration": 600,
+            "source": { "kind": "samples", "media": "audio" }
+        }))
+        .await
+        .unwrap();
+    while programs.get(&job.id).unwrap().state == amaran_ble::programs::ProgramState::Preparing {
+        tokio::time::advance(Duration::from_millis(5)).await;
+        tokio::task::yield_now().await;
+    }
+    reset_mtime();
+
+    for i in 0..8u64 {
+        programs
+            .sample(&job.id, &json!({ "rms": ((i % 5) + 1) as f64 / 5.0 }))
+            .unwrap();
+        while programs.get(&job.id).unwrap().frames <= i {
+            tokio::time::advance(Duration::from_millis(50)).await;
+            tokio::task::yield_now().await;
+        }
+    }
+    assert_eq!(
+        mtime(),
+        sentinel,
+        "media frames must not fsync library.json"
+    );
+    assert_eq!(
+        library.get_steady("desk").unwrap().intensity,
+        steady_before.intensity
+    );
+
+    // Mid-run stop restores pre-program snapshot cleanly.
+    let stopped = programs.stop(&job.id).await.unwrap();
+    assert_eq!(stopped.state, amaran_ble::programs::ProgramState::Cancelled);
+    assert_eq!(link.fixtures.state(6).cct, Some(4300));
+    assert_eq!(link.fixtures.state(6).intensity, 400);
+    assert_eq!(link.fixtures.state(10).cct, Some(4300));
+    assert_eq!(link.fixtures.state(10).intensity, 400);
+    programs.close().await;
+}

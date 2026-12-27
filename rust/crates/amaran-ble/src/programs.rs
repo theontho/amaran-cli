@@ -24,7 +24,7 @@ use amaran_mesh::util::js_round;
 use amaran_mesh::{FixtureState, Mode};
 
 use crate::clock::{Signal, iso_now, monotonic_ms, now_ms, sleep};
-use crate::controller::{Args, NO_EXPIRY, VerifiedController};
+use crate::controller::{Args, BatchOptions, NO_EXPIRY, VerifiedController};
 use crate::error::{BleError, Result};
 
 /// Resolves program targets (`"all"`, keys and `group:` IDs) to fixture keys.
@@ -346,13 +346,23 @@ async fn command(
     job: &Job,
     action: &str,
     args: Args,
+    persist_steady: bool,
 ) -> Result<()> {
     job.cancel.check()?;
     job.changed.store(true, Ordering::SeqCst);
     job.notify_mutation();
     let targets = job.status().targets;
     let result = controller
-        .batch(targets, action, args, false, Some(job.cancel.clone()), None)
+        .batch_with_options(
+            targets,
+            action,
+            args,
+            Some(job.cancel.clone()),
+            BatchOptions {
+                persist_steady,
+                ..BatchOptions::default()
+            },
+        )
         .await;
     job.notify_mutation();
     result?;
@@ -418,7 +428,14 @@ async fn run(controller: &VerifiedController, job: &Arc<Job>) {
             for step in program.steps.as_deref().unwrap_or_default() {
                 let wait = started as f64 + step.at * 1000.0 - monotonic_ms() as f64;
                 sleep(wait.max(0.0) as u64, Some(cancel)).await?;
-                command(controller, job, step.action.as_str(), step.args.clone()).await?;
+                command(
+                    controller,
+                    job,
+                    step.action.as_str(),
+                    step.args.clone(),
+                    true,
+                )
+                .await?;
             }
             let wait = started as f64 + program.duration * 1000.0 - monotonic_ms() as f64;
             sleep(wait.max(0.0) as u64, Some(cancel)).await?;
@@ -553,15 +570,29 @@ async fn run_media(controller: &VerifiedController, job: &Arc<Job>) -> Result<()
                 MediaSample::Audio { rms } => {
                     smoothed = 0.35 * (rms * program.gain).min(1.0) + 0.65 * smoothed;
                     let value = js_round(smoothed * program.max_brightness);
-                    command(controller, job, "brightness", args(json!({ "value": value }))).await?;
+                    command(
+                        controller,
+                        job,
+                        "brightness",
+                        args(json!({ "value": value })),
+                        false,
+                    )
+                    .await?;
                 }
                 MediaSample::Image { rgb } => {
                     let hex: String = rgb.iter().map(|value| format!("{value:02x}")).collect();
                     if hex == "000000" {
-                        command(controller, job, "brightness", args(json!({ "value": 0 }))).await?;
+                        command(
+                            controller,
+                            job,
+                            "brightness",
+                            args(json!({ "value": 0 })),
+                            false,
+                        )
+                        .await?;
                     } else {
                         let body = json!({ "color": format!("#{hex}"), "brightness": program.max_brightness });
-                        command(controller, job, "color", args(body)).await?;
+                        command(controller, job, "color", args(body), false).await?;
                     }
                 }
             }
