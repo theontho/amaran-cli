@@ -133,6 +133,10 @@ impl BleHttp {
         self.features.get(feature) == Some(&Value::Bool(true))
     }
 
+    pub fn has_feature(&self, feature: &str) -> bool {
+        self.has(feature)
+    }
+
     // -----------------------------------------------------------------------------------------
     // Transport
     // -----------------------------------------------------------------------------------------

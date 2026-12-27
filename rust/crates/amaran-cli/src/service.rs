@@ -504,6 +504,33 @@ pub fn exec_start_program(unit: &str) -> Option<String> {
     line.split_whitespace().next().map(|s| s.replace("%%", "%"))
 }
 
+const SERVICE_LOG_TAIL_BYTES: u64 = 64 * 1024;
+
+/// Reads at most `max_bytes` from the end of `path` so `service status` does not load
+/// multi-megabyte log files into memory just to display the last few lines.
+pub fn read_file_tail(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    if size == 0 || max_bytes == 0 {
+        return Ok(String::new());
+    }
+    let to_read = size.min(max_bytes);
+    let offset = size - to_read;
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset))?;
+    }
+    let mut buf = Vec::with_capacity(to_read as usize);
+    file.take(to_read).read_to_end(&mut buf)?;
+    let text = String::from_utf8_lossy(&buf);
+    if offset > 0
+        && let Some(idx) = text.find('\n')
+    {
+        return Ok(text[idx + 1..].to_string());
+    }
+    Ok(text.into_owned())
+}
+
 fn last_lines(text: &str, count: usize) -> Vec<&str> {
     let lines: Vec<&str> = text.split('\n').collect();
     lines[lines.len().saturating_sub(count)..].to_vec()
@@ -566,7 +593,7 @@ pub fn status(env: &ServiceEnv<'_>) -> i32 {
         {
             println!("  Last run: {}", date_time_default(modified, &local_tz()));
         }
-        let content = std::fs::read_to_string(&log).unwrap_or_default();
+        let content = read_file_tail(&log, SERVICE_LOG_TAIL_BYTES).unwrap_or_default();
         let trimmed = content.trim();
         let lines = last_lines(trimmed, 3);
         if lines.first().is_some_and(|l| !l.is_empty()) {
@@ -576,7 +603,7 @@ pub fn status(env: &ServiceEnv<'_>) -> i32 {
             }
         }
     }
-    if let Ok(content) = std::fs::read_to_string(&error_log) {
+    if let Ok(content) = read_file_tail(&error_log, SERVICE_LOG_TAIL_BYTES) {
         let trimmed = content.trim();
         if !trimmed.is_empty() {
             println!("{}", red("  Recent errors:"));

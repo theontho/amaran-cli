@@ -59,6 +59,8 @@ pub struct MakeScheduleOptions {
     pub buffer_minutes: Option<f64>,
     pub start_time: Option<Timestamp>,
     pub end_time: Option<Timestamp>,
+    /// Compress the day (`nightEnd`..`night`) into this many uniform steps in a single pass.
+    pub simulation_steps: Option<f64>,
     pub cloud_cover: Option<CloudCoverInput>,
     /// Unknown values behave like `"none"`.
     pub precipitation: Option<String>,
@@ -199,31 +201,48 @@ pub async fn make_schedule<D: CurrentCctDeps>(
         set_special(t, "nadir");
     }
 
-    let (gen_start, gen_end) = match (options.start_time, options.end_time) {
-        (Some(s), Some(e)) => (s.as_millisecond() as f64, e.as_millisecond() as f64),
-        (start, end) => {
-            let range: Vec<i64> = special
-                .iter()
-                .filter(|(_, k)| *k != "nadir")
-                .map(|(t, _)| *t)
-                .collect();
-            let (Some(min), Some(max)) = (range.iter().min(), range.iter().max()) else {
-                return Err(DaylightError::Other(
-                    "Could not calculate special times for range".into(),
-                ));
-            };
-            let buffer_ms = options.buffer_minutes.unwrap_or(30.0) * 60.0 * 1000.0;
-            (
-                start
-                    .map(|s| s.as_millisecond() as f64)
-                    .unwrap_or(*min as f64 - buffer_ms),
-                end.map(|e| e.as_millisecond() as f64)
-                    .unwrap_or(*max as f64 + buffer_ms),
-            )
-        }
+    let (gen_start, gen_end, interval_ms) = if let Some(steps) = options.simulation_steps {
+        let (Some(night_end), Some(night)) = (times.night_end, times.night) else {
+            return Err(DaylightError::Other(
+                "Night times unavailable for this location/date".into(),
+            ));
+        };
+        let day_ms = (night.as_millisecond() - night_end.as_millisecond()) as f64;
+        (
+            night_end.as_millisecond() as f64,
+            night.as_millisecond() as f64,
+            day_ms / steps,
+        )
+    } else {
+        let (gen_start, gen_end) = match (options.start_time, options.end_time) {
+            (Some(s), Some(e)) => (s.as_millisecond() as f64, e.as_millisecond() as f64),
+            (start, end) => {
+                let range: Vec<i64> = special
+                    .iter()
+                    .filter(|(_, k)| *k != "nadir")
+                    .map(|(t, _)| *t)
+                    .collect();
+                let (Some(min), Some(max)) = (range.iter().min(), range.iter().max()) else {
+                    return Err(DaylightError::Other(
+                        "Could not calculate special times for range".into(),
+                    ));
+                };
+                let buffer_ms = options.buffer_minutes.unwrap_or(30.0) * 60.0 * 1000.0;
+                (
+                    start
+                        .map(|s| s.as_millisecond() as f64)
+                        .unwrap_or(*min as f64 - buffer_ms),
+                    end.map(|e| e.as_millisecond() as f64)
+                        .unwrap_or(*max as f64 + buffer_ms),
+                )
+            }
+        };
+        (
+            gen_start,
+            gen_end,
+            options.interval_minutes.unwrap_or(30.0) * 60.0 * 1000.0,
+        )
     };
-
-    let interval_ms = options.interval_minutes.unwrap_or(30.0) * 60.0 * 1000.0;
     if interval_ms.is_nan() || interval_ms <= 0.0 {
         // The TypeScript would loop forever here.
         return Err(DaylightError::Invalid(

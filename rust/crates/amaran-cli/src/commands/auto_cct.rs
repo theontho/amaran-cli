@@ -9,6 +9,7 @@ use amaran_circadian::{
     parse_js_date, parse_strict_number,
 };
 use anyhow::{Result, anyhow};
+use futures_util::future::join_all;
 use serde_json::Value;
 
 use crate::ble_http::Device;
@@ -196,24 +197,31 @@ pub async fn run(args: AutoCctArgs) -> Result<()> {
     }
 
     // Every BLE fixture counts as active: the daemon itself skips lights that are off. Other
-    // backends are asked for each light's sleep state, and lights that are off are skipped.
+    // backends are asked for each light's sleep state concurrently so offline lights do not
+    // serialize 3s timeouts.
+    let checks = join_all(lights.into_iter().map(|device| {
+        let controller = &controller;
+        async move {
+            if device.get("backend").and_then(Value::as_str) == Some("ble") {
+                return (device, true);
+            }
+            let node_id = crate::commands::nid(&device);
+            let sleep = tokio::time::timeout(
+                SLEEP_STATUS_TIMEOUT,
+                controller.get_light_sleep_status(&node_id),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|data| sleep_state(data.as_ref()));
+            (device, sleep == Some(false))
+        }
+    }))
+    .await;
     let mut active: Vec<Device> = Vec::new();
     let mut off = 0usize;
-    for device in lights {
-        if device.get("backend").and_then(Value::as_str) == Some("ble") {
-            active.push(device);
-            continue;
-        }
-        let node_id = crate::commands::nid(&device);
-        let sleep = tokio::time::timeout(
-            SLEEP_STATUS_TIMEOUT,
-            controller.get_light_sleep_status(&node_id),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .and_then(|data| sleep_state(data.as_ref()));
-        if sleep == Some(false) {
+    for (device, is_active) in checks {
+        if is_active {
             active.push(device);
         } else {
             off += 1;

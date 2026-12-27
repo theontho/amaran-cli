@@ -737,3 +737,131 @@ fn toggle_all_routes_through_batch_when_supported() {
         )]
     );
 }
+
+#[test]
+fn get_all_commands_use_bulk_dashboard_status_and_skip_disconnected() {
+    let daemon = FakeDaemon::start(|req| match req.url.as_str() {
+        "/" => Response::json(json!({
+            "ok": true,
+            "daemon": true,
+            "protocolVersion": 2,
+            "connected": true,
+            "features": { "state": true, "dashboardStatus": true },
+            "lights": [
+                { "key": "key", "name": "Key Light", "model": "200x-s" },
+                { "key": "away", "name": "Away Light", "model": "200x-s", "disconnected": true },
+                { "key": "back", "name": "Back Light", "model": "150c" }
+            ],
+            "groups": []
+        })),
+        "/dashboard/status" => Response::json(json!({
+            "ok": true,
+            "verified": true,
+            "result": {
+                "version": 1,
+                "updatedAt": "2026-01-01T00:00:00Z",
+                "connected": true,
+                "lighting": {
+                    "key": { "sleep": false, "intensity": 500, "mode": "cct", "cct": 4800, "observedAt": "2026-01-01T00:00:00Z" },
+                    "back": { "sleep": true, "intensity": 400, "mode": "effect", "effect": "fire", "observedAt": "2026-01-01T00:00:00Z" }
+                },
+                "fans": {}
+            }
+        })),
+        _ => Response::status(500, r#"{"ok":false,"error":"unexpected per-light read"}"#),
+    });
+
+    let cli = Cli::new();
+    for (args, expected) in [
+        (vec!["cct", "--get", "all"], "4800K at 50% intensity"),
+        (vec!["intensity", "--get", "all"], "50%"),
+        (vec!["on", "--get", "all"], "Key Light: ON"),
+        (vec!["off", "--get", "all"], "Back Light: OFF"),
+        (vec!["hsi", "--get", "all"], "Intensity: 50% (HSI unknown)"),
+        (vec!["color", "--get", "all"], "Back Light: Intensity: 40%"),
+    ] {
+        let mut full = args.clone();
+        full.extend(["-u", &daemon.url]);
+        let run = cli.run(&full);
+        assert_eq!(run.status, 0, "{args:?}: {}", run.output());
+        assert!(run.stdout.contains(expected), "{args:?}: {}", run.stdout);
+        assert!(
+            run.stdout.contains("Away Light: Disconnected (away)"),
+            "{args:?}: {}",
+            run.stdout
+        );
+    }
+    let urls: Vec<String> = daemon.requests().into_iter().map(|r| r.url).collect();
+    // 6 commands * (GET / + GET /dashboard/status) = 12 requests total, zero per-light reads
+    assert_eq!(urls.len(), 12, "{urls:?}");
+    assert!(urls.iter().all(|u| u == "/" || u == "/dashboard/status"));
+}
+
+#[test]
+fn effect_speed_animation_speed_and_intensity_all_route_through_batch() {
+    let daemon = basic_daemon(json!({ "batch": true, "effects": true }));
+    let cli = Cli::new();
+    for args in [
+        vec!["effect", "speed", "all", "6"],
+        vec!["effect", "animation-speed", "all", "4"],
+        vec!["effect", "intensity", "all", "500"],
+    ] {
+        let mut full = args.clone();
+        full.extend(["-u", &daemon.url]);
+        let run = cli.run(&full);
+        assert_eq!(run.status, 0, "{args:?}: {}", run.output());
+    }
+    assert_eq!(
+        daemon.commands(),
+        vec![
+            post(
+                "/batch",
+                json!({ "targets": "all", "action": "effect-speed", "args": { "value": 6 }, "broadcast": false }),
+                None
+            ),
+            post(
+                "/batch",
+                json!({ "targets": "all", "action": "effect-animation-speed", "args": { "value": 4 }, "broadcast": false }),
+                None
+            ),
+            post(
+                "/batch",
+                json!({ "targets": "all", "action": "effect-intensity", "args": { "value": 50 }, "broadcast": false }),
+                None
+            ),
+        ]
+    );
+}
+
+#[test]
+fn ble_info_all_preserves_device_order() {
+    let daemon = FakeDaemon::start(|req| match req.url.as_str() {
+        "/" => Response::json(json!({
+            "ok": true,
+            "daemon": true,
+            "protocolVersion": 2,
+            "connected": true,
+            "features": { "productInfo": true },
+            "lights": [
+                { "key": "l1", "name": "L1" },
+                { "key": "l2", "name": "L2" },
+                { "key": "l3", "name": "L3" },
+                { "key": "l4", "name": "L4" }
+            ],
+            "groups": []
+        })),
+        url if url.starts_with("/lights/") && url.ends_with("/info") => {
+            let key = &url["/lights/".len()..url.len() - "/info".len()];
+            Response::json(json!({ "ok": true, "result": { "key": key } }))
+        }
+        _ => Response::status(404, r#"{"ok":false,"error":"not found"}"#),
+    });
+    let run = Cli::new().run(&["ble", "info", "-u", &daemon.url]);
+    assert_eq!(run.status, 0, "{}", run.output());
+    let headers: Vec<&str> = run
+        .stdout
+        .lines()
+        .filter(|line| !line.starts_with(' ') && line.ends_with(" {"))
+        .collect();
+    assert_eq!(headers, vec!["l1 {", "l2 {", "l3 {", "l4 {"]);
+}

@@ -46,49 +46,22 @@ function handleSimulateSchedule(deps: CommandDeps) {
     const { DEVICE_DEFAULTS, ERROR_MESSAGES } = await import('../../deviceControl/constants.js');
     const { formatLocation } = await import('../../daylightSimulation/privacyUtil.js');
 
-    // 1. Make the schedule
-    const _maker = new ScheduleMaker(deps);
-
-    // We want a high-resolution schedule for smooth simulation
-    // The previous implementation calculated updates based on (duration * 1000) / updateInterval
-    // Let's stick to that but use the schedule maker to provide the points.
-
+    // 1. Make the schedule in a single pass over nightEnd..night
     const durationCount = parseInt((options.duration ?? '10') as string, 10);
     const updateInterval = DEVICE_DEFAULTS.updateInterval;
     const totalUpdates = Math.floor((durationCount * 1000) / updateInterval);
 
-    const tempTimesMaker = new ScheduleMaker(deps);
-    let schedule: Awaited<ReturnType<typeof tempTimesMaker.makeSchedule>>;
+    const maker = new ScheduleMaker(deps);
+    let schedule: Awaited<ReturnType<typeof maker.makeSchedule>>;
     try {
-      // For simulation, we need the "full day" bounds
-      // The old code used nightEnd to night
-      const baseInfo = await tempTimesMaker.makeSchedule({
+      schedule = await maker.makeSchedule({
         lat: options.lat,
         lon: options.lon,
         curves: options.curve,
-        cloudCover: options.cloudCover as string | undefined, // ScheduleMaker handles parsing
-        precipitation: options.precipitation as string | undefined,
-        maxLuxLimit: options.maxLux ? parseFloat(options.maxLux) : undefined,
-      });
-
-      const nightEnd = baseInfo.times.nightEnd;
-      const night = baseInfo.times.night;
-
-      if (!nightEnd || !night || Number.isNaN(nightEnd.getTime()) || Number.isNaN(night.getTime())) {
-        throw new Error('Night times unavailable for this location/date');
-      }
-
-      const dayDurationMs = night.getTime() - nightEnd.getTime();
-      const timeStepMs = dayDurationMs / totalUpdates;
-
-      schedule = await tempTimesMaker.makeSchedule({
-        lat: options.lat,
-        lon: options.lon,
-        curves: options.curve,
-        startTime: nightEnd,
-        endTime: night,
-        intervalMinutes: timeStepMs / (60 * 1000), // convert ms to minutes for the maker's interval
+        simulationSteps: totalUpdates,
         includeSpecialTimes: false, // Smooth simulation doesn't need jumps to special times
+        cloudCover: options.cloudCover as string | undefined,
+        precipitation: options.precipitation as string | undefined,
         maxLuxLimit: options.maxLux ? parseFloat(options.maxLux) : undefined,
       });
     } catch (error) {
