@@ -60,6 +60,17 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+const fastControllerOptions = {
+  delayMs: (_ms: number, signal?: AbortSignal) => {
+    signal?.throwIfAborted();
+    return Promise.resolve();
+  },
+};
+
+function fastController(meshConfig: MeshConfig, link: MeshLink, history?: LocalLibrary): VerifiedController {
+  return new VerifiedController(meshConfig, link, history, fastControllerOptions);
+}
+
 function fakeLink() {
   const states = new Map(config.lights.map((light) => [light.address, { ...initial }]));
   const fans = new Map<number, FanState>(
@@ -401,7 +412,7 @@ describe('verified command execution', () => {
     if (!desk || !back) throw new Error('Missing fixtures');
     desk.sleep = false;
     back.sleep = false;
-    const controller = new VerifiedController(config, link, new LocalLibrary(directory));
+    const controller = fastController(config, link, new LocalLibrary(directory));
 
     await expect(controller.automaticCct('desk', { kelvin: 9000, brightness: 100 })).resolves.toMatchObject({
       skipped: false,
@@ -437,7 +448,7 @@ describe('verified command execution', () => {
       state: { sleep: false, mode: 'hsi', hue: 210, sat: 20, intensity: 50 },
     });
 
-    const restarted = new VerifiedController(config, link, new LocalLibrary(directory));
+    const restarted = fastController(config, link, new LocalLibrary(directory));
     await expect(restarted.automaticCct('desk', { kelvin: 3000, brightness: 5 })).resolves.toMatchObject({
       skipped: false,
       strategy: 'cct',
@@ -448,7 +459,7 @@ describe('verified command execution', () => {
     const manualBack = manualLink.states.get(10);
     if (!manualBack) throw new Error('Missing 150c');
     manualBack.sleep = false;
-    const manual = new VerifiedController(config, manualLink);
+    const manual = fastController(config, manualLink);
     await expect(manual.execute('back', 'simulated-cct', { kelvin: 1500, brightness: 4 })).resolves.toMatchObject({
       sleep: false,
       mode: 'hsi',
@@ -473,14 +484,14 @@ describe('verified command execution', () => {
     const directory = mkdtempSync(path.join(tmpdir(), 'amaran-override-'));
     dirs.push(directory);
     const link = fakeLink();
-    const controller = new VerifiedController(config, link, new LocalLibrary(directory));
+    const controller = fastController(config, link, new LocalLibrary(directory));
     const results = await Promise.all([
       controller.execute('back', 'hsi', { hue: 120, saturation: 100, brightness: 1 }),
       controller.automaticCct('back', { kelvin: 5600, brightness: 5 }),
     ]);
     expect(results[1]).toMatchObject({ skipped: true, reason: 'manual-override' });
     expect(link.states.get(10)?.mode).toBe('hsi');
-    const restarted = new VerifiedController(config, link, new LocalLibrary(directory));
+    const restarted = fastController(config, link, new LocalLibrary(directory));
     await expect(restarted.automaticCct('back', { kelvin: 5600 })).resolves.toMatchObject({ skipped: true });
     await restarted.override(['back'], 0);
     await expect(restarted.automaticCct('back', { kelvin: 5600 })).resolves.toMatchObject({
@@ -499,14 +510,14 @@ describe('verified command execution', () => {
     expect(restarted.overrideStatus(['back']).back).toBe(Number.MAX_SAFE_INTEGER);
     vi.spyOn(Date, 'now').mockReturnValue(now + 30 * 86_400_000);
     expect(restarted.overrideStatus(['back']).back).toBe(Number.MAX_SAFE_INTEGER);
-    const reloaded = new VerifiedController(config, link, new LocalLibrary(directory));
+    const reloaded = fastController(config, link, new LocalLibrary(directory));
     expect(reloaded.overrideStatus(['back']).back).toBe(Number.MAX_SAFE_INTEGER);
     await reloaded.override(['back'], 0);
     expect(reloaded.overrideStatus(['back']).back).toBe(0);
   });
   it('skips automatic changes for sleeping, stopped-cooling and thermally protected fixtures', async () => {
     const link = fakeLink();
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     await expect(controller.automaticCct('desk', { kelvin: 3200 })).resolves.toMatchObject({
       skipped: true,
       reason: 'light-off',
@@ -528,7 +539,7 @@ describe('verified command execution', () => {
   });
   it('captures fan profiles and restores sleeping scenes without flashing their remembered brightness', async () => {
     const link = fakeLink();
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     const snapshot = await controller.snapshot();
     expect(snapshot.back.fan).toEqual({ mode: 'smart' });
     await controller.fan('back', 'medium');
@@ -542,7 +553,7 @@ describe('verified command execution', () => {
   });
   it('stops effects for a logical group while preserving each fixture previous mode and power', async () => {
     const link = fakeLink();
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     await controller.execute('back', 'hsi', { hue: 120, saturation: 100, brightness: 1 });
     await controller.execute('desk', 'effect', { name: 'pulsing', brightness: 0 });
     await controller.execute('back', 'effect', { name: 'pulsing', brightness: 0 });
@@ -562,7 +573,7 @@ describe('verified command execution', () => {
   it('transitions steady settings and rejects unsupported target groups before writes', async () => {
     const link = fakeLink();
     link.state.sleep = false;
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     await expect(controller.transition(['desk', 'back'], 'hsi', { hue: 120, saturation: 100 }, 1)).rejects.toThrow(
       'does not support'
     );
@@ -576,7 +587,7 @@ describe('verified command execution', () => {
   });
   it('cancels a transition without restoring its target or sending later frames', async () => {
     const link = fakeLink();
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     const cancel = new AbortController();
     const operation = controller.transition(['desk'], 'cct', { kelvin: 5600 }, 1, cancel.signal);
     setTimeout(() => cancel.abort(), 30);
@@ -606,7 +617,7 @@ describe('verified command execution', () => {
   });
   it('sends trigger requests once and distinguishes settings verification from an event acknowledgement', async () => {
     const link = fakeLink();
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     await controller.execute('desk', 'effect', { name: 'lightning', brightness: 0 });
     link.send.mockClear();
     const result = await controller.execute('desk', 'effect-trigger', {});
@@ -634,7 +645,7 @@ describe('verified command execution', () => {
   });
   it('preserves 150c tint across CCT changes and rejects tint on 200x before any traffic', async () => {
     const link = fakeLink();
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     await expect(controller.execute('back', 'gm', { value: 32 })).resolves.toMatchObject({
       gm: 30,
       cct: 3200,
@@ -646,7 +657,7 @@ describe('verified command execution', () => {
     expect(link.send).toHaveBeenCalledTimes(count);
   });
   it('clamps relative controls and maps named colors through actual HSI', async () => {
-    const controller = new VerifiedController(config, fakeLink());
+    const controller = fastController(config, fakeLink());
     await expect(controller.execute('desk', 'increment-brightness', { delta: -10 })).resolves.toMatchObject({
       intensity: 0,
     });
@@ -660,7 +671,7 @@ describe('verified command execution', () => {
   });
   it('prevalidates the whole batch, broadcasts once, and reports actual states', async () => {
     const link = fakeLink();
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     await expect(controller.batch(['back', 'desk'], 'hsi', { hue: 120, saturation: 100 })).rejects.toThrow(
       'does not support'
     );
@@ -675,7 +686,7 @@ describe('verified command execution', () => {
   it('rejects unequal broadcast settings before writes and repairs missing batch delivery', async () => {
     const link = fakeLink();
     link.state.intensity = 30;
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     await expect(controller.batch(['desk', 'back'], 'cct', { kelvin: 3200 }, true)).rejects.toThrow('identical');
     expect(link.send).not.toHaveBeenCalled();
     link.send.mockResolvedValueOnce(undefined);
@@ -686,7 +697,7 @@ describe('verified command execution', () => {
   });
   it('enables advertised profiles on both models and refuses unsupported or thermally locked changes', async () => {
     const link = fakeLink();
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     await expect(controller.fan('back', 'off')).rejects.toThrow('does not advertise');
     await expect(controller.fan('desk', 'max')).rejects.toThrow('does not advertise');
     expect(link.send).not.toHaveBeenCalled();
@@ -707,7 +718,7 @@ describe('verified command execution', () => {
     const directory = mkdtempSync(path.join(tmpdir(), 'amaran-library-test-'));
     dirs.push(directory);
     const link = fakeLink();
-    const controller = new VerifiedController(config, link, new LocalLibrary(directory));
+    const controller = fastController(config, link, new LocalLibrary(directory));
     await expect(
       controller.execute('back', 'effect', {
         name: 'pulsing',
@@ -738,7 +749,7 @@ describe('verified command execution', () => {
       'no animation speed'
     );
     expect(link.send).toHaveBeenCalledTimes(writes);
-    const restarted = new VerifiedController(config, link, new LocalLibrary(directory));
+    const restarted = fastController(config, link, new LocalLibrary(directory));
     await expect(restarted.execute('back', 'effect-stop', {})).resolves.toMatchObject({
       mode: 'cct',
       cct: 3200,
@@ -759,7 +770,7 @@ describe('verified command execution', () => {
       const fan = link.fans.get(address);
       if (fan && payload[9] === 0x89 && payload[8] === 5) fan.speed = 0;
     });
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     for (const key of ['desk', 'back']) {
       await expect(controller.fan(key, 'medium')).resolves.toMatchObject({
         mode: 5,
@@ -776,7 +787,7 @@ describe('verified command execution', () => {
     const fan = link.fans.get(10);
     if (!fan) throw new Error('Missing test fan');
     for (const name of Object.keys(FAN_MODES)) fan.supported[parseFanMode(name)] = true;
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     expect((await controller.fan('back')).allowedModes).toEqual(Object.keys(FAN_MODES));
     for (const [name, code] of Object.entries(FAN_MODES)) {
       await expect(
@@ -793,7 +804,7 @@ describe('verified command execution', () => {
     fan.supported.manual = true;
     fan.supported.off = true;
     link.state.sleep = false;
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     await expect(controller.fan('desk', 'manual')).rejects.toThrow('explicit RPM');
     await expect(controller.fan('desk', 'smart', undefined, 2200)).rejects.toThrow('only valid');
     await expect(controller.fan('desk', undefined, undefined, 2200)).rejects.toThrow('requires manual');
@@ -815,7 +826,7 @@ describe('verified command execution', () => {
       await send(address, payload);
       if (payload[8] === 0) fan.speed = 1200;
     });
-    await expect(new VerifiedController(config, link).fan('back', 'manual', undefined, 2200)).rejects.toThrow(
+    await expect(fastController(config, link).fan('back', 'manual', undefined, 2200)).rejects.toThrow(
       'mode/RPM did not verify'
     );
     expect(fan.mode).toBe(1);
@@ -827,12 +838,12 @@ describe('verified command execution', () => {
     const back = link.states.get(10);
     if (!back) throw new Error('Missing test state');
     back.sleep = false;
-    await expect(new VerifiedController(config, link).fans(['desk', 'back'], 'off')).rejects.toThrow('stopped cooling');
+    await expect(fastController(config, link).fans(['desk', 'back'], 'off')).rejects.toThrow('stopped cooling');
     expect(link.send).not.toHaveBeenCalled();
   });
   it('prevalidates every fan target before writes and reports partial delivery explicitly', async () => {
     const link = fakeLink();
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     const back = link.fans.get(10);
     if (!back) throw new Error('Missing test fan');
     back.supported.medium = false;
@@ -862,7 +873,7 @@ describe('verified command execution', () => {
       const fan = link.fans.get(address);
       if (fan) fan.highTemperature = true;
     });
-    await expect(new VerifiedController(config, link).fan('back', 'medium')).rejects.toThrow('Thermal protection');
+    await expect(fastController(config, link).fan('back', 'medium')).rejects.toThrow('Thermal protection');
     expect(link.send.mock.calls.map(([, payload]) => payload[9])).toEqual([0x89]);
   });
   it('recovers genuine mode mismatches to Smart without substituting success', async () => {
@@ -874,7 +885,7 @@ describe('verified command execution', () => {
       const fan = link.fans.get(address);
       if (fan && payload[8] === 5) fan.mode = 4;
     });
-    await expect(new VerifiedController(config, link).fan('desk', 'medium')).rejects.toThrow(
+    await expect(fastController(config, link).fan('desk', 'medium')).rejects.toThrow(
       'Smart automatic cooling is confirmed'
     );
     expect(link.fans.get(6)?.mode).toBe(1);
@@ -889,12 +900,12 @@ describe('verified command execution', () => {
     });
     let reads = 0;
     link.readFan.mockImplementation(async () => ({ ...fan, highTemperature: ++reads >= 8 }));
-    await expect(new VerifiedController(config, link).fan('desk', 'medium')).rejects.toThrow('Thermal protection');
+    await expect(fastController(config, link).fan('desk', 'medium')).rejects.toThrow('Thermal protection');
     expect(link.send).toHaveBeenCalledOnce();
   });
   it('retries fan reads and rejects cancelled or empty operations before mutation', async () => {
     const link = fakeLink();
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     link.readFan.mockRejectedValueOnce(new Error('disconnected'));
     await expect(controller.fan('back')).resolves.toMatchObject({ mode: 1, rpmStatus: 'rotation-reported' });
     expect(link.connect).not.toHaveBeenCalled();
@@ -912,9 +923,7 @@ describe('verified command execution', () => {
     link.send.mockImplementation(async () => {
       fan.mode = 4;
     });
-    await expect(new VerifiedController(config, link).fan('desk', 'medium')).rejects.toThrow(
-      'recovery could not be verified'
-    );
+    await expect(fastController(config, link).fan('desk', 'medium')).rejects.toThrow('recovery could not be verified');
     expect(link.send.mock.calls.map(([, payload]) => payload[9])).toEqual([0x89, 0x89]);
   });
   it('cancels remaining fan targets and only performs safe recovery after an in-flight write', async () => {
@@ -926,7 +935,7 @@ describe('verified command execution', () => {
       await send(address, payload);
       if (payload[8] === 5) cancel.abort();
     });
-    await expect(new VerifiedController(config, link).fans(['desk', 'back'], 'medium', cancel.signal)).rejects.toThrow(
+    await expect(fastController(config, link).fans(['desk', 'back'], 'medium', cancel.signal)).rejects.toThrow(
       'Fan batch stopped'
     );
     expect(link.send.mock.calls.map(([address, payload]) => [address, payload[8]])).toEqual([
@@ -940,12 +949,12 @@ describe('verified command execution', () => {
     const fan = link.fans.get(10);
     if (!fan) throw new Error('Missing test fan');
     link.readFan.mockResolvedValue({ ...fan, speed: -1 });
-    await expect(new VerifiedController(config, link).fan('back', 'medium')).rejects.toThrow();
+    await expect(fastController(config, link).fan('back', 'medium')).rejects.toThrow();
     expect(link.send).not.toHaveBeenCalled();
   });
   it('rejects unsupported effect variants and meaningless parameters before traffic', async () => {
     const link = fakeLink();
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     for (const args of [
       { name: 'strobe' },
       { name: 'fire', kelvin: 3200 },
@@ -958,7 +967,7 @@ describe('verified command execution', () => {
   });
   it('fades at bounded cadence, preserves power, and cancels before more writes', async () => {
     const link = fakeLink();
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     await expect(controller.fade(['desk', 'back'], 2, 0.5)).resolves.toMatchObject({
       states: { desk: { intensity: 20, sleep: true }, back: { intensity: 20, sleep: true } },
     });
@@ -981,7 +990,7 @@ describe('verified command execution', () => {
     expect(loaded.find('scenes', 'evening').states.back.gm).toBe(0);
     expect(() => loaded.save('presets', 'Bad', { desk: initial, back: initial })).toThrow('exactly one');
     const link = fakeLink();
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     await expect(
       controller.restore({ back: initial, desk: { ...initial, mode: 'hsi', hue: 120, sat: 100 } })
     ).rejects.toThrow('does not support');
@@ -993,7 +1002,7 @@ describe('verified command execution', () => {
   });
   it('validates model capabilities before sending anything', async () => {
     const link = fakeLink();
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     expect(capabilities(config.lights[0])).toMatchObject({ hsi_support: false, cct_min: 2700, cct_max: 6500 });
     await expect(controller.execute('desk', 'hsi', { hue: 0, saturation: 100, brightness: 1 })).rejects.toThrow(
       'does not support'
@@ -1014,7 +1023,7 @@ describe('verified command execution', () => {
   });
   it('preserves actual brightness when CCT omits brightness', async () => {
     const link = fakeLink();
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     await expect(controller.execute('desk', 'cct', { kelvin: 5600 })).resolves.toMatchObject({
       intensity: 10,
       sleep: false,
@@ -1024,7 +1033,7 @@ describe('verified command execution', () => {
   });
   it('quantizes fractional requests to the fixtures whole-percent dimming resolution', async () => {
     const link = fakeLink();
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     await expect(controller.execute('desk', 'brightness', { value: 1.2 })).resolves.toMatchObject({ intensity: 10 });
     await expect(controller.execute('back', 'cct', { kelvin: 4542, brightness: 1.8 })).resolves.toMatchObject({
       intensity: 20,
@@ -1033,7 +1042,7 @@ describe('verified command execution', () => {
   });
   it('serializes concurrent commands and toggles against fresh state', async () => {
     const link = fakeLink();
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     const results = await Promise.all([
       controller.execute('desk', 'toggle', {}),
       controller.execute('desk', 'toggle', {}),
@@ -1043,7 +1052,7 @@ describe('verified command execution', () => {
   it('retries the current proxy before reconnecting after failed state reads', async () => {
     const link = fakeLink();
     vi.mocked(link.readState).mockRejectedValueOnce(new Error('disconnected'));
-    await expect(new VerifiedController(config, link).execute('desk', 'state', {})).resolves.toMatchObject({
+    await expect(fastController(config, link).execute('desk', 'state', {})).resolves.toMatchObject({
       ...initial,
       observedAt: expect.any(String),
     });
@@ -1052,7 +1061,7 @@ describe('verified command execution', () => {
     vi.mocked(link.readState)
       .mockRejectedValueOnce(new Error('disconnected'))
       .mockRejectedValueOnce(new Error('still disconnected'));
-    await expect(new VerifiedController(config, link).execute('desk', 'state', {})).resolves.toMatchObject({
+    await expect(fastController(config, link).execute('desk', 'state', {})).resolves.toMatchObject({
       ...initial,
       observedAt: expect.any(String),
     });
@@ -1060,7 +1069,7 @@ describe('verified command execution', () => {
   });
   it('keeps a proxy that relays for other fixtures when one fixture is silent', async () => {
     const link = fakeLink();
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     await controller.execute('back', 'state', {});
     const answer = vi.mocked(link.readState).getMockImplementation() as
       | ((address: number) => ReturnType<typeof link.readState>)
@@ -1078,7 +1087,7 @@ describe('verified command execution', () => {
   });
   it('gives up on a command whose readback goes silent without reconnecting a proven proxy', async () => {
     const link = fakeLink();
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     await controller.execute('back', 'state', {});
     const answer = vi.mocked(link.readState).getMockImplementation() as
       | ((address: number) => ReturnType<typeof link.readState>)
@@ -1102,7 +1111,7 @@ describe('verified command execution', () => {
   });
   it('reads fixtures that answered first in snapshots and keeps the requested order', async () => {
     const link = fakeLink();
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     await controller.execute('back', 'state', {});
     vi.mocked(link.readState).mockClear();
     const states = await controller.snapshot(['desk', 'back'], false);
@@ -1111,7 +1120,7 @@ describe('verified command execution', () => {
   });
   it('gives a cooling fixture a single read attempt', async () => {
     const link = fakeLink();
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     await controller.execute('back', 'state', {});
     const answer = vi.mocked(link.readState).getMockImplementation() as
       | ((address: number) => ReturnType<typeof link.readState>)
@@ -1128,7 +1137,7 @@ describe('verified command execution', () => {
   });
   it('does not let replies through an earlier connection vouch for a new one', async () => {
     const link = fakeLink();
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     await controller.execute('back', 'state', {});
     link.ready = false;
     vi.mocked(link.readState).mockRejectedValue(new Error('BLE access response timed out'));
@@ -1137,7 +1146,7 @@ describe('verified command execution', () => {
   });
   it('lets a silent fixture force at most one reconnect per cooldown', async () => {
     const link = fakeLink();
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     vi.mocked(link.readState).mockRejectedValue(new Error('BLE access response timed out'));
     await expect(controller.execute('desk', 'state', {})).rejects.toThrow('timed out');
     expect(link.disconnect).toHaveBeenCalledOnce();
@@ -1146,7 +1155,7 @@ describe('verified command execution', () => {
   });
   it('lets silent fixtures force at most one reconnect a minute between them', async () => {
     const link = fakeLink();
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     vi.mocked(link.readState).mockRejectedValue(new Error('BLE access response timed out'));
     await expect(controller.execute('desk', 'state', {})).rejects.toThrow('timed out');
     await expect(controller.execute('back', 'state', {})).rejects.toThrow('timed out');
@@ -1155,21 +1164,21 @@ describe('verified command execution', () => {
   it('never reports success when writes do not change the actual fixture', async () => {
     const link = fakeLink();
     vi.mocked(link.send).mockResolvedValue(undefined);
-    await expect(new VerifiedController(config, link).execute('desk', 'on', {})).rejects.toThrow('Unable to verify');
+    await expect(fastController(config, link).execute('desk', 'on', {})).rejects.toThrow('Unable to verify');
     expect(link.send).toHaveBeenCalledTimes(3);
   });
   it('does not apply requests cancelled before execution', async () => {
     const link = fakeLink();
     const cancel = new AbortController();
     cancel.abort();
-    await expect(new VerifiedController(config, link).execute('desk', 'on', {}, cancel.signal)).rejects.toThrow();
+    await expect(fastController(config, link).execute('desk', 'on', {}, cancel.signal)).rejects.toThrow();
     expect(link.send).not.toHaveBeenCalled();
   });
   it('does not replay queued manual commands after a failed connection and accepts fresh work on restoration', async () => {
     const link = fakeLink();
     link.ready = false;
     link.connect.mockRejectedValueOnce(new Error('No powered proxy'));
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     const results = await Promise.allSettled([
       controller.execute('desk', 'state', {}),
       controller.execute('desk', 'on', {}),
@@ -1190,7 +1199,7 @@ describe('verified command execution', () => {
       },
     });
     link.ready = false;
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     const results = await Promise.allSettled(Array.from({ length: 32 }, () => controller.execute('desk', 'on', {})));
     for (const result of results) {
       expect(result.status).toBe('rejected');
@@ -1214,7 +1223,7 @@ describe('verified command execution', () => {
           };
         })
     );
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     const server = createBleServer(controller);
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const address = server.address();
@@ -1250,7 +1259,7 @@ describe('verified command execution', () => {
     const link = fakeLink();
     link.ready = false;
     link.connect.mockRejectedValueOnce(new BleUnavailableError('No powered proxy'));
-    const controller = new VerifiedController(config, link);
+    const controller = fastController(config, link);
     const dashboard = new DashboardStore();
     const server = createBleServer(controller, undefined, { dashboard, monitor: true });
     try {
@@ -1332,7 +1341,7 @@ describe('verified command execution', () => {
       },
     } satisfies CircadianDashboardStatus;
     const updateCircadianSettings = vi.fn(async () => circadianStatus);
-    const server = createBleServer(new VerifiedController(config, link), undefined, {
+    const server = createBleServer(fastController(config, link), undefined, {
       circadianStatus: async () => circadianStatus,
       updateCircadianSettings,
     });
@@ -1502,7 +1511,7 @@ describe('verified command execution', () => {
     const library = new LocalLibrary();
     const group = library.createGroup('Fans');
     for (const key of ['desk', 'back']) library.updateGroup(group.id, key, false);
-    const server = createBleServer(new VerifiedController(config, link), library);
+    const server = createBleServer(fastController(config, link), library);
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('Missing server address');
@@ -1570,7 +1579,7 @@ describe('verified command execution', () => {
       })),
     });
     const library = new LocalLibrary();
-    const server = createBleServer(new VerifiedController(config, link, library), library);
+    const server = createBleServer(fastController(config, link, library), library);
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('No test address');
@@ -1608,7 +1617,7 @@ describe('verified command execution', () => {
   it('supports optional API key auth (Bearer + dashboard session cookie) and SSE /events push', async () => {
     const link = fakeLink();
     const library = new LocalLibrary();
-    const server = createBleServer(new VerifiedController(config, link, library), library, { apiKey: 'secret-token' });
+    const server = createBleServer(fastController(config, link, library), library, { apiKey: 'secret-token' });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('No test address');
@@ -1675,7 +1684,7 @@ describe('verified command execution', () => {
     desk.sleep = false;
     back.sleep = false;
     const library = new LocalLibrary(dir);
-    const controller = new VerifiedController(config, link, library);
+    const controller = fastController(config, link, library);
     const server = createBleServer(controller, library);
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const address = server.address();

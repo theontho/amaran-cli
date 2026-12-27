@@ -218,8 +218,14 @@ export class VerifiedController {
   constructor(
     readonly config: MeshConfig,
     readonly link: MeshLink,
-    private readonly history?: SteadyHistory
+    private readonly history?: SteadyHistory,
+    private readonly options?: { delayMs?: (ms: number, signal?: AbortSignal) => Promise<void> }
   ) {}
+
+  private wait(ms: number, signal?: AbortSignal): Promise<void> {
+    if (this.options?.delayMs) return this.options.delayMs(ms, signal);
+    return delay(ms, undefined, { signal });
+  }
 
   async importDeviceKeys(database: string, persist: (config: MeshConfig) => void): Promise<number> {
     return this.serialize(async () => {
@@ -584,7 +590,7 @@ export class VerifiedController {
           cause: error,
         });
       }
-      await delay(200);
+      await this.wait(200, signal);
       const states: Record<string, FixtureState> = {};
       const failures: string[] = [];
       for (const item of prepared) {
@@ -957,7 +963,7 @@ export class VerifiedController {
     try {
       await this.link.send(light.address, fanPacket(desired, rpm));
       for (let attempt = 0; attempt < 5; attempt++) {
-        await delay(300, undefined, { signal });
+        await this.wait(300, signal);
         const state = await this.readFanWithReconnect(light.address, signal);
         if (state.highTemperature) throw new FanThermalError(light);
         if (this.fanMatches(state, desired, rpm)) return state;
@@ -973,7 +979,7 @@ export class VerifiedController {
         if (!recovery.supported.smart) throw new Error('Smart recovery is not advertised');
         if (recovery.mode !== FAN_MODES.smart) {
           await this.link.send(light.address, fanPacket('smart'));
-          await delay(300);
+          await this.wait(300);
           recovery = await this.readFanWithReconnect(light.address);
           if (recovery.highTemperature) throw new FanThermalError(light);
           if (recovery.mode !== FAN_MODES.smart) throw new Error('Smart cooling readback mismatch');
@@ -1217,7 +1223,7 @@ export class VerifiedController {
         }
         signal?.throwIfAborted();
         await this.link.send(item.light.address, item.payload);
-        await delay(200);
+        await this.wait(200, signal);
         const state = await this.link.readState(item.light.address);
         if (this.matches(state, item.expected)) {
           this.heard(item.light.address);
@@ -1227,6 +1233,7 @@ export class VerifiedController {
           `Fixture readback mismatch: wanted ${JSON.stringify(item.expected)}, observed ${JSON.stringify(state)}`
         );
       } catch (error) {
+        if (signal?.aborted) throw error;
         lastError = error;
         console.error(`${item.light.name} attempt ${attempt + 1}/3 failed: ${(error as Error).message}`);
         const mismatch = (error as Error).message.startsWith('Fixture readback mismatch');
@@ -1237,7 +1244,7 @@ export class VerifiedController {
             if (this.link.ready) this.forcedAt = performance.now();
             await this.link.disconnect();
           }
-          await delay(300);
+          await this.wait(300, signal);
         }
       }
     }
@@ -1288,7 +1295,7 @@ export class VerifiedController {
         }
         if (attempt === 0 && this.link.ready) {
           console.error(`BLE telemetry read failed; retrying current proxy: ${(error as Error).message}`);
-          await delay(200);
+          await this.wait(200, signal);
         } else if (this.link.ready && !this.mayReconnectFor(address)) {
           // The proxy relays for other fixtures; this one is silent.
           this.missed(address);

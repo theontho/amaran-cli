@@ -55,10 +55,23 @@ impl Desktop {
 
     /// Runs a command with `--backend desktop --url <server>`.
     fn run(&self, server: &MockLightServer, args: &[&str]) -> Run {
+        self.run_with_env(server, args, &[])
+    }
+
+    /// Runs a command with `--backend desktop --url <server>` and extra environment variables.
+    fn run_with_env(
+        &self,
+        server: &MockLightServer,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> Run {
         let url = server.url();
         let mut full: Vec<&str> = args.to_vec();
         full.extend(["--backend", "desktop", "--url", &url]);
-        self.raw(&full)
+        let path = self.path_env();
+        let mut env = vec![("PATH", path.as_str())];
+        env.extend_from_slice(extra_env);
+        self.cli.run_env(&full, &env, None)
     }
 }
 
@@ -625,8 +638,9 @@ fn withholding_server(
 #[test]
 fn fails_all_light_commands_that_are_never_acknowledged() {
     let desktop = Desktop::new();
+    let fast_timeout = [("AMARAN_DESKTOP_PENDING_TIMEOUT_MS", "200")];
     let server = withholding_server("set_sleep", LIGHT_2, NO_REPLY);
-    let off = desktop.run(&server, &["off", "all"]);
+    let off = desktop.run_with_env(&server, &["off", "all"], &fast_timeout);
     assert_eq!(off.status, 1, "{}", off.output());
     assert_eq!(
         off.stdout,
@@ -639,7 +653,11 @@ fn fails_all_light_commands_that_are_never_acknowledged() {
     assert_eq!(server.state(LIGHT_1)["sleep"], true);
 
     let server = withholding_server("set_system_effect", LIGHT_2, NO_REPLY);
-    let effect = desktop.run(&server, &["effect", "set", "all", "lightning"]);
+    let effect = desktop.run_with_env(
+        &server,
+        &["effect", "set", "all", "lightning"],
+        &fast_timeout,
+    );
     assert_eq!(effect.status, 1, "{}", effect.output());
     // `LightController` resolved on the first reply and printed success.
     assert!(!effect.stdout.contains("set on all"), "{}", effect.stdout);
