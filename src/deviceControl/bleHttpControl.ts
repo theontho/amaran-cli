@@ -76,12 +76,22 @@ export default class BleHttpController {
   }
 
   public async getBulkNodeConfigs(devices: Device[]): Promise<Map<string, Record<string, unknown>> | null> {
-    if (!this.features.state || !this.features.dashboardStatus) {
+    const activeCount = devices.filter((device) => Boolean(device.node_id) && device.disconnected !== true).length;
+    if (!this.features.state || !this.features.dashboardStatus || activeCount <= 1) {
       return null;
     }
-    const response = await this.request<BleCommandResponse>('/dashboard/status', { method: 'GET' });
+    let response: BleCommandResponse;
+    try {
+      response = await this.request<BleCommandResponse>('/dashboard/status', { method: 'GET' });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (message.startsWith('Unable to reach BLE backend') || message.startsWith('BLE backend request timed out')) {
+        throw error;
+      }
+      return null;
+    }
     if (response.ok !== true) {
-      throw new Error(response.error || 'BLE dashboard status query failed');
+      return null;
     }
     const result = z.object({ lighting: z.record(z.unknown()).optional() }).parse(response.result ?? {});
     const lighting = result.lighting ?? {};

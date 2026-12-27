@@ -208,7 +208,12 @@ describe('BLE status, info, and health request efficiency', () => {
     requestPaths.length = 0;
   });
 
-  async function startFakeBle(options: { dashboardStatus: boolean; dropAfterHealth?: boolean }) {
+  async function startFakeBle(options: {
+    dashboardStatus: boolean;
+    dropAfterHealth?: boolean;
+    singleLight?: boolean;
+    failDashboardStatus?: boolean;
+  }) {
     const lights = [
       {
         key: 'key',
@@ -216,12 +221,16 @@ describe('BLE status, info, and health request efficiency', () => {
         model: '200x-s',
         capabilities: { cct_support: true, cct_min: 2500, cct_max: 7500, hsi_support: false },
       },
-      {
-        key: 'accent',
-        name: 'Accent Light',
-        model: '150c',
-        capabilities: { cct_support: true, cct_min: 2500, cct_max: 7500, hsi_support: true, gm_support: true },
-      },
+      ...(options.singleLight
+        ? []
+        : [
+            {
+              key: 'accent',
+              name: 'Accent Light',
+              model: '150c',
+              capabilities: { cct_support: true, cct_min: 2500, cct_max: 7500, hsi_support: true, gm_support: true },
+            },
+          ]),
     ];
     const states: Record<string, Record<string, unknown>> = {
       key: { sleep: false, intensity: 500, mode: 'cct', cct: 5000, observedAt: '2026-01-01T00:00:00Z' },
@@ -257,6 +266,11 @@ describe('BLE status, info, and health request efficiency', () => {
       }
 
       if (pathOnly === '/dashboard/status' && options.dashboardStatus) {
+        if (options.failDashboardStatus) {
+          res.writeHead(503, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'Dashboard readback timed out' }));
+          return;
+        }
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(
           JSON.stringify({
@@ -380,6 +394,39 @@ describe('BLE status, info, and health request efficiency', () => {
       ).rejects.toThrow(/Unable to reach BLE backend/);
     } finally {
       errSpy.mockRestore();
+      logSpy.mockRestore();
+    }
+  });
+
+  it('skips /dashboard/status for a single connected light and uses 1 /lights/:id/state call', async () => {
+    await startFakeBle({ dashboardStatus: true, singleLight: true });
+    const program = new Command();
+    program.exitOverride();
+    registerStatus(program, createBleDeps(baseUrl));
+
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    try {
+      await program.parseAsync(['node', 'test', 'status', '--backend', 'ble', '--url', baseUrl]);
+      expect(requestPaths).toEqual(['/', '/lights/key/state']);
+      expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('Temperature: 5000K'));
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it('falls back to per-light /lights/:id/state when /dashboard/status returns 503', async () => {
+    await startFakeBle({ dashboardStatus: true, failDashboardStatus: true });
+    const program = new Command();
+    program.exitOverride();
+    registerStatus(program, createBleDeps(baseUrl));
+
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    try {
+      await program.parseAsync(['node', 'test', 'status', '--backend', 'ble', '--url', baseUrl]);
+      expect(requestPaths).toEqual(['/', '/dashboard/status', '/lights/key/state', '/lights/accent/state']);
+      expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('Temperature: 5000K'));
+      expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('HSI: Hue:240° Sat:90%'));
+    } finally {
       logSpy.mockRestore();
     }
   });

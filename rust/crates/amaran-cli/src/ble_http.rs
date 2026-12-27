@@ -722,10 +722,35 @@ impl BleHttp {
         &self,
         devices: &[Device],
     ) -> Result<Option<HashMap<String, Map<String, Value>>>, String> {
-        if !self.has("state") || !self.has("dashboardStatus") {
+        let active_count = devices
+            .iter()
+            .filter(|device| {
+                device.get("disconnected") != Some(&Value::Bool(true))
+                    && device
+                        .get("node_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| !id.is_empty())
+            })
+            .count();
+        if !self.has("state") || !self.has("dashboardStatus") || active_count <= 1 {
             return Ok(None);
         }
-        let status = self.get_dashboard_status().await?;
+        let status = match self.request("/dashboard/status", Method::GET, None).await {
+            Ok(response) => {
+                if !ok_true(&response) {
+                    return Ok(None);
+                }
+                response.get("result").cloned()
+            }
+            Err(message) => {
+                if message.starts_with("Unable to reach BLE backend")
+                    || message.starts_with("BLE backend request timed out")
+                {
+                    return Err(message);
+                }
+                return Ok(None);
+            }
+        };
         let lighting = status
             .as_ref()
             .and_then(|value| field(value, "lighting"))

@@ -202,6 +202,8 @@ export function createBleServer(
     return options.luxByModel?.[model] ?? DEFAULT_MAX_LUX_BY_MODEL[model] ?? options.luxCalibration;
   };
   let statusRefresh: Promise<ReturnType<DashboardStore['saveStatus']>> | undefined;
+  let lastLiveStatusAt = 0;
+  const DASHBOARD_FRESH_STATUS_MS = 15_000;
   const refreshStatus = () => {
     if (statusRefresh) return statusRefresh;
     const signal = AbortSignal.timeout(15_000);
@@ -239,6 +241,7 @@ export function createBleServer(
           })
         ),
       });
+      lastLiveStatusAt = Date.now();
       broadcastEvent('status', saved);
       notifyReadyListeners();
       return saved;
@@ -488,12 +491,21 @@ export function createBleServer(
         return;
       }
       if (route === '/dashboard/status' && request.method === 'GET') {
-        const result = await deadline(
-          refreshStatus(),
-          options.dashboardReadbackTimeoutMs ?? 2000,
-          'Dashboard readback'
-        );
-        reply(200, { ok: true, verified: true, result });
+        try {
+          const result = await deadline(
+            refreshStatus(),
+            options.dashboardReadbackTimeoutMs ?? 2000,
+            'Dashboard readback'
+          );
+          reply(200, { ok: true, verified: true, result });
+        } catch (error) {
+          const cached = error instanceof DeadlineError ? dashboard.getStatus() : undefined;
+          if (cached && Date.now() - lastLiveStatusAt <= DASHBOARD_FRESH_STATUS_MS) {
+            reply(200, { ok: true, verified: true, result: cached });
+            return;
+          }
+          throw error;
+        }
         return;
       }
       if (request.method === 'GET' && (route === '/' || route === '/lights' || route === '/health')) {

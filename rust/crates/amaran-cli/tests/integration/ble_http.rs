@@ -665,6 +665,65 @@ fn ble_health_dashboard_and_wait_ready_reuse_initial_health_request() {
 }
 
 #[test]
+fn ble_status_skips_bulk_for_single_light_and_falls_back_when_bulk_errors() {
+    let key = json!({ "sleep": false, "intensity": 455, "mode": "cct", "cct": 5600, "gm": 10, "observedAt": "t" });
+    let back = json!({ "sleep": true, "intensity": 200, "mode": "hsi", "hue": 120, "sat": 80, "observedAt": "t" });
+
+    // 1. Single connected light skips /dashboard/status and uses /lights/:id/state directly.
+    let single_key = key.clone();
+    let single_daemon = FakeDaemon::start(move |req| {
+        let mut base = health(json!({ "state": true, "dashboardStatus": true }));
+        base["lights"] = json!([base["lights"][0]]);
+        match req.url.as_str() {
+            "/" => Response::json(base),
+            "/lights/key/state" => {
+                Response::json(json!({ "ok": true, "verified": true, "result": single_key }))
+            }
+            _ => Response::status(500, r#"{"ok":false,"error":"unexpected request"}"#),
+        }
+    });
+    let single_run = Cli::new().run(&["status", "-u", &single_daemon.url]);
+    assert_eq!(single_run.status, 0, "{}", single_run.output());
+    let single_urls: Vec<String> = single_daemon
+        .requests()
+        .into_iter()
+        .map(|r| r.url)
+        .collect();
+    assert_eq!(single_urls, vec!["/", "/lights/key/state"]);
+
+    // 2. Multi-light /dashboard/status HTTP 503 falls back cleanly to per-light state reads.
+    let fallback_daemon = FakeDaemon::start(move |req| {
+        let base = health(json!({ "state": true, "dashboardStatus": true }));
+        match req.url.as_str() {
+            "/" => Response::json(base),
+            "/dashboard/status" => Response::status(
+                503,
+                r#"{"ok":false,"error":"Dashboard readback timed out"}"#,
+            ),
+            "/lights/key/state" => {
+                Response::json(json!({ "ok": true, "verified": true, "result": key }))
+            }
+            "/lights/back/state" => {
+                Response::json(json!({ "ok": true, "verified": true, "result": back }))
+            }
+            _ => Response::status(404, r#"{"ok":false,"error":"not found"}"#),
+        }
+    });
+    let fallback_run = Cli::new().run(&["status", "-u", &fallback_daemon.url]);
+    assert_eq!(fallback_run.status, 0, "{}", fallback_run.output());
+    let mut fallback_urls: Vec<String> = fallback_daemon
+        .requests()
+        .into_iter()
+        .map(|r| r.url)
+        .collect();
+    assert_eq!(fallback_urls[0], "/");
+    assert_eq!(fallback_urls[1], "/dashboard/status");
+    let mut rest = fallback_urls.split_off(2);
+    rest.sort();
+    assert_eq!(rest, vec!["/lights/back/state", "/lights/key/state"]);
+}
+
+#[test]
 fn toggle_all_routes_through_batch_when_supported() {
     let daemon = basic_daemon(json!({ "batch": true, "toggle": true }));
     let run = Cli::new().run(&["toggle", "all", "-u", &daemon.url]);

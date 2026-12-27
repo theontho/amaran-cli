@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -11,15 +12,23 @@ import type { MeshConfig, MeshLight } from '../ble/storage.js';
 const require = createRequire(import.meta.url);
 
 function createSqliteDatabase(filename: string, statements: string[]): void {
-  const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
-  const db = new DatabaseSync(filename);
-  try {
-    db.exec('BEGIN');
-    for (const sql of statements) db.exec(sql);
-    db.exec('COMMIT');
-  } finally {
-    db.close();
+  const [major, minor] = process.versions.node.split('.').map(Number);
+  if (major > 22 || (major === 22 && minor >= 12)) {
+    const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
+    const db = new DatabaseSync(filename);
+    try {
+      db.exec('BEGIN');
+      for (const sql of statements) db.exec(sql);
+      db.exec('COMMIT');
+    } finally {
+      db.close();
+    }
+    return;
   }
+  execFileSync('sqlite3', [filename], {
+    input: `${statements.join(';\n')};\n`,
+    encoding: 'utf8',
+  });
 }
 
 const SCHEMA_SQL = `
