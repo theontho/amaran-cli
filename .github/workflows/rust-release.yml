@@ -45,6 +45,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100
         with:
           targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          shared-key: release-${{ matrix.target }}
       - name: Check the tag matches the package version
         shell: bash
         run: |
