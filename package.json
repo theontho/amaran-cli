@@ -37,7 +37,7 @@
     "test": "./scripts/test.sh",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
-    "clean": "rm -rf dist",
+    "clean": "rm -rf dist tsconfig.tsbuildinfo",
     "prepublishOnly": "npm run clean && npm run build",
     "lint": "biome lint .",
     "lint:fix": "biome lint --write .",
@@ -48,6 +48,7 @@
     "check:fix": "biome check --write .",
     "typecheck": "tsc --noEmit",
     "verify": "npm run check && npm run lint:deprecations && npm run build && npm test",
+    "verify:fast": "npm run check && npm run typecheck && npm test",
     "prepare": "lefthook install",
     "release": "node scripts/release.js"
   },
