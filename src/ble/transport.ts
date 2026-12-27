@@ -112,6 +112,13 @@ export class MeshTransport {
     return this.initialized && this.peripheral?.state === 'connected';
   }
 
+  subscribeReady(listener: (ready: boolean) => void): () => void {
+    this.events.on('ready', listener);
+    return () => {
+      this.events.removeListener('ready', listener);
+    };
+  }
+
   get connectionStatus(): ConnectionStatus {
     return {
       state: this.resetRequired ? 'recovering' : this.ready ? 'connected' : this.connecting ? 'connecting' : 'offline',
@@ -256,6 +263,7 @@ export class MeshTransport {
         this.output?.removeListener('data', this.notify);
         this.output = undefined;
         this.events.emit('lost');
+        this.events.emit('ready', false);
       });
       this.pendingConnect = peripheral.connectAsync();
       await deadline(this.pendingConnect, 10_000, 'BLE connect');
@@ -292,6 +300,7 @@ export class MeshTransport {
       await this.configureFilter(addresses, 2);
       signal.throwIfAborted();
       this.initialized = true;
+      this.events.emit('ready', this.ready);
       console.error(`Authenticated mesh proxy ready (IV ${this.iv}, source ${this.config.source})`);
       return;
     } catch (error) {
@@ -492,6 +501,7 @@ export class MeshTransport {
     this.closing = true;
     this.initialized = false;
     this.events.emit('lost');
+    this.events.emit('ready', false);
     this.output?.removeListener('data', this.notify);
     const peripheral = this.peripheral;
     const disconnected = () => peripheral?.state === 'disconnected';

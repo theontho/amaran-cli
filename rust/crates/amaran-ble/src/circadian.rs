@@ -29,12 +29,19 @@ pub trait CircadianService: Send + Sync {
     async fn update_settings(&self, _body: Args) -> Result<Value> {
         Err(BleError::msg("Circadian settings are unavailable"))
     }
+    /// Runs one immediate circadian calculation and update cycle.
+    async fn tick(&self) -> Result<Value> {
+        Err(BleError::msg("Circadian tick is unavailable"))
+    }
     /// Computes the multi-curve circadian schedule table and sun times for `GET /dashboard/circadian/table`.
     async fn schedule_table(&self, _query: &BTreeMap<String, String>) -> Result<Value> {
         Err(BleError::msg("Circadian schedule table is unavailable"))
     }
     fn supports_settings(&self) -> bool {
         true
+    }
+    fn supports_tick(&self) -> bool {
+        false
     }
     /// Starts the in-daemon scheduler once the HTTP API is listening.
     fn start(&self) {}
@@ -58,46 +65,78 @@ pub struct CircadianContext {
 /// Builds the circadian service for a daemon.
 pub type CircadianFactory = Box<dyn FnOnce(CircadianContext) -> Arc<dyn CircadianService> + Send>;
 
+#[derive(Default)]
+struct CacheState {
+    generation: u64,
+    entry: Option<(i64, Value)>,
+}
+
 /// Caches `status()` for 30 s and refreshes it after settings changes, as `daemon.ts` does.
 pub struct CachedCircadian {
     inner: Arc<dyn CircadianService>,
-    cache: Mutex<Option<(i64, Value)>>,
+    cache: Mutex<CacheState>,
 }
 
 impl CachedCircadian {
     pub fn new(inner: Arc<dyn CircadianService>) -> Self {
         Self {
             inner,
-            cache: Mutex::new(None),
+            cache: Mutex::new(CacheState::default()),
         }
+    }
+
+    fn invalidate(&self) -> u64 {
+        let mut state = self.cache.lock().unwrap();
+        state.generation = state.generation.wrapping_add(1);
+        state.entry = None;
+        state.generation
+    }
+
+    async fn refresh_cached(&self, generation: u64) -> Result<Value> {
+        let value = self.inner.status().await?;
+        let mut state = self.cache.lock().unwrap();
+        if state.generation == generation {
+            state.entry = Some((now_ms() + 30_000, value.clone()));
+        }
+        Ok(value)
     }
 }
 
 #[async_trait]
 impl CircadianService for CachedCircadian {
     async fn status(&self) -> Result<Value> {
-        if let Some((expires, value)) = self.cache.lock().unwrap().clone()
-            && expires > now_ms()
-        {
-            return Ok(value);
-        }
-        let value = self.inner.status().await?;
-        *self.cache.lock().unwrap() = Some((now_ms() + 30_000, value.clone()));
-        Ok(value)
+        let generation = {
+            let state = self.cache.lock().unwrap();
+            if let Some((expires, value)) = &state.entry
+                && *expires > now_ms()
+            {
+                return Ok(value.clone());
+            }
+            state.generation
+        };
+        self.refresh_cached(generation).await
     }
     async fn update_settings(&self, body: Args) -> Result<Value> {
+        self.invalidate();
         self.inner.update_settings(body).await?;
         self.inner.refresh();
-        *self.cache.lock().unwrap() = None;
-        let value = self.inner.status().await?;
-        *self.cache.lock().unwrap() = Some((now_ms() + 30_000, value.clone()));
-        Ok(value)
+        let generation = self.invalidate();
+        self.refresh_cached(generation).await
+    }
+    async fn tick(&self) -> Result<Value> {
+        self.invalidate();
+        self.inner.tick().await?;
+        let generation = self.invalidate();
+        self.refresh_cached(generation).await
     }
     async fn schedule_table(&self, query: &BTreeMap<String, String>) -> Result<Value> {
         self.inner.schedule_table(query).await
     }
     fn supports_settings(&self) -> bool {
         self.inner.supports_settings()
+    }
+    fn supports_tick(&self) -> bool {
+        self.inner.supports_tick()
     }
     fn start(&self) {
         self.inner.start();
@@ -107,5 +146,66 @@ impl CircadianService for CachedCircadian {
     }
     async fn stop(&self) {
         self.inner.stop().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    struct StaleRaceService {
+        ticks: AtomicUsize,
+        status_calls: AtomicUsize,
+        release_first: Notify,
+    }
+
+    #[async_trait]
+    impl CircadianService for StaleRaceService {
+        async fn status(&self) -> Result<Value> {
+            let call = self.status_calls.fetch_add(1, Ordering::SeqCst);
+            let value = json!({ "tickCount": self.ticks.load(Ordering::SeqCst) });
+            if call == 0 {
+                self.release_first.notified().await;
+            }
+            Ok(value)
+        }
+
+        async fn tick(&self) -> Result<Value> {
+            self.ticks.fetch_add(1, Ordering::SeqCst);
+            Ok(Value::Null)
+        }
+
+        fn supports_tick(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_status_read_does_not_overwrite_post_tick_cache() {
+        let inner = Arc::new(StaleRaceService {
+            ticks: AtomicUsize::new(0),
+            status_calls: AtomicUsize::new(0),
+            release_first: Notify::new(),
+        });
+        let cached = Arc::new(CachedCircadian::new(inner.clone()));
+
+        let stale_reader = {
+            let cached = cached.clone();
+            tokio::spawn(async move { cached.status().await })
+        };
+        tokio::task::yield_now().await;
+
+        let ticked = cached.tick().await.unwrap();
+        assert_eq!(ticked, json!({ "tickCount": 1 }));
+
+        inner.release_first.notify_one();
+        let stale = stale_reader.await.unwrap().unwrap();
+        assert_eq!(stale, json!({ "tickCount": 0 }));
+
+        let current = cached.status().await.unwrap();
+        assert_eq!(current, json!({ "tickCount": 1 }));
     }
 }

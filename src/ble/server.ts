@@ -78,6 +78,7 @@ export function createBleServer(
     circadianStatus?: () => Promise<CircadianDashboardStatus>;
     circadianTable?: (params: URLSearchParams) => Promise<CircadianScheduleTable>;
     updateCircadianSettings?: (value: Record<string, unknown>) => Promise<CircadianDashboardStatus>;
+    circadianTick?: () => Promise<CircadianDashboardStatus>;
     monitor?: boolean;
     dashboardReadbackTimeoutMs?: number;
     dashboardDir?: string;
@@ -116,6 +117,40 @@ export function createBleServer(
     ];
   };
   const programs = new Programs(controller, fanTargets);
+  const readyListeners = new Set<() => void>();
+  const notifyReadyListeners = () => {
+    for (const listener of [...readyListeners]) listener();
+  };
+  const waitForReady = async (waitMs: number, signal?: AbortSignal): Promise<void> => {
+    if (waitMs <= 0 || controller.link.ready || signal?.aborted) return;
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      let fallback: ReturnType<typeof setInterval> | undefined;
+      let unsubscribeLink: (() => void) | undefined;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (fallback) clearInterval(fallback);
+        readyListeners.delete(check);
+        unsubscribeLink?.();
+        signal?.removeEventListener('abort', finish);
+        resolve();
+      };
+      const check = () => {
+        if (controller.link.ready || signal?.aborted) finish();
+      };
+      const timer = setTimeout(finish, waitMs);
+      readyListeners.add(check);
+      unsubscribeLink = controller.link.subscribeReady?.(check);
+      if (!unsubscribeLink) {
+        // Fallback for mock MeshLink implementations without subscribeReady notifications.
+        fallback = setInterval(check, 25);
+      }
+      signal?.addEventListener('abort', finish, { once: true });
+      check();
+    });
+  };
   const sseClients = new Set<ServerResponse>();
   const broadcastEvent = (event: string, data: unknown) => {
     if (!sseClients.size) return;
@@ -204,15 +239,18 @@ export function createBleServer(
         ),
       });
       broadcastEvent('status', saved);
+      notifyReadyListeners();
       return saved;
     })();
     statusRefresh = refresh;
     void refresh.then(
       () => {
         statusRefresh = undefined;
+        notifyReadyListeners();
       },
       () => {
         statusRefresh = undefined;
+        notifyReadyListeners();
       }
     );
     return refresh;
@@ -441,6 +479,13 @@ export function createBleServer(
         reply(200, { ok: true, result: updated });
         return;
       }
+      if (route === '/dashboard/circadian/tick' && request.method === 'POST') {
+        if (!options.circadianTick) throw new Error('Circadian tick is unavailable');
+        const updated = await options.circadianTick();
+        broadcastEvent('changed', { topic: 'circadian' });
+        reply(200, { ok: true, result: updated });
+        return;
+      }
       if (route === '/dashboard/status' && request.method === 'GET') {
         const result = await deadline(
           refreshStatus(),
@@ -451,6 +496,20 @@ export function createBleServer(
         return;
       }
       if (request.method === 'GET' && (route === '/' || route === '/lights' || route === '/health')) {
+        if (route === '/health') {
+          const waitParam = parsedUrl.searchParams.get('wait');
+          if (waitParam !== null) {
+            const parsedWait = /^\d+$/.test(waitParam) ? Number(waitParam) : Number.NaN;
+            if (!Number.isFinite(parsedWait) || parsedWait < 0)
+              throw new Error('wait must be a non-negative integer in milliseconds');
+            const waitMs = Math.min(parsedWait, 60_000);
+            if (waitMs > 0 && !controller.link.ready) {
+              request.setTimeout(0);
+              response.setTimeout(0);
+              await waitForReady(waitMs, cancellation.signal);
+            }
+          }
+        }
         reply(200, {
           ok: true,
           daemon: true,
@@ -484,6 +543,7 @@ export function createBleServer(
             circadianDashboard: !!options.circadianStatus,
             circadianTable: !!options.circadianTable,
             circadianSettings: !!options.updateCircadianSettings,
+            circadianTick: !!options.circadianTick,
             deviceDisconnect: true,
             effectAnimationSpeed: true,
             savedTargetSelection: true,

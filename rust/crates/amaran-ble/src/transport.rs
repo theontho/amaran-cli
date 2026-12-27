@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 use amaran_mesh::crypto::NetworkMessage;
 use amaran_mesh::product::{ProductInfo, decode_product_info};
@@ -106,6 +106,7 @@ struct Inner {
     debug: bool,
     state: Mutex<State>,
     events: broadcast::Sender<Event>,
+    ready_tx: watch::Sender<bool>,
     write_lock: tokio::sync::Mutex<()>,
     connecting: Mutex<Option<SharedResult>>,
     generation: std::sync::atomic::AtomicU64,
@@ -143,6 +144,7 @@ impl MeshTransport {
             MeshCrypto::new(&config.net_key, &config.app_key)?
         };
         let (events, _) = broadcast::channel(256);
+        let (ready_tx, _) = watch::channel(false);
         Ok(Self {
             inner: Arc::new(Inner {
                 config,
@@ -151,6 +153,7 @@ impl MeshTransport {
                 sequences,
                 debug,
                 events,
+                ready_tx,
                 state: Mutex::new(State {
                     peripheral: None,
                     input: None,
@@ -440,6 +443,7 @@ impl Inner {
                 task.abort();
             }
         }
+        let _ = self.ready_tx.send(false);
         self.emit(Event::Lost);
     }
 
@@ -523,6 +527,7 @@ impl Inner {
             st.initialized = true;
             st.iv
         };
+        let _ = self.ready_tx.send(self.ready());
         eprintln!(
             "Authenticated mesh proxy ready (IV {}, source {})",
             iv.map_or_else(|| "undefined".into(), |iv| iv.to_string()),
@@ -933,6 +938,7 @@ impl Inner {
         if let Some(abort) = abort {
             abort.abort_with(BleError::unavailable("BLE connection cancelled", 0));
         }
+        let _ = self.ready_tx.send(false);
         self.emit(Event::Lost);
         if let Some(peripheral) = peripheral
             && peripheral.state() != PeripheralState::Disconnected
@@ -993,6 +999,9 @@ pub(crate) fn hex(data: &[u8]) -> String {
 impl MeshLink for MeshTransport {
     fn ready(&self) -> bool {
         self.inner.ready()
+    }
+    fn subscribe_ready(&self) -> Option<watch::Receiver<bool>> {
+        Some(self.inner.ready_tx.subscribe())
     }
     fn connection_status(&self) -> Option<ConnectionStatus> {
         Some(self.status())

@@ -788,6 +788,18 @@ pub enum BleCommand {
     },
     /// Show daemon connectivity, feature flags and fixture capabilities
     Health(StdOnly),
+    /// Wait until the BLE daemon has an authenticated mesh proxy connection
+    #[command(name = "wait-ready")]
+    WaitReady {
+        /// Maximum wait in seconds (0-60)
+        #[arg(long, value_name = "seconds", default_value = "30")]
+        timeout: String,
+        #[command(flatten)]
+        std: StdOpts,
+    },
+    /// Run one immediate circadian calculation and update cycle inside the daemon
+    #[command(name = "circadian-tick")]
+    CircadianTick(StdOnly),
     /// Import a private lights.json from the previous BLE project (once)
     Import {
         config: String,

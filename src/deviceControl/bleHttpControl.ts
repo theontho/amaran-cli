@@ -80,6 +80,34 @@ export default class BleHttpController {
     }
   }
 
+  public async waitReady(waitMs: number, callback?: CommandCallback) {
+    try {
+      const bounded = Math.max(0, Math.min(60_000, Math.round(waitMs)));
+      const response = await this.request<BleLightsResponse>(
+        `/health?wait=${bounded}`,
+        { method: 'GET' },
+        Math.max(REQUEST_TIMEOUT_MS, bounded + 5_000)
+      );
+      if (response.ok !== true) throw new Error(response.error || 'BLE backend returned an error');
+      callback?.(true, 'OK', { data: response });
+    } catch (error) {
+      callback?.(false, (error as Error).message);
+    }
+  }
+
+  public async triggerCircadianTick(callback?: CommandCallback) {
+    try {
+      const response = await this.request<BleCommandResponse>('/dashboard/circadian/tick', {
+        method: 'POST',
+        body: '{}',
+      });
+      if (response.ok !== true) throw new Error(response.error || 'BLE backend returned an error');
+      callback?.(true, 'OK', response.result);
+    } catch (error) {
+      callback?.(false, (error as Error).message);
+    }
+  }
+
   public turnLightOn(nodeId: string, callback?: CommandCallback) {
     return this.postLightCommand(nodeId, 'on', undefined, callback);
   }
@@ -903,14 +931,14 @@ export default class BleHttpController {
     }
   }
 
-  private async request<T>(path: string, init: RequestInit): Promise<T> {
+  private async request<T>(path: string, init: RequestInit, timeoutMs = REQUEST_TIMEOUT_MS): Promise<T> {
     const headers: Record<string, string> = { ...(init.body ? { 'content-type': 'application/json' } : {}) };
     if (this.apiKey) {
       headers.authorization = `Bearer ${this.apiKey}`;
     }
     const url = `${this.baseUrl}${path}`;
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const response = await fetch(url, { ...init, headers, signal: controller.signal });
       const raw = await response.text();
@@ -923,7 +951,7 @@ export default class BleHttpController {
       return data;
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') {
-        throw new Error(`BLE backend request timed out after ${REQUEST_TIMEOUT_MS}ms: ${url}`);
+        throw new Error(`BLE backend request timed out after ${timeoutMs}ms: ${url}`);
       }
       if (error instanceof TypeError) throw new Error(this.formatRequestError(url, error));
       throw error;

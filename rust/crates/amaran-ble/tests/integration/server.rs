@@ -855,6 +855,7 @@ async fn monitor_reconnects_and_refreshes_the_dashboard_without_control_commands
 
 struct FakeCircadian {
     updates: Mutex<Vec<Args>>,
+    ticks: AtomicUsize,
     refreshes: AtomicUsize,
 }
 
@@ -862,7 +863,11 @@ struct FakeCircadian {
 impl CircadianService for FakeCircadian {
     async fn status(&self) -> amaran_ble::Result<Value> {
         Ok(json!({
-            "service": {"active": true, "lastTarget": {"cct": 6002, "intensity": 25}},
+            "service": {
+                "active": true,
+                "tickCount": self.ticks.load(Ordering::SeqCst),
+                "lastTarget": {"cct": 6002, "intensity": 25},
+            },
             "settings": {"curve": "cie-daylight"},
             "schedule": {"intervalMinutes": 15, "intensityLimit": 25},
         }))
@@ -870,6 +875,13 @@ impl CircadianService for FakeCircadian {
     async fn update_settings(&self, body: Args) -> amaran_ble::Result<Value> {
         self.updates.lock().unwrap().push(body);
         self.status().await
+    }
+    async fn tick(&self) -> amaran_ble::Result<Value> {
+        self.ticks.fetch_add(1, Ordering::SeqCst);
+        self.status().await
+    }
+    fn supports_tick(&self) -> bool {
+        true
     }
     fn refresh(&self) {
         self.refreshes.fetch_add(1, Ordering::SeqCst);
@@ -890,9 +902,12 @@ async fn circadian_routes_are_unavailable_without_a_scheduler_and_delegate_when_
         settings.json()["error"],
         "Circadian settings are unavailable"
     );
+    let tick = api.post("/dashboard/circadian/tick", json!({})).await;
+    assert_eq!(tick.json()["error"], "Circadian tick is unavailable");
 
     let fake = Arc::new(FakeCircadian {
         updates: Mutex::new(Vec::new()),
+        ticks: AtomicUsize::new(0),
         refreshes: AtomicUsize::new(0),
     });
     let cached = Arc::new(amaran_ble::circadian::CachedCircadian::new(fake.clone()));
@@ -906,6 +921,7 @@ async fn circadian_routes_are_unavailable_without_a_scheduler_and_delegate_when_
     let health = api.get("/health").await.json();
     assert_eq!(health["features"]["circadianDashboard"], true);
     assert_eq!(health["features"]["circadianSettings"], true);
+    assert_eq!(health["features"]["circadianTick"], true);
     let status = api.get("/dashboard/circadian").await.json();
     assert_eq!(status["ok"], true);
     assert_eq!(status["result"]["service"]["lastTarget"]["cct"], 6002);
@@ -923,6 +939,35 @@ async fn circadian_routes_are_unavailable_without_a_scheduler_and_delegate_when_
         json!({"curve": "physics", "weather": true})
     );
     assert_eq!(fake.refreshes.load(Ordering::SeqCst), 1);
+
+    let ticked = api
+        .post("/dashboard/circadian/tick", json!({}))
+        .await
+        .json();
+    assert_eq!(ticked["ok"], true);
+    assert_eq!(ticked["result"]["service"]["tickCount"], 1);
+    assert_eq!(fake.ticks.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn health_wait_wakes_immediately_when_ready_and_returns_disconnected_on_timeout() {
+    let api = api();
+    assert_eq!(api.get("/health?wait=1000").await.json()["connected"], true);
+
+    let invalid = api.get("/health?wait=nope").await;
+    assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
+
+    api.link.set_ready(false);
+    let timed_out = api.get("/health?wait=50").await.json();
+    assert_eq!(timed_out["connected"], false);
+
+    let link = api.link.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        link.set_ready(true);
+    });
+    let woken = api.get("/health?wait=5000").await.json();
+    assert_eq!(woken["connected"], true);
 }
 
 #[tokio::test(start_paused = true)]
