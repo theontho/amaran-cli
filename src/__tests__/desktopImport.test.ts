@@ -1,7 +1,38 @@
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { desktopDeviceKeys, desktopRows, desktopRowsCli, withDesktopDatabase } from '../ble/desktop.js';
 import { desktopEffectState, desktopState, planDesktopImport } from '../ble/desktopLibrary.js';
 import { LocalLibrary } from '../ble/library.js';
-import type { MeshConfig } from '../ble/storage.js';
+import type { MeshConfig, MeshLight } from '../ble/storage.js';
+
+const require = createRequire(import.meta.url);
+
+function createSqliteDatabase(filename: string, statements: string[]): void {
+  const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
+  const db = new DatabaseSync(filename);
+  try {
+    db.exec('BEGIN');
+    for (const sql of statements) db.exec(sql);
+    db.exec('COMMIT');
+  } finally {
+    db.close();
+  }
+}
+
+const SCHEMA_SQL = `
+  CREATE TABLE mesh (net_key TEXT, app_key TEXT);
+  CREATE TABLE fixtures (uuid TEXT, mac_address TEXT, code TEXT, node_address INTEGER, device_key TEXT);
+  CREATE TABLE scenes (uuid TEXT, name TEXT, update_time INTEGER);
+  CREATE TABLE scene_detail (scene_uuid TEXT, node_name TEXT);
+  CREATE TABLE groups (uuid TEXT, name TEXT, scene_uuid TEXT, update_time INTEGER);
+  CREATE TABLE group_detail (group_uuid TEXT, node_name TEXT);
+  CREATE TABLE quick_shots (uuid TEXT, name TEXT, update_time INTEGER);
+  CREATE TABLE quickshot_detail (quick_shot_id TEXT, node_name TEXT, light_mode INTEGER, parameters TEXT, update_time INTEGER);
+  CREATE TABLE presets (id TEXT, category INTEGER, type INTEGER, name TEXT, data TEXT, update_time INTEGER);
+`;
 
 const light = { key: 'back', name: 'Back', mac: '00:00:00:12:34:56', address: 10, model: '150c' as const };
 const desk = { key: 'desk', name: 'Desk', mac: '00:00:00:65:43:21', address: 6, model: '200x-s' as const };
@@ -243,5 +274,205 @@ describe('Desktop library import', () => {
     );
     library.setNativeGroup(plan.groups[0].id, { address: 0xc100, managed: ['back'], status: 'ready' });
     expect(() => library.importLibrary(plan, true, true)).toThrow('native subscriptions');
+  });
+
+  it('imports a real SQLite database over a single connection and matches CLI fallback', () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'amaran-desktop-test-'));
+    try {
+      const dbPath = path.join(dir, 'desktop.db');
+      const devKeyBack = 'a'.repeat(32);
+      const devKeyDesk = 'b'.repeat(32);
+      createSqliteDatabase(dbPath, [
+        SCHEMA_SQL,
+        `INSERT INTO mesh VALUES ('${config.netKey}', '${config.appKey}')`,
+        `INSERT INTO fixtures VALUES ('aa01', '${desk.mac}', '400Q5', ${desk.address}, '${devKeyDesk}')`,
+        `INSERT INTO fixtures VALUES ('aa02', '${light.mac}', '400J5', ${light.address}, '${devKeyBack}')`,
+        `INSERT INTO scenes VALUES ('bb-01', 'Studio', 1000)`,
+        `INSERT INTO scene_detail VALUES ('bb01', '400Q5-654321'), ('bb01', '400J5-123456')`,
+        `INSERT INTO groups VALUES ('cc01', 'Key', 'bb-01', 1000), ('cc02', 'Implicit', 'bb-01', 1001)`,
+        `INSERT INTO group_detail VALUES ('cc01', '400J5-123456')`,
+        `INSERT INTO quick_shots VALUES ('dd01', 'Evening', 1745000000000)`,
+        `INSERT INTO quickshot_detail VALUES ('dd01', '400J5-123456', 0, '{"cct":3200,"gm":80,"intensity":500,"sleep":false}', 1745000001000)`,
+        `INSERT INTO quickshot_detail VALUES ('dd01', '400Q5-654321', 0, '{"cct":5600,"intensity":750,"sleep":true}', 0)`,
+        `INSERT INTO presets VALUES ('ee01', 2, 14, 'Police', '{"sleep":false,"intensity":50,"frequency":5,"color":1}', 2000)`,
+        `INSERT INTO presets VALUES ('ee02', 1, 1, 'NonEffect', '{}', 2001)`,
+      ]);
+      const multiConfig: MeshConfig = { ...config, lights: [desk, light] };
+
+      const directReport = planDesktopImport(dbPath, multiConfig, 'Desktop');
+      const cliReport = planDesktopImport(dbPath, multiConfig, 'Desktop', desktopRowsCli);
+      expect(directReport).toEqual(cliReport);
+      expect(directReport.errors).toEqual([]);
+      expect(directReport.warnings).toHaveLength(3);
+      expect(directReport.plan.groups).toHaveLength(2);
+      expect(directReport.plan.groups[0].members).toEqual(['desk', 'back']);
+      expect(directReport.plan.groups[1]).toMatchObject({
+        name: 'Desktop: Studio / Key',
+        members: ['back'],
+      });
+      expect(directReport.plan.entries).toHaveLength(2);
+      expect(directReport.plan.entries[0].entry.states.back).toMatchObject({ cct: 3200, gm: -20, intensity: 500 });
+      expect(directReport.plan.entries[0].entry.states.desk).toMatchObject({
+        cct: 5600,
+        intensity: 750,
+        sleep: true,
+        observedAt: new Date(1745000000000).toISOString(),
+      });
+      expect(directReport.plan.entries[1].entry.states.back).toMatchObject({ effect: 'cop-car', palette: 1 });
+
+      // Read-only permissions on the SQLite file must succeed cleanly.
+      chmodSync(dbPath, 0o444);
+      expect(planDesktopImport(dbPath, multiConfig, 'Desktop')).toEqual(directReport);
+
+      // Single-connection device key import & helper APIs.
+      const keyed = desktopDeviceKeys(dbPath, multiConfig);
+      expect(keyed.lights.map((item) => item.deviceKey)).toEqual([devKeyDesk, devKeyBack]);
+      expect(desktopRows(dbPath, 'SELECT uuid FROM scenes')).toHaveLength(1);
+      expect(withDesktopDatabase(dbPath, (read) => read('SELECT uuid FROM scenes'))).toHaveLength(1);
+
+      expect(() => desktopDeviceKeys(dbPath, { ...multiConfig, netKey: 'f'.repeat(32) })).toThrow(
+        'does not match the configured mesh keys'
+      );
+      expect(() =>
+        desktopDeviceKeys(dbPath, {
+          ...multiConfig,
+          lights: [{ key: 'missing', name: 'Missing', mac: 'ff:ff:ff:ff:ff:ff', address: 99, model: '200x' }],
+        })
+      ).toThrow('No matching Device Key for Missing');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('handles corrupt and missing database files cleanly', () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'amaran-desktop-bad-'));
+    try {
+      const corruptPath = path.join(dir, 'corrupt.db');
+      writeFileSync(corruptPath, 'not a valid sqlite database');
+      expect(() => planDesktopImport(corruptPath, config)).toThrow();
+      expect(() => desktopDeviceKeys(corruptPath, config)).toThrow();
+      expect(() => planDesktopImport(path.join(dir, 'does-not-exist.db'), config)).toThrow();
+      expect(() => desktopDeviceKeys(path.join(dir, 'does-not-exist.db'), config)).toThrow();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('scales cleanly across many fixtures, quickshots, duplicate preset names, and model deduplication', () => {
+    const models: MeshLight['model'][] = ['200x', '200x-s', '150c', 'ray-120c'];
+    const manyLights: MeshLight[] = [];
+    const fixtures: unknown[] = [];
+    for (let i = 0; i < 20; i++) {
+      const model = models[Math.floor(i / 5)];
+      const mac = `a4:c1:38:00:00:${(i + 1).toString(16).padStart(2, '0')}`;
+      manyLights.push({
+        key: `light_${i}`,
+        name: `Light ${i}`,
+        mac,
+        address: 4 + i * 2,
+        model,
+      });
+      fixtures.push({
+        uuid: `f000${i.toString(16).padStart(4, '0')}`,
+        mac_address: mac,
+        code: model === '150c' || model === 'ray-120c' ? '400J5' : '400Q5',
+      });
+    }
+    const quickShots: unknown[] = [];
+    const quickshotDetails: unknown[] = [];
+    for (let q = 0; q < 200; q++) {
+      const id = `a000${q.toString(16).padStart(4, '0')}`;
+      quickShots.push({ uuid: id, name: `Shot ${q}`, update_time: 1745000000000 + q });
+      for (let d = 0; d < 5; d++) {
+        const lightIdx = (q + d) % 20;
+        const macTail = `0000${(lightIdx + 1).toString(16).padStart(2, '0')}`;
+        const code = lightIdx >= 10 ? '400J5' : '400Q5';
+        quickshotDetails.push({
+          quick_shot_id: id,
+          node_name: `${code}-${macTail}`,
+          light_mode: 0,
+          parameters: '{"cct":4500,"gm":100,"intensity":400,"sleep":false}',
+          update_time: 1745000000000 + q + d,
+        });
+      }
+    }
+    const presets: unknown[] = [
+      // Pre-occupy "Desktop: Repeat (2)" to verify O(1) duplicate counter still skips pre-existing collisions.
+      {
+        id: '00000001',
+        category: 2,
+        type: 4,
+        name: 'Repeat (2)',
+        data: '{"sleep":false,"intensity":50,"frequency":5,"cct":3200,"gm":100}',
+        update_time: 1,
+      },
+      // Color-only effect must pick first 150c (light_10), not 200x/200x-s.
+      {
+        id: '00000002',
+        category: 2,
+        type: 14,
+        name: 'Color Only',
+        data: '{"sleep":false,"intensity":50,"frequency":5,"color":2}',
+        update_time: 2,
+      },
+      // 9000K effect must pick first ray-120c (light_15).
+      {
+        id: '00000003',
+        category: 2,
+        type: 4,
+        name: 'Extreme CCT',
+        data: '{"sleep":false,"intensity":50,"frequency":5,"cct":9000,"gm":100}',
+        update_time: 3,
+      },
+      // Unrepresentable 12000K effect must still report every light's failure in order.
+      {
+        id: '00000004',
+        category: 2,
+        type: 4,
+        name: 'Too Hot',
+        data: '{"sleep":false,"intensity":50,"frequency":5,"cct":12000,"gm":100}',
+        update_time: 4,
+      },
+    ];
+    for (let i = 0; i < 150; i++) {
+      presets.push({
+        id: `1000${i.toString(16).padStart(4, '0')}`,
+        category: 2,
+        type: 4,
+        name: 'Repeat',
+        data: '{"sleep":false,"intensity":50,"frequency":5,"cct":3200,"gm":100}',
+        update_time: 100 + i,
+      });
+    }
+    const rows: Record<string, unknown[]> = {
+      fixtures,
+      scenes: [],
+      scene_detail: [],
+      groups: [],
+      group_detail: [],
+      quick_shots: quickShots,
+      quickshot_detail: quickshotDetails,
+      presets,
+    };
+    const read = (_database: string, sql: string) => rows[sql.split(' FROM ')[1]];
+    const report = planDesktopImport('unused', { ...config, lights: manyLights }, 'Desktop', read);
+
+    expect(report.errors).toHaveLength(1);
+    expect(report.errors[0]).toContain('Effect preset Too Hot:');
+    for (const l of manyLights) expect(report.errors[0]).toContain(`${l.key}:`);
+
+    const quickshotEntries = report.plan.entries.filter((e) => e.collection === 'quickshots');
+    const presetEntries = report.plan.entries.filter((e) => e.collection === 'presets');
+    expect(quickshotEntries).toHaveLength(200);
+    expect(presetEntries).toHaveLength(153);
+    expect(Object.keys(presetEntries[0].entry.states)).toEqual(['light_0']);
+    expect(Object.keys(presetEntries[1].entry.states)).toEqual(['light_10']);
+    expect(Object.keys(presetEntries[2].entry.states)).toEqual(['light_15']);
+
+    const repeatNames = presetEntries.slice(3).map((e) => e.entry.name);
+    expect(repeatNames[0]).toBe('Desktop: Repeat');
+    expect(repeatNames[1]).toBe('Desktop: Repeat (3)');
+    expect(repeatNames[repeatNames.length - 1]).toBe('Desktop: Repeat (151)');
+    expect(new Set(presetEntries.map((e) => e.entry.name.toLowerCase())).size).toBe(presetEntries.length);
   });
 });

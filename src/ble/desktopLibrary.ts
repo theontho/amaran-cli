@@ -1,15 +1,37 @@
 import { z } from 'zod';
-import { capabilities, validateAction } from './controller.js';
-import { desktopRows } from './desktop.js';
+import { capabilities, isColorModel, validateAction } from './controller.js';
+import { type DesktopQueryReader, desktopRows, withDesktopDatabase } from './desktop.js';
 import { type LibraryImport, SavedStateSchema } from './library.js';
 import type { MeshConfig, MeshLight } from './storage.js';
 import type { FixtureState } from './telink.js';
 
+const ID_RE = /^[0-9a-f-]+$/i;
+const MIN_ISO_YEAR_MS = -62_167_219_200_000; // 0000-01-01T00:00:00.000Z
+const MAX_ISO_YEAR_MS = 253_402_300_799_999; // 9999-12-31T23:59:59.999Z
+
+const CCT_BOUNDS: Record<MeshLight['model'], readonly [number, number]> = {
+  '200x': [2700, 6500],
+  '200x-s': [2700, 6500],
+  '150c': [2500, 7500],
+  'ray-120c': [2300, 10000],
+};
+
 const Id = z
   .string()
-  .regex(/^[0-9a-f-]+$/i)
+  .regex(ID_RE)
   .transform((value) => value.replaceAll('-', '').toLowerCase());
 const Named = z.object({ uuid: Id, name: z.string(), update_time: z.number() });
+const FixtureRow = z.object({ uuid: Id, mac_address: z.string(), code: z.string() });
+const SceneDetailRow = z.object({ scene_uuid: Id, node_name: z.string() });
+const GroupRow = Named.extend({ scene_uuid: z.string() });
+const GroupDetailRow = z.object({ group_uuid: Id, node_name: z.string() });
+const ShotDetailRow = z.object({
+  quick_shot_id: Id,
+  node_name: z.string(),
+  light_mode: z.number().int(),
+  parameters: z.string(),
+  update_time: z.number(),
+});
 const PresetRow = z.object({
   id: Id,
   category: z.number().int(),
@@ -18,6 +40,15 @@ const PresetRow = z.object({
   data: z.string(),
   update_time: z.number().nullable(),
 });
+const PrefixSchema = z.string().trim().min(1).max(30);
+const FixtureRowsSchema = z.array(FixtureRow);
+const NamedRowsSchema = z.array(Named);
+const SceneDetailRowsSchema = z.array(SceneDetailRow);
+const GroupRowsSchema = z.array(GroupRow);
+const GroupDetailRowsSchema = z.array(GroupDetailRow);
+const ShotDetailRowsSchema = z.array(ShotDetailRow);
+const PresetRowsSchema = z.array(PresetRow);
+
 const Params = z
   .object({
     cct: z.number().optional(),
@@ -114,8 +145,106 @@ const DesktopEffects = {
   },
 } as const;
 
+type ParsedParams = z.infer<typeof Params>;
+type ParsedFixture = z.infer<typeof FixtureRow>;
+type ParsedNamed = z.infer<typeof Named>;
+type ParsedGroup = z.infer<typeof GroupRow>;
+type ParsedShotDetail = z.infer<typeof ShotDetailRow>;
+type ParsedPreset = z.infer<typeof PresetRow>;
+
+function normalizeId(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !ID_RE.test(value)) return undefined;
+  return value.replaceAll('-', '').toLowerCase();
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function isInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value);
+}
+
+function compactMac(value: string): string {
+  return value.replace(/[^0-9a-f]/gi, '').toUpperCase();
+}
+
+function parseParamsFast(value: unknown): ParsedParams {
+  if (isPlainRecord(value)) {
+    let cct: number | undefined;
+    let gm: number | undefined;
+    let intensity: number | undefined;
+    let sleep: boolean | undefined;
+    let hue: number | undefined;
+    let sat: number | undefined;
+    let saturation: number | undefined;
+    let valid = true;
+    for (const key in value) {
+      const v = value[key];
+      switch (key) {
+        case 'cct':
+          if (v !== undefined) {
+            if (!isFiniteNumber(v)) valid = false;
+            else cct = v;
+          }
+          break;
+        case 'gm':
+          if (v !== undefined) {
+            if (!isFiniteNumber(v)) valid = false;
+            else gm = v;
+          }
+          break;
+        case 'intensity':
+          if (!isInt(v) || v < 0 || v > 1000) valid = false;
+          else intensity = v;
+          break;
+        case 'sleep':
+          if (typeof v !== 'boolean') valid = false;
+          else sleep = v;
+          break;
+        case 'hue':
+          if (v !== undefined) {
+            if (!isFiniteNumber(v)) valid = false;
+            else hue = v;
+          }
+          break;
+        case 'sat':
+          if (v !== undefined) {
+            if (!isFiniteNumber(v)) valid = false;
+            else sat = v;
+          }
+          break;
+        case 'saturation':
+          if (v !== undefined) {
+            if (!isFiniteNumber(v)) valid = false;
+            else saturation = v;
+          }
+          break;
+        default:
+          valid = false;
+      }
+      if (!valid) break;
+    }
+    if (valid && intensity !== undefined && sleep !== undefined) {
+      return { cct, gm, intensity, sleep, hue, sat, saturation };
+    }
+  }
+  return Params.parse(value);
+}
+
 function effectTint(gm: number): number {
   return Math.round((gm - 100) / 10) * 10;
+}
+
+function finalizeState(state: FixtureState, updated: number): z.infer<typeof SavedStateSchema> {
+  if (updated >= MIN_ISO_YEAR_MS && updated <= MAX_ISO_YEAR_MS) {
+    return state as z.infer<typeof SavedStateSchema>;
+  }
+  return SavedStateSchema.parse(state);
 }
 
 export function desktopEffectState(
@@ -127,43 +256,63 @@ export function desktopEffectState(
   const definition = DesktopEffects[type as keyof typeof DesktopEffects];
   if (!definition) throw new Error(`Unsupported Desktop effect type ${type}`);
   const data = definition.schema.parse(value) as Record<string, number | boolean>;
-  const state: FixtureState = {
-    mode: 'effect',
-    effect: definition.effect,
-    sleep: data.sleep as boolean,
-    intensity: (data.intensity as number) * 10,
-    frequency: data.frequency as number,
-    observedAt: new Date(updated).toISOString(),
-  };
-  if ('speed' in data) state.speed = data.speed as number;
-  if ('trigger_mode' in data) state.trigger = data.trigger_mode as 0 | 1 | 2;
+  const observedAt = new Date(updated).toISOString();
+  const sleep = data.sleep as boolean;
+  const intensity = (data.intensity as number) * 10;
+  const frequency = data.frequency as number;
+  const speed = 'speed' in data ? (data.speed as number) : undefined;
+  const trigger = 'trigger_mode' in data ? (data.trigger_mode as 0 | 1 | 2) : undefined;
+  let cct: number | undefined;
+  let gm: number | undefined;
+  let hue: number | undefined;
+  let sat: number | undefined;
   if ('effect_mode' in data && data.effect_mode === 1) {
-    state.hue = data.hue as number;
-    state.sat = data.sat as number;
+    hue = data.hue as number;
+    sat = data.sat as number;
   } else if ('cct' in data) {
-    state.cct = Math.round((data.cct as number) / 100) * 100;
-    const gm = effectTint(data.gm as number);
-    if (capabilities(light).gm_support) state.gm = gm;
-    else if (gm !== 0) throw new Error(`${light.name} cannot reproduce non-neutral G/M`);
+    cct = Math.round((data.cct as number) / 100) * 100;
+    const tint = effectTint(data.gm as number);
+    if (capabilities(light).gm_support) gm = tint;
+    else if (tint !== 0) throw new Error(`${light.name} cannot reproduce non-neutral G/M`);
   }
-  if ('cct_type' in data) state.palette = data.cct_type as number;
-  if ('color' in data) state.palette = data.color as number;
-  if ('type' in data) state.palette = data.type as number;
-  if (definition.effect === 'party-lights') state.sat = data.sat as number;
+  const palette =
+    'cct_type' in data
+      ? (data.cct_type as number)
+      : 'color' in data
+        ? (data.color as number)
+        : 'type' in data
+          ? (data.type as number)
+          : undefined;
+  if (definition.effect === 'party-lights') sat = data.sat as number;
+  const state: FixtureState = {
+    sleep,
+    intensity,
+    mode: 'effect',
+    ...(cct === undefined ? {} : { cct }),
+    ...(gm === undefined ? {} : { gm }),
+    ...(hue === undefined ? {} : { hue }),
+    ...(sat === undefined ? {} : { sat }),
+    effect: definition.effect,
+    frequency,
+    ...(speed === undefined ? {} : { speed }),
+    ...(trigger === undefined ? {} : { trigger }),
+    ...(palette === undefined ? {} : { palette }),
+    observedAt,
+  };
   const body: Record<string, unknown> = {
     name: state.effect,
     brightness: state.intensity / 10,
     frequency: state.frequency,
-    ...(state.speed === undefined ? {} : { speed: state.speed }),
-    ...(state.trigger === undefined ? {} : { trigger: state.trigger }),
-    ...(state.cct === undefined ? {} : { kelvin: state.cct }),
-    ...(state.gm === undefined ? {} : { gm: state.gm }),
-    ...(state.hue === undefined ? {} : { hue: state.hue }),
-    ...(state.sat === undefined ? {} : { saturation: state.sat }),
-    ...(state.palette === undefined ? {} : { palette: state.palette }),
+    ...(speed === undefined ? {} : { speed }),
+    ...(trigger === undefined ? {} : { trigger }),
+    ...(cct === undefined ? {} : { kelvin: cct }),
+    ...(gm === undefined ? {} : { gm }),
+    ...(hue === undefined ? {} : { hue }),
+    ...(sat === undefined ? {} : { saturation: sat }),
+    ...(palette === undefined ? {} : { palette }),
   };
   validateAction(light, 'effect', body);
-  return SavedStateSchema.parse(state);
+  return finalizeState(state, updated);
 }
 
 export function desktopState(
@@ -172,102 +321,310 @@ export function desktopState(
   value: unknown,
   updated: number
 ): z.infer<typeof SavedStateSchema> {
-  const data = Params.parse(value);
+  const data = parseParamsFast(value);
   const observedAt = new Date(updated).toISOString();
   const intensity = Math.round(data.intensity / 10) * 10;
   let state: FixtureState;
   if (mode === 0 && data.cct !== undefined) {
-    state = { mode: 'cct', cct: Math.round(data.cct / 100) * 100, sleep: data.sleep, intensity, observedAt };
-    if (capabilities(light).gm_support) {
+    const cct = Math.round(data.cct / 100) * 100;
+    let gm: number | undefined;
+    if (isColorModel(light.model)) {
       if (data.gm === undefined || data.gm < 0 || data.gm > 200)
         throw new Error('Expected Desktop tint in 0-200 units');
-      state.gm = Math.round((data.gm - 100) / 10) * 10;
+      gm = Math.round((data.gm - 100) / 10) * 10;
     }
-    validateAction(light, 'cct', {
-      kelvin: state.cct,
-      brightness: intensity / 10,
-      ...(state.gm === undefined ? {} : { gm: state.gm }),
-    });
+    state = {
+      sleep: data.sleep,
+      intensity,
+      mode: 'cct',
+      cct,
+      ...(gm === undefined ? {} : { gm }),
+      observedAt,
+    };
+    const [cctMin, cctMax] = CCT_BOUNDS[light.model];
+    if (cct < cctMin || cct > cctMax) {
+      validateAction(light, 'cct', {
+        kelvin: cct,
+        brightness: intensity / 10,
+        ...(gm === undefined ? {} : { gm }),
+      });
+    }
   } else if (mode === 1 && data.hue !== undefined && (data.sat ?? data.saturation) !== undefined) {
-    state = { mode: 'hsi', hue: data.hue, sat: data.sat ?? data.saturation, sleep: data.sleep, intensity, observedAt };
-    validateAction(light, 'hsi', { hue: state.hue, saturation: state.sat, brightness: intensity / 10 });
+    const sat = data.sat ?? data.saturation;
+    state = { sleep: data.sleep, intensity, mode: 'hsi', hue: data.hue, sat, observedAt };
+    if (!isColorModel(light.model) || data.hue < 0 || data.hue > 360 || (sat as number) < 0 || (sat as number) > 100) {
+      validateAction(light, 'hsi', { hue: state.hue, saturation: state.sat, brightness: intensity / 10 });
+    }
   } else throw new Error(`Unsupported Desktop light mode ${mode}; no settings guessed`);
-  return SavedStateSchema.parse(state);
+  return finalizeState(state, updated);
 }
 
-export function planDesktopImport(database: string, config: MeshConfig, prefix = 'Desktop', read = desktopRows) {
-  z.string().trim().min(1).max(30).parse(prefix);
-  const fixtures = z
-    .array(z.object({ uuid: Id, mac_address: z.string(), code: z.string() }))
-    .parse(read(database, 'SELECT uuid, mac_address, code FROM fixtures'));
+function parseFixturesFast(raw: unknown[]): ParsedFixture[] {
+  if (Array.isArray(raw)) {
+    const out: ParsedFixture[] = new Array(raw.length);
+    let ok = true;
+    for (let i = 0; i < raw.length; i++) {
+      const row = raw[i];
+      if (!isPlainRecord(row)) {
+        ok = false;
+        break;
+      }
+      const uuid = normalizeId(row.uuid);
+      if (uuid === undefined || typeof row.mac_address !== 'string' || typeof row.code !== 'string') {
+        ok = false;
+        break;
+      }
+      out[i] = { uuid, mac_address: row.mac_address, code: row.code };
+    }
+    if (ok) return out;
+  }
+  return FixtureRowsSchema.parse(raw);
+}
+
+function parseNamedFast(raw: unknown[]): ParsedNamed[] {
+  if (Array.isArray(raw)) {
+    const out: ParsedNamed[] = new Array(raw.length);
+    let ok = true;
+    for (let i = 0; i < raw.length; i++) {
+      const row = raw[i];
+      if (!isPlainRecord(row)) {
+        ok = false;
+        break;
+      }
+      const uuid = normalizeId(row.uuid);
+      if (uuid === undefined || typeof row.name !== 'string' || !isFiniteNumber(row.update_time)) {
+        ok = false;
+        break;
+      }
+      out[i] = { uuid, name: row.name, update_time: row.update_time };
+    }
+    if (ok) return out;
+  }
+  return NamedRowsSchema.parse(raw);
+}
+
+function parseMemberIndexFast(
+  raw: unknown[],
+  ownerField: 'scene_uuid' | 'group_uuid',
+  fallbackSchema: typeof SceneDetailRowsSchema | typeof GroupDetailRowsSchema
+): Map<string, string[]> {
+  if (Array.isArray(raw)) {
+    const index = new Map<string, string[]>();
+    let ok = true;
+    for (let i = 0; i < raw.length; i++) {
+      const row = raw[i];
+      if (!isPlainRecord(row)) {
+        ok = false;
+        break;
+      }
+      const owner = normalizeId(row[ownerField]);
+      if (owner === undefined || typeof row.node_name !== 'string') {
+        ok = false;
+        break;
+      }
+      let list = index.get(owner);
+      if (!list) {
+        list = [];
+        index.set(owner, list);
+      }
+      list.push(row.node_name);
+    }
+    if (ok) return index;
+  }
+  fallbackSchema.parse(raw);
+  return new Map();
+}
+
+function parseGroupsFast(raw: unknown[]): ParsedGroup[] {
+  if (Array.isArray(raw)) {
+    const out: ParsedGroup[] = new Array(raw.length);
+    let ok = true;
+    for (let i = 0; i < raw.length; i++) {
+      const row = raw[i];
+      if (!isPlainRecord(row)) {
+        ok = false;
+        break;
+      }
+      const uuid = normalizeId(row.uuid);
+      if (
+        uuid === undefined ||
+        typeof row.name !== 'string' ||
+        !isFiniteNumber(row.update_time) ||
+        typeof row.scene_uuid !== 'string'
+      ) {
+        ok = false;
+        break;
+      }
+      out[i] = { uuid, name: row.name, update_time: row.update_time, scene_uuid: row.scene_uuid };
+    }
+    if (ok) return out;
+  }
+  return GroupRowsSchema.parse(raw);
+}
+
+function parseShotDetailsIndexFast(raw: unknown[]): Map<string, ParsedShotDetail[]> {
+  if (Array.isArray(raw)) {
+    const index = new Map<string, ParsedShotDetail[]>();
+    let ok = true;
+    for (let i = 0; i < raw.length; i++) {
+      const row = raw[i];
+      if (!isPlainRecord(row)) {
+        ok = false;
+        break;
+      }
+      const quickShotId = normalizeId(row.quick_shot_id);
+      if (
+        quickShotId === undefined ||
+        typeof row.node_name !== 'string' ||
+        !isInt(row.light_mode) ||
+        typeof row.parameters !== 'string' ||
+        !isFiniteNumber(row.update_time)
+      ) {
+        ok = false;
+        break;
+      }
+      let list = index.get(quickShotId);
+      if (!list) {
+        list = [];
+        index.set(quickShotId, list);
+      }
+      list.push({
+        quick_shot_id: quickShotId,
+        node_name: row.node_name,
+        light_mode: row.light_mode,
+        parameters: row.parameters,
+        update_time: row.update_time,
+      });
+    }
+    if (ok) return index;
+  }
+  ShotDetailRowsSchema.parse(raw);
+  return new Map();
+}
+
+function parsePresetsFast(raw: unknown[]): ParsedPreset[] {
+  if (Array.isArray(raw)) {
+    const out: ParsedPreset[] = new Array(raw.length);
+    let ok = true;
+    for (let i = 0; i < raw.length; i++) {
+      const row = raw[i];
+      if (!isPlainRecord(row)) {
+        ok = false;
+        break;
+      }
+      const id = normalizeId(row.id);
+      const name = typeof row.name === 'string' ? row.name.trim() : '';
+      const updateTime = row.update_time;
+      if (
+        id === undefined ||
+        !isInt(row.category) ||
+        !isInt(row.type) ||
+        name.length === 0 ||
+        typeof row.data !== 'string' ||
+        (updateTime !== null && !isFiniteNumber(updateTime))
+      ) {
+        ok = false;
+        break;
+      }
+      out[i] = {
+        id,
+        category: row.category,
+        type: row.type,
+        name,
+        data: row.data,
+        update_time: updateTime,
+      };
+    }
+    if (ok) return out;
+  }
+  return PresetRowsSchema.parse(raw);
+}
+
+function planDesktopImportWith(config: MeshConfig, prefix: string, read: DesktopQueryReader) {
+  const fixtures = parseFixturesFast(read('SELECT uuid, mac_address, code FROM fixtures'));
+  const lightByMac = new Map<string, MeshLight>();
+  for (const item of config.lights) {
+    const compact = compactMac(item.mac);
+    if (!lightByMac.has(compact)) lightByMac.set(compact, item);
+  }
   const mapping = new Map<string, MeshLight>();
   for (const fixture of fixtures) {
-    const compact = fixture.mac_address.replace(/[^0-9a-f]/gi, '').toUpperCase();
-    const light = config.lights.find((item) => item.mac.replace(/[^0-9a-f]/gi, '').toUpperCase() === compact);
+    const compact = compactMac(fixture.mac_address);
+    const light = lightByMac.get(compact);
     if (light) {
       mapping.set(`${fixture.code}-${compact.slice(-6)}`.toUpperCase(), light);
       mapping.set(fixture.uuid.toUpperCase(), light);
     }
   }
-  const sceneRows = z.array(Named).parse(read(database, 'SELECT uuid, name, update_time FROM scenes'));
-  const sceneDetails = z
-    .array(z.object({ scene_uuid: Id, node_name: z.string() }))
-    .parse(read(database, 'SELECT scene_uuid, node_name FROM scene_detail'));
-  const groups = z
-    .array(Named.extend({ scene_uuid: z.string() }))
-    .parse(read(database, 'SELECT uuid, name, scene_uuid, update_time FROM groups'));
-  const groupDetails = z
-    .array(z.object({ group_uuid: Id, node_name: z.string() }))
-    .parse(read(database, 'SELECT group_uuid, node_name FROM group_detail'));
-  const shots = z.array(Named).parse(read(database, 'SELECT uuid, name, update_time FROM quick_shots'));
-  const details = z
-    .array(
-      z.object({
-        quick_shot_id: Id,
-        node_name: z.string(),
-        light_mode: z.number().int(),
-        parameters: z.string(),
-        update_time: z.number(),
-      })
-    )
-    .parse(
-      read(database, 'SELECT quick_shot_id, node_name, light_mode, parameters, update_time FROM quickshot_detail')
-    );
-  const presets = z
-    .array(PresetRow)
-    .parse(read(database, 'SELECT id, category, type, name, data, update_time FROM presets'))
-    .sort((a, b) => (a.update_time ?? 0) - (b.update_time ?? 0) || a.id.localeCompare(b.id));
+  const sceneRows = parseNamedFast(read('SELECT uuid, name, update_time FROM scenes'));
+  const sceneByUuid = new Map<string, ParsedNamed>();
+  for (const scene of sceneRows) {
+    if (!sceneByUuid.has(scene.uuid)) sceneByUuid.set(scene.uuid, scene);
+  }
+  const sceneDetailsByScene = parseMemberIndexFast(
+    read('SELECT scene_uuid, node_name FROM scene_detail'),
+    'scene_uuid',
+    SceneDetailRowsSchema
+  );
+  const groups = parseGroupsFast(read('SELECT uuid, name, scene_uuid, update_time FROM groups'));
+  const groupDetailsByGroup = parseMemberIndexFast(
+    read('SELECT group_uuid, node_name FROM group_detail'),
+    'group_uuid',
+    GroupDetailRowsSchema
+  );
+  const shots = parseNamedFast(read('SELECT uuid, name, update_time FROM quick_shots'));
+  const detailsByShot = parseShotDetailsIndexFast(
+    read('SELECT quick_shot_id, node_name, light_mode, parameters, update_time FROM quickshot_detail')
+  );
+  const presets = parsePresetsFast(read('SELECT id, category, type, name, data, update_time FROM presets')).sort(
+    (a, b) => (a.update_time ?? 0) - (b.update_time ?? 0) || a.id.localeCompare(b.id)
+  );
   const errors: string[] = [];
   const warnings = [
     'Desktop scenes are workspaces, not lighting snapshots; they are imported as local groups. Native subscriptions and fan profiles are not changed.',
   ];
   const plan: LibraryImport = { groups: [], entries: [] };
   const presetNames = new Set<string>();
+  const nextDuplicateByBase = new Map<string, number>();
   const importedName = (name: string): string => {
     const base = `${prefix}: ${name}`;
-    let candidate = base.slice(0, 80);
-    for (let duplicate = 2; presetNames.has(candidate.toLowerCase()); duplicate++) {
-      const suffix = ` (${duplicate})`;
-      candidate = `${base.slice(0, 80 - suffix.length)}${suffix}`;
+    const trimmedBase = base.slice(0, 80);
+    let candidate = trimmedBase;
+    const baseKey = trimmedBase.toLowerCase();
+    let lower = baseKey;
+    if (presetNames.has(lower)) {
+      const canReuseCounter = baseKey.length === trimmedBase.length;
+      let duplicate = canReuseCounter ? (nextDuplicateByBase.get(baseKey) ?? 2) : 2;
+      while (presetNames.has(lower)) {
+        const suffix = ` (${duplicate})`;
+        candidate = `${base.slice(0, 80 - suffix.length)}${suffix}`;
+        lower = candidate.toLowerCase();
+        duplicate++;
+      }
+      if (canReuseCounter) nextDuplicateByBase.set(baseKey, duplicate);
     }
-    presetNames.add(candidate.toLowerCase());
+    presetNames.add(lower);
     return candidate;
   };
-  const resolve = (names: string[]): string[] => [
-    ...new Set(
-      names.map((name) => {
-        const light = mapping.get(name.toUpperCase());
-        if (!light) throw new Error(`Unmapped fixture ${name}`);
-        return light.key;
-      })
-    ),
-  ];
+  const resolve = (names: string[]): string[] => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const name of names) {
+      const light = mapping.get(name.toUpperCase());
+      if (!light) throw new Error(`Unmapped fixture ${name}`);
+      if (!seen.has(light.key)) {
+        seen.add(light.key);
+        out.push(light.key);
+      }
+    }
+    return out;
+  };
   for (const scene of sceneRows) {
     try {
       plan.groups.push({
         id: `group:desktop:scene:${scene.uuid}`,
         name: `${prefix}: workspace ${scene.name}`,
-        members: resolve(sceneDetails.filter((item) => item.scene_uuid === scene.uuid).map((item) => item.node_name)),
+        members: resolve(sceneDetailsByScene.get(scene.uuid) ?? []),
       });
     } catch (error) {
       errors.push(`Workspace ${scene.name}: ${(error as Error).message}`);
@@ -275,9 +632,9 @@ export function planDesktopImport(database: string, config: MeshConfig, prefix =
   }
   for (const group of groups) {
     try {
-      const workspace = sceneRows.find((item) => item.uuid === group.scene_uuid.replaceAll('-', '').toLowerCase());
-      const members = groupDetails.filter((item) => item.group_uuid === group.uuid).map((item) => item.node_name);
-      if (!members.length) {
+      const workspace = sceneByUuid.get(group.scene_uuid.replaceAll('-', '').toLowerCase());
+      const members = groupDetailsByGroup.get(group.uuid);
+      if (!members?.length) {
         warnings.push(`Skipped empty or implicit Desktop group ${group.name}; membership was not guessed`);
         continue;
       }
@@ -293,8 +650,8 @@ export function planDesktopImport(database: string, config: MeshConfig, prefix =
   for (const shot of shots) {
     try {
       const states: Record<string, z.infer<typeof SavedStateSchema>> = {};
-      const rows = details.filter((item) => item.quick_shot_id === shot.uuid);
-      if (!rows.length) throw new Error('No fixture states');
+      const rows = detailsByShot.get(shot.uuid);
+      if (!rows?.length) throw new Error('No fixture states');
       for (const row of rows) {
         const light = mapping.get(row.node_name.toUpperCase());
         if (!light) throw new Error(`Unmapped fixture ${row.node_name}`);
@@ -314,6 +671,14 @@ export function planDesktopImport(database: string, config: MeshConfig, prefix =
       errors.push(`Quickshot ${shot.name}: ${(error as Error).message}`);
     }
   }
+  const firstLightByModel: MeshLight[] = [];
+  const seenModels = new Set<MeshLight['model']>();
+  for (const light of config.lights) {
+    if (!seenModels.has(light.model)) {
+      seenModels.add(light.model);
+      firstLightByModel.push(light);
+    }
+  }
   for (const preset of presets) {
     if (preset.category !== 2) {
       warnings.push(`Skipped Desktop preset ${preset.name}: category ${preset.category} is not an effect preset`);
@@ -321,21 +686,30 @@ export function planDesktopImport(database: string, config: MeshConfig, prefix =
     }
     try {
       const data = JSON.parse(preset.data);
-      const failures: string[] = [];
+      const updated = preset.update_time ?? 0;
       let selected: { light: MeshLight; state: z.infer<typeof SavedStateSchema> } | undefined;
-      for (const light of config.lights) {
+      for (const light of firstLightByModel) {
         try {
           selected = {
             light,
-            state: desktopEffectState(light, preset.type, data, preset.update_time ?? 0),
+            state: desktopEffectState(light, preset.type, data, updated),
           };
           break;
-        } catch (error) {
-          failures.push(`${light.key}: ${(error as Error).message}`);
+        } catch {
+          // Try next distinct fixture model; full per-light failures are collected only if all models fail.
         }
       }
-      if (!selected)
+      if (!selected) {
+        const failures: string[] = [];
+        for (const light of config.lights) {
+          try {
+            desktopEffectState(light, preset.type, data, updated);
+          } catch (error) {
+            failures.push(`${light.key}: ${(error as Error).message}`);
+          }
+        }
         throw new Error(`No configured fixture can reproduce it (${failures.join('; ') || 'no fixtures configured'})`);
+      }
       plan.entries.push({
         collection: 'presets',
         entry: {
@@ -349,4 +723,17 @@ export function planDesktopImport(database: string, config: MeshConfig, prefix =
     }
   }
   return { plan, errors, warnings };
+}
+
+export function planDesktopImport(
+  database: string,
+  config: MeshConfig,
+  prefix = 'Desktop',
+  read?: (database: string, query: string) => unknown[]
+) {
+  PrefixSchema.parse(prefix);
+  if (read && read !== desktopRows) {
+    return planDesktopImportWith(config, prefix, (query) => read(database, query));
+  }
+  return withDesktopDatabase(database, (query) => planDesktopImportWith(config, prefix, query));
 }
