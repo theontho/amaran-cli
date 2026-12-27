@@ -80,13 +80,21 @@ export class Programs {
   private closed = false;
   private starts: Promise<void> = Promise.resolve();
   private readonly generations = new Map<string, number>();
+  private readonly timeScale: number;
   constructor(
     private readonly controller: Pick<
       VerifiedController,
       'config' | 'snapshot' | 'override' | 'overrideStatus' | 'reserveControl' | 'batch' | 'restore'
     >,
-    private readonly targets: (targets: Program['targets']) => string[]
-  ) {}
+    private readonly targets: (targets: Program['targets']) => string[],
+    options?: { timeScale?: number }
+  ) {
+    this.timeScale = Math.max(0.001, Math.min(1, options?.timeScale ?? 1));
+  }
+
+  private scaledMs(ms: number): number {
+    return ms <= 0 ? 0 : Math.max(1, Math.round(ms * this.timeScale));
+  }
 
   list(): ProgramStatus[] {
     return [...this.jobs.values()].map((job) => structuredClone(job.status));
@@ -222,7 +230,7 @@ export class Programs {
         const timer = setTimeout(() => {
           cleanup();
           reject(new Error('No live samples received for 10 seconds'));
-        }, 10_000);
+        }, this.scaledMs(10_000));
         job.wake = () => {
           cleanup();
           resolve();
@@ -267,10 +275,14 @@ export class Programs {
       const started = Date.now();
       if (program.kind === 'timeline') {
         for (const step of program.steps ?? []) {
-          await delay(Math.max(0, started + step.at * 1000 - Date.now()), undefined, { signal: cancel.signal });
+          await delay(Math.max(0, started + this.scaledMs(step.at * 1000) - Date.now()), undefined, {
+            signal: cancel.signal,
+          });
           await this.command(job, step.action, step.args);
         }
-        await delay(Math.max(0, started + program.duration * 1000 - Date.now()), undefined, { signal: cancel.signal });
+        await delay(Math.max(0, started + this.scaledMs(program.duration * 1000) - Date.now()), undefined, {
+          signal: cancel.signal,
+        });
       } else {
         if (!program.source) throw new Error('Missing media source');
         const sourceCancel = new AbortController();
@@ -281,11 +293,12 @@ export class Programs {
         const durationEnd = new Error('Media duration completed');
         timer = setTimeout(
           () => sourceCancel.abort(new Error('Media capture did not start within 10 seconds')),
-          10_000
+          this.scaledMs(10_000)
         );
         let mediaStarted: number | undefined;
         let smoothed = 0,
           next = 0;
+        const durationMs = this.scaledMs(program.duration * 1000);
         try {
           const samples =
             program.source.kind === 'samples'
@@ -296,9 +309,9 @@ export class Programs {
             if (mediaStarted === undefined) {
               mediaStarted = Date.now();
               clearTimeout(timer);
-              timer = setTimeout(() => sourceCancel.abort(durationEnd), program.duration * 1000);
+              timer = setTimeout(() => sourceCancel.abort(durationEnd), durationMs);
             }
-            if (Date.now() >= mediaStarted + program.duration * 1000) break;
+            if (Date.now() >= mediaStarted + durationMs) break;
             await delay(Math.max(0, next - Date.now()), undefined, { signal: cancel.signal });
             job.status.lastSample = sample;
             if ('rms' in sample) {
@@ -309,7 +322,7 @@ export class Programs {
               if (hex === '000000') await this.command(job, 'brightness', { value: 0 });
               else await this.command(job, 'color', { color: `#${hex}`, brightness: program.maxBrightness });
             }
-            next = Date.now() + 500;
+            next = Date.now() + this.scaledMs(500);
           }
         } catch (error) {
           if (error !== durationEnd || cancel.signal.aborted) throw error;

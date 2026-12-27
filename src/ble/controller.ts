@@ -765,7 +765,7 @@ export class VerifiedController {
       const states: Record<string, FixtureState> = {};
       try {
         for (let step = 1; step <= steps; step++) {
-          await delay(Math.max(0, start + (duration * step) / steps - Date.now()), undefined, { signal });
+          await this.wait(Math.max(0, start + (duration * step) / steps - Date.now()), signal);
           for (const { light, state } of starts) {
             signal?.throwIfAborted();
             const intensity = Math.round((state.intensity + ((target - state.intensity) * step) / steps) / 10) * 10;
@@ -880,7 +880,7 @@ export class VerifiedController {
       start = Date.now();
     try {
       for (let step = 1; step <= steps; step++) {
-        await delay(Math.max(0, start + (duration * step) / steps - Date.now()), undefined, { signal });
+        await this.wait(Math.max(0, start + (duration * step) / steps - Date.now()), signal);
         for (const light of lights) {
           signal?.throwIfAborted();
           const frame = interpolateState(starts[light.key], targets[light.key], step / steps);

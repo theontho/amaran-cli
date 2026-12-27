@@ -156,6 +156,7 @@ export interface CommandDeps {
   saveWsUrl?: (url: string) => void;
   loadConfig?: () => Config | null;
   saveConfig?: (config: Config, changes?: string[]) => void;
+  sleep?: (ms: number) => Promise<void>;
 }
 
 export interface CommandOptions {

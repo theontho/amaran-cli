@@ -1,6 +1,7 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Command } from 'commander';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BleUnavailableError } from '../ble/availability.js';
@@ -69,6 +70,12 @@ const fastControllerOptions = {
 
 function fastController(meshConfig: MeshConfig, link: MeshLink, history?: LocalLibrary): VerifiedController {
   return new VerifiedController(meshConfig, link, history, fastControllerOptions);
+}
+
+function cancellableController(meshConfig: MeshConfig, link: MeshLink): VerifiedController {
+  return new VerifiedController(meshConfig, link, undefined, {
+    delayMs: (ms: number, signal?: AbortSignal) => delay(Math.min(ms, 40), undefined, { signal }),
+  });
 }
 
 function fakeLink() {
@@ -587,10 +594,10 @@ describe('verified command execution', () => {
   });
   it('cancels a transition without restoring its target or sending later frames', async () => {
     const link = fakeLink();
-    const controller = fastController(config, link);
+    const controller = cancellableController(config, link);
     const cancel = new AbortController();
     const operation = controller.transition(['desk'], 'cct', { kelvin: 5600 }, 1, cancel.signal);
-    setTimeout(() => cancel.abort(), 30);
+    setTimeout(() => cancel.abort(), 5);
     await expect(operation).rejects.toThrow('intermediate settings');
     expect(link.send).not.toHaveBeenCalled();
   });
@@ -972,8 +979,8 @@ describe('verified command execution', () => {
       states: { desk: { intensity: 20, sleep: true }, back: { intensity: 20, sleep: true } },
     });
     const cancel = new AbortController();
-    const operation = controller.fade(['desk'], 5, 1, cancel.signal);
-    setTimeout(() => cancel.abort(), 20);
+    const operation = cancellableController(config, link).fade(['desk'], 5, 1, cancel.signal);
+    setTimeout(() => cancel.abort(), 5);
     await expect(operation).rejects.toThrow('intermediate brightness');
     expect(link.state.intensity).toBe(20);
     expect(link.send).toHaveBeenCalledTimes(2);
@@ -1224,7 +1231,7 @@ describe('verified command execution', () => {
         })
     );
     const controller = fastController(config, link);
-    const server = createBleServer(controller);
+    const server = createBleServer(controller, undefined, { dashboardReadbackTimeoutMs: 50 });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('Missing server address');

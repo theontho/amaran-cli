@@ -45,14 +45,16 @@ async function waitFor(predicate: () => boolean) {
   const end = Date.now() + 4000;
   while (!predicate()) {
     if (Date.now() > end) throw new Error('Timed out waiting for program');
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await new Promise((resolve) => setTimeout(resolve, 2));
   }
 }
+
+const FAST_TIME_SCALE = 0.03;
 
 describe('bounded media programs', () => {
   it('accepts validated numeric samples without capturing devices in the daemon', async () => {
     const control = controller();
-    const jobs = new Programs(control, () => ['back']);
+    const jobs = new Programs(control, () => ['back'], { timeScale: FAST_TIME_SCALE });
     const job = await jobs.start({
       kind: 'picker',
       targets: 'all',
@@ -77,11 +79,11 @@ describe('bounded media programs', () => {
   it('starts the media duration after the first frame, not during source initialization', async () => {
     vi.spyOn(media, 'mediaCommand').mockReturnValue({ executable: 'unused', args: [], frameBytes: 4, audio: true });
     vi.spyOn(media, 'mediaSamples').mockImplementation(async function* () {
-      await new Promise((resolve) => setTimeout(resolve, 1200));
+      await new Promise((resolve) => setTimeout(resolve, 45));
       yield { rms: 0.5 };
     });
     const control = controller();
-    const jobs = new Programs(control, () => ['back']);
+    const jobs = new Programs(control, () => ['back'], { timeScale: FAST_TIME_SCALE });
     const job = await jobs.start({
       kind: 'audio',
       targets: 'all',
@@ -120,7 +122,7 @@ describe('bounded media programs', () => {
   });
   it('runs a timeline and restores the original settings and override', async () => {
     const control = controller();
-    const jobs = new Programs(control, () => ['back']);
+    const jobs = new Programs(control, () => ['back'], { timeScale: FAST_TIME_SCALE });
     const job = await jobs.start({
       kind: 'timeline',
       targets: 'all',
@@ -136,7 +138,7 @@ describe('bounded media programs', () => {
   });
   it('manual takeover cancels future cues without restoring over the new intent', async () => {
     const control = controller();
-    const jobs = new Programs(control, () => ['back']);
+    const jobs = new Programs(control, () => ['back'], { timeScale: FAST_TIME_SCALE });
     const job = await jobs.start({
       kind: 'timeline',
       targets: 'all',
@@ -155,7 +157,7 @@ describe('bounded media programs', () => {
   });
   it('newer concurrent requests supersede a queued start for the same targets', async () => {
     const control = controller();
-    const jobs = new Programs(control, () => ['back']);
+    const jobs = new Programs(control, () => ['back'], { timeScale: FAST_TIME_SCALE });
     const program = {
       kind: 'timeline',
       targets: 'all',
@@ -171,7 +173,7 @@ describe('bounded media programs', () => {
   it('surfaces a failed cue and prevents later writes', async () => {
     const control = controller();
     control.batch.mockRejectedValueOnce(new Error('fixture offline'));
-    const jobs = new Programs(control, () => ['back']);
+    const jobs = new Programs(control, () => ['back'], { timeScale: FAST_TIME_SCALE });
     const job = await jobs.start({
       kind: 'timeline',
       targets: 'all',
