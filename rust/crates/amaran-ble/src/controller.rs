@@ -2049,11 +2049,12 @@ impl VerifiedController {
             }
             "simulated-cct" => {
                 if !body.contains_key("brightness") {
-                    return false;
+                    return true;
                 }
                 let caps = capabilities(light);
                 let kelvin = arg(body, "kelvin").unwrap_or(0.0);
                 caps.gm_support
+                    && !body.contains_key("gm")
                     && kelvin >= f64::from(caps.cct_min)
                     && kelvin <= f64::from(caps.cct_max)
             }
@@ -2171,6 +2172,9 @@ impl VerifiedController {
                 return Err(BleError::msg("Invalid native group address"));
             }
 
+            this.ensure_link_ready().await?;
+            check(signal)?;
+
             let defer_hold = !skipped_keys.is_empty();
             if !defer_hold {
                 this.hold_with_steady(
@@ -2182,21 +2186,20 @@ impl VerifiedController {
                 )?;
             }
 
+            let mut attempted_send = false;
             let outcome: Result<(States<FixtureState>, Vec<String>)> = async {
-                this.ensure_link_ready().await.map_err(|error| {
-                    BleError::msg(format!(
-                        "Batch delivery interrupted; some lights may have changed: {error}"
-                    ))
-                })?;
                 let link = &this.inner.link;
                 let delivered = async {
                     if broadcast {
+                        attempted_send = true;
                         link.send(0xffff, &prepared[0].payload).await
                     } else if let (true, Some(address)) = (native, group_address) {
+                        attempted_send = true;
                         link.send(address, &prepared[0].payload).await
                     } else {
                         for item in &prepared {
                             check(signal)?;
+                            attempted_send = true;
                             link.send(item.light.address, &item.payload).await?;
                         }
                         Ok(())
@@ -2279,14 +2282,24 @@ impl VerifiedController {
             }
             .await;
 
-            if defer_hold {
-                let _ = this.hold_with_steady(
-                    &keys,
-                    this.manual_override_minutes(),
-                    false,
-                    true,
-                    steady_batch,
-                );
+            if defer_hold && attempted_send {
+                if outcome.is_ok() {
+                    this.hold_with_steady(
+                        &keys,
+                        this.manual_override_minutes(),
+                        false,
+                        true,
+                        steady_batch,
+                    )?;
+                } else {
+                    let _ = this.hold_with_steady(
+                        &keys,
+                        this.manual_override_minutes(),
+                        false,
+                        true,
+                        steady_batch,
+                    );
+                }
             }
             let (states, failures) = outcome?;
             if !failures.is_empty() {
@@ -3353,6 +3366,9 @@ impl VerifiedController {
                             verified.insert(light.key.clone());
                         }
                         Err(recovered_err) => {
+                            if matches!(recovered_err, BleError::Thermal(_)) {
+                                return Err(wrap_error(light, recovered_err, &verified));
+                            }
                             if first_err.is_none() {
                                 first_err = Some((light.clone(), recovered_err));
                             }
@@ -3365,6 +3381,7 @@ impl VerifiedController {
                 return Err(wrap_error(target, err.clone(), &verified));
             }
 
+            let sent_count = sent.len();
             let mut pending = sent;
             let mut first_failure: Option<(MeshLight, BleError)> = None;
             for _ in 0..5 {
@@ -3417,26 +3434,46 @@ impl VerifiedController {
             }
 
             if let Some((failed_light, send_err, false)) = send_failure {
-                for light in &pending {
-                    let msg = BleError::msg(format!(
-                        "{} fan {} did not verify",
-                        light.name,
-                        if desired == FanMode::Manual {
-                            "mode/RPM"
-                        } else {
-                            "mode"
-                        }
-                    ));
-                    if let Ok(state) = this
-                        .recover_fan_after_failure(light, desired, speed, msg, signal)
+                let mut first_pending_err: Option<(MeshLight, BleError)> = None;
+                for light in pending.drain(..) {
+                    let err = match &first_failure {
+                        Some((f_light, f_err)) if f_light.key == light.key => f_err.clone(),
+                        _ => BleError::msg(format!(
+                            "{} fan {} did not verify",
+                            light.name,
+                            if desired == FanMode::Manual {
+                                "mode/RPM"
+                            } else {
+                                "mode"
+                            }
+                        )),
+                    };
+                    match this
+                        .recover_fan_after_failure(&light, desired, speed, err, signal)
                         .await
                     {
-                        states.insert(light.key.clone(), state);
-                        verified.insert(light.key.clone());
+                        Ok(state) => {
+                            states.insert(light.key.clone(), state);
+                            verified.insert(light.key.clone());
+                        }
+                        Err(recovered_err) => {
+                            if matches!(recovered_err, BleError::Thermal(_)) {
+                                return Err(wrap_error(&light, recovered_err, &verified));
+                            }
+                            if first_pending_err.is_none() {
+                                first_pending_err = Some((light, recovered_err));
+                            }
+                        }
                     }
                 }
                 match this
-                    .recover_fan_after_failure(&failed_light, desired, speed, send_err, signal)
+                    .recover_fan_after_failure(
+                        &failed_light,
+                        desired,
+                        speed,
+                        send_err.clone(),
+                        signal,
+                    )
                     .await
                 {
                     Ok(state) => {
@@ -3446,6 +3483,23 @@ impl VerifiedController {
                     Err(recovered_err) => {
                         return Err(wrap_error(&failed_light, recovered_err, &verified));
                     }
+                }
+                if let Some((err_light, err)) = first_pending_err {
+                    return Err(wrap_error(&err_light, err, &verified));
+                }
+                let unsent_keys: Vec<&str> = to_change[sent_count + 1..]
+                    .iter()
+                    .map(|l| l.key.as_str())
+                    .collect();
+                if !unsent_keys.is_empty() {
+                    return Err(wrap_error(
+                        &failed_light,
+                        BleError::msg(format!(
+                            "{send_err}; remaining targets were not updated: {}",
+                            unsent_keys.join(", ")
+                        )),
+                        &verified,
+                    ));
                 }
             }
 
@@ -3466,6 +3520,8 @@ impl VerifiedController {
                         (light, err)
                     }
                 };
+                let mut target_err: Option<BleError> = None;
+                let mut first_other_err: Option<(MeshLight, BleError)> = None;
                 for light in &pending {
                     let err = if light.key == target.key {
                         cause.clone()
@@ -3488,14 +3544,39 @@ impl VerifiedController {
                             states.insert(light.key.clone(), state);
                             verified.insert(light.key.clone());
                         }
-                        Err(recovered_err) if light.key == target.key => {
-                            return Err(wrap_error(light, recovered_err, &verified));
+                        Err(recovered_err) => {
+                            if matches!(recovered_err, BleError::Thermal(_)) {
+                                return Err(wrap_error(light, recovered_err, &verified));
+                            }
+                            if light.key == target.key {
+                                target_err = Some(recovered_err);
+                            } else if first_other_err.is_none() {
+                                first_other_err = Some((light.clone(), recovered_err));
+                            }
                         }
-                        Err(_) => {}
                     }
                 }
-                if !verified.contains(&target.key) {
-                    return Err(wrap_error(&target, cause, &verified));
+                if let Some(err) = target_err {
+                    return Err(wrap_error(&target, err, &verified));
+                }
+                if let Some((light, err)) = first_other_err {
+                    return Err(wrap_error(&light, err, &verified));
+                }
+                if let Some(unverified) = pending.iter().find(|l| !verified.contains(&l.key)) {
+                    let err = if unverified.key == target.key {
+                        cause
+                    } else {
+                        BleError::msg(format!(
+                            "{} fan {} did not verify",
+                            unverified.name,
+                            if desired == FanMode::Manual {
+                                "mode/RPM"
+                            } else {
+                                "mode"
+                            }
+                        ))
+                    };
+                    return Err(wrap_error(unverified, err, &verified));
                 }
             }
             Ok(in_order(&lights, states))
@@ -3946,7 +4027,17 @@ impl VerifiedController {
                         let caps = capabilities(&light);
                         let needs_white_off = kelvin < f64::from(caps.cct_min) && !caps.hsi_support;
                         if needs_white_off {
-                            match this.read_state(light.address, signal).await {
+                            let state_res = match signal {
+                                Some(sig) => {
+                                    sig.check()?;
+                                    tokio::select! {
+                                        res = this.read_state(light.address, Some(sig)) => res,
+                                        () = sig.cancelled() => Err(sig.reason()),
+                                    }
+                                }
+                                None => this.read_state(light.address, None).await,
+                            };
+                            match state_res {
                                 Ok(state) => Ok(PreRead::Ok(state, None)),
                                 Err(error) if signal.is_some_and(Signal::is_aborted) => Err(error),
                                 Err(error) => Ok(PreRead::Err(error)),
@@ -3954,11 +4045,37 @@ impl VerifiedController {
                         } else {
                             let link_fan = this.inner.link.clone();
                             let addr = light.address;
-                            let (state_res, fan_res) =
-                                tokio::join!(this.read_state(addr, signal), async move {
-                                    let raw = link_fan.read_fan(addr).await?;
-                                    Ok::<_, BleError>(describe_fan(&raw))
-                                });
+                            let state_fut = async {
+                                match signal {
+                                    Some(sig) => {
+                                        sig.check()?;
+                                        tokio::select! {
+                                            res = this.read_state(addr, Some(sig)) => res,
+                                            () = sig.cancelled() => Err(sig.reason()),
+                                        }
+                                    }
+                                    None => this.read_state(addr, None).await,
+                                }
+                            };
+                            let fan_fut = async {
+                                let raw = match signal {
+                                    Some(sig) => {
+                                        sig.check()?;
+                                        tokio::select! {
+                                            res = link_fan.read_fan(addr) => res?,
+                                            () = sig.cancelled() => return Err(sig.reason()),
+                                        }
+                                    }
+                                    None => link_fan.read_fan(addr).await?,
+                                };
+                                Ok::<_, BleError>(describe_fan(&raw))
+                            };
+                            let (state_res, fan_res) = tokio::join!(state_fut, fan_fut);
+                            if let Some(sig) = signal
+                                && sig.is_aborted()
+                            {
+                                return Err(sig.reason());
+                            }
                             match state_res {
                                 Ok(state) => Ok(PreRead::Ok(state, fan_res.ok())),
                                 Err(error) if signal.is_some_and(Signal::is_aborted) => Err(error),
@@ -3967,12 +4084,11 @@ impl VerifiedController {
                         }
                     });
                 }
-                let pre_reads: Vec<PreRead> = stream::iter(pre_futs)
-                    .buffered(MESH_PIPELINE_WIDTH)
-                    .collect::<Vec<Result<PreRead>>>()
-                    .await
-                    .into_iter()
-                    .collect::<Result<Vec<_>>>()?;
+                let mut pre_reads = Vec::with_capacity(to_probe.len());
+                let mut pre_stream = stream::iter(pre_futs).buffered(MESH_PIPELINE_WIDTH);
+                while let Some(item) = pre_stream.next().await {
+                    pre_reads.push(item?);
+                }
 
                 let mut patch = RuntimeUpdate::default();
                 let mut to_apply: Vec<(MeshLight, Strategy, Prepared)> = Vec::new();
@@ -4001,16 +4117,28 @@ impl VerifiedController {
                     }
                     let fan = match fan_opt {
                         Some(fan) => fan,
-                        None => match this.read_fan(light.address, signal).await {
-                            Ok(fan) => fan,
-                            Err(error) if signal.is_some_and(Signal::is_aborted) => {
-                                return Err(error);
+                        None => {
+                            let fan_res = match signal {
+                                Some(sig) => {
+                                    sig.check()?;
+                                    tokio::select! {
+                                        res = this.read_fan(light.address, Some(sig)) => res,
+                                        () = sig.cancelled() => Err(sig.reason()),
+                                    }
+                                }
+                                None => this.read_fan(light.address, None).await,
+                            };
+                            match fan_res {
+                                Ok(fan) => fan,
+                                Err(error) if signal.is_some_and(Signal::is_aborted) => {
+                                    return Err(error);
+                                }
+                                Err(error) => {
+                                    results.insert(light.key, Err(error));
+                                    continue;
+                                }
                             }
-                            Err(error) => {
-                                results.insert(light.key, Err(error));
-                                continue;
-                            }
-                        },
+                        }
                     };
                     if fan.high_temperature {
                         results.insert(

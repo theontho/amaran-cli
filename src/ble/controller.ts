@@ -724,7 +724,14 @@ export class VerifiedController {
           outcomes[light.key] = { ok: true, result: { skipped: true, reason: 'stopped-cooling' } };
           continue;
         }
-        const { strategy, expected, prepared } = this.planAutomaticTarget(light, kelvin, body, state);
+        let planned: ReturnType<VerifiedController['planAutomaticTarget']>;
+        try {
+          planned = this.planAutomaticTarget(light, kelvin, body, state);
+        } catch (error) {
+          outcomes[light.key] = { ok: false, error: error instanceof Error ? error : new Error(String(error)) };
+          continue;
+        }
+        const { strategy, expected, prepared } = planned;
         if (state.mode !== 'effect') steadyBatch[light.key] = state;
         if (this.matches(state, expected)) {
           if (wasAutomaticOff) clearAutoOff[light.key] = false;
@@ -926,9 +933,9 @@ export class VerifiedController {
     const caps = capabilities(light);
     if (action === 'cct') return body.brightness === undefined || (caps.gm_support && body.gm === undefined);
     if (action === 'simulated-cct') {
-      if (body.brightness === undefined) return false;
+      if (body.brightness === undefined) return true;
       const kelvin = Number(body.kelvin);
-      return caps.gm_support && kelvin >= caps.cct_min && kelvin <= caps.cct_max;
+      return caps.gm_support && body.gm === undefined && kelvin >= caps.cct_min && kelvin <= caps.cct_max;
     }
     return true;
   }
@@ -994,6 +1001,9 @@ export class VerifiedController {
       )
         throw new Error('Invalid native group address');
 
+      await this.ensureLinkReady();
+      signal?.throwIfAborted();
+
       const deferHold = skippedKeys.size > 0;
       if (!deferHold) {
         this.hold(keys, this.defaultManualOverrideMinutes, false, true, steadyBatch);
@@ -1001,16 +1011,23 @@ export class VerifiedController {
 
       const states: Record<string, FixtureState> = {};
       const failures: string[] = [];
+      let attemptedSend = false;
+      let failed = false;
       try {
         try {
-          await this.ensureLinkReady();
-          if (broadcast) await this.link.send(0xffff, prepared[0].payload);
-          else if (native) await this.link.send(groupAddress, prepared[0].payload);
-          else
+          if (broadcast) {
+            attemptedSend = true;
+            await this.link.send(0xffff, prepared[0].payload);
+          } else if (native) {
+            attemptedSend = true;
+            await this.link.send(groupAddress, prepared[0].payload);
+          } else {
             for (const item of prepared) {
               signal?.throwIfAborted();
+              attemptedSend = true;
               await this.link.send(item.light.address, item.payload);
             }
+          }
         } catch (error) {
           throw new Error(`Batch delivery interrupted; some lights may have changed: ${(error as Error).message}`, {
             cause: error,
@@ -1056,9 +1073,20 @@ export class VerifiedController {
             failures.push(`${item.light.name}: ${(error as Error).message}`);
           }
         }
+      } catch (error) {
+        failed = true;
+        throw error;
       } finally {
-        if (deferHold) {
-          this.hold(keys, this.defaultManualOverrideMinutes, false, true, steadyBatch);
+        if (deferHold && attemptedSend) {
+          if (failed) {
+            try {
+              this.hold(keys, this.defaultManualOverrideMinutes, false, true, steadyBatch);
+            } catch {
+              // Never mask a thrown BLE batch error with a secondary hold persistence error.
+            }
+          } else {
+            this.hold(keys, this.defaultManualOverrideMinutes, false, true, steadyBatch);
+          }
         }
       }
       if (failures.length)
@@ -1696,6 +1724,7 @@ export class VerifiedController {
             states[light.key] = await this.recoverFanAfterFailure(light, desired, speed, sendFailure.error, signal);
             verified.add(light.key);
           } catch (recoveredError) {
+            if (recoveredError instanceof FanThermalError) wrapFanError(light, recoveredError);
             firstRecoveredErr ??= { light, error: recoveredError };
           }
         }
@@ -1703,6 +1732,7 @@ export class VerifiedController {
         wrapFanError(sendFailure.light, sendFailure.error);
       }
 
+      const sentCount = sent.length;
       let pending = [...sent];
       let firstFailure: { light: MeshLight; error: unknown } | undefined;
       for (let attempt = 0; attempt < 5 && pending.length > 0; attempt++) {
@@ -1747,20 +1777,21 @@ export class VerifiedController {
       }
 
       if (sendFailure) {
+        let firstPendingErr: { light: MeshLight; error: unknown } | undefined;
         for (const light of pending) {
+          const err =
+            firstFailure?.light === light
+              ? firstFailure.error
+              : new Error(`${light.name} fan ${desired === 'manual' ? 'mode/RPM' : 'mode'} did not verify`);
           try {
-            states[light.key] = await this.recoverFanAfterFailure(
-              light,
-              desired,
-              speed,
-              new Error(`${light.name} fan ${desired === 'manual' ? 'mode/RPM' : 'mode'} did not verify`),
-              signal
-            );
+            states[light.key] = await this.recoverFanAfterFailure(light, desired, speed, err, signal);
             verified.add(light.key);
-          } catch {
-            // Keep reporting the primary send failure after attempting recovery on any unverified sent targets.
+          } catch (recoveredError) {
+            if (recoveredError instanceof FanThermalError) wrapFanError(light, recoveredError);
+            firstPendingErr ??= { light, error: recoveredError };
           }
         }
+        pending = [];
         try {
           states[sendFailure.light.key] = await this.recoverFanAfterFailure(
             sendFailure.light,
@@ -1773,6 +1804,19 @@ export class VerifiedController {
         } catch (recoveredError) {
           wrapFanError(sendFailure.light, recoveredError);
         }
+        if (firstPendingErr) {
+          wrapFanError(firstPendingErr.light, firstPendingErr.error);
+        }
+        const unsentKeys = toChange.slice(sentCount + 1).map((l) => l.key);
+        if (unsentKeys.length > 0) {
+          wrapFanError(
+            sendFailure.light,
+            new Error(
+              `${(sendFailure.error as Error).message}; remaining targets were not updated: ${unsentKeys.join(', ')}`,
+              { cause: sendFailure.error }
+            )
+          );
+        }
       }
 
       if (pending.length > 0) {
@@ -1780,6 +1824,8 @@ export class VerifiedController {
         const cause =
           firstFailure?.error ??
           new Error(`${target.name} fan ${desired === 'manual' ? 'mode/RPM' : 'mode'} did not verify`);
+        let targetErr: { error: unknown } | undefined;
+        let firstOtherErr: { light: MeshLight; error: unknown } | undefined;
         for (const light of pending) {
           const err =
             light === target
@@ -1789,11 +1835,21 @@ export class VerifiedController {
             states[light.key] = await this.recoverFanAfterFailure(light, desired, speed, err, signal);
             verified.add(light.key);
           } catch (recoveredError) {
-            if (light === target || !firstFailure) wrapFanError(light, recoveredError);
+            if (recoveredError instanceof FanThermalError) wrapFanError(light, recoveredError);
+            if (light === target) targetErr = { error: recoveredError };
+            else firstOtherErr ??= { light, error: recoveredError };
           }
         }
-        if (firstFailure && !verified.has(target.key)) {
-          wrapFanError(target, cause);
+        if (targetErr) wrapFanError(target, targetErr.error);
+        if (firstOtherErr) wrapFanError(firstOtherErr.light, firstOtherErr.error);
+        const unverified = pending.find((light) => !verified.has(light.key));
+        if (unverified) {
+          wrapFanError(
+            unverified,
+            unverified === target
+              ? cause
+              : new Error(`${unverified.name} fan ${desired === 'manual' ? 'mode/RPM' : 'mode'} did not verify`)
+          );
         }
       }
       return inOrder(lights, states);

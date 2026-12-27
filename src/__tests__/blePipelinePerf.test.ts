@@ -549,4 +549,162 @@ describe('PR 9 BLE pipeline, crypto reuse, library saves, and server safety', ()
     ac.abort(new Error('stop'));
     await expect(mapBounded([1, 2, 3], 2, async (n) => n, ac.signal)).rejects.toThrow('stop');
   });
+
+  it('pre-reads simulated-cct when brightness or native-range gm is omitted so fixture brightness is preserved', async () => {
+    const cfg = makeConfig(2, true);
+    const link = makeTrackedLink(cfg, 0);
+    for (const light of cfg.lights) {
+      link.states.set(light.address, {
+        sleep: false,
+        intensity: 700,
+        mode: 'cct',
+        cct: 4000,
+        gm: 30,
+        observedAt: '2026-01-01T00:00:00.000Z',
+      });
+    }
+    const ctrl = new VerifiedController(cfg, link, new LocalLibrary(), { delayMs: async () => undefined });
+
+    // Below native CCT range with brightness omitted -> MUST pre-read and preserve 70% (700), NOT zero it!
+    link.resetCounters();
+    const res = await ctrl.batch(['light-1'], 'simulated-cct', { kelvin: 2200 });
+    expect(res.states['light-1'].mode).toBe('hsi');
+    expect(res.states['light-1'].intensity).toBe(700);
+    expect(link.stateReads).toBe(2); // 1 pre-read + 1 verify read
+
+    // Native CCT range with explicit brightness but omitted gm on color fixture -> MUST pre-read and preserve gm=30!
+    link.resetCounters();
+    const nativeOmittedGm = await ctrl.batch(['light-2'], 'simulated-cct', { kelvin: 4500, brightness: 80 });
+    expect(nativeOmittedGm.states['light-2'].mode).toBe('cct');
+    expect(nativeOmittedGm.states['light-2'].intensity).toBe(800);
+    expect(nativeOmittedGm.states['light-2'].gm).toBe(30);
+    expect(link.stateReads).toBe(2);
+
+    // Below native CCT range with explicit brightness skips pre-read (HSI does not use gm -> 1 verify read only)
+    link.resetCounters();
+    const hsiExplicit = await ctrl.batch(['light-2'], 'simulated-cct', { kelvin: 2200, brightness: 60 });
+    expect(hsiExplicit.states['light-2'].mode).toBe('hsi');
+    expect(hsiExplicit.states['light-2'].intensity).toBe(600);
+    expect(link.stateReads).toBe(1);
+  });
+
+  it('propagates non-target thermal/recovery failures and rejects when sendFailure leaves unsent fan targets', async () => {
+    // (1a) Target L1 recovers while non-target L2 hits FanThermalError during pending recovery -> MUST reject!
+    const cfg2 = makeConfig(2, true);
+    const linkThermal = makeTrackedLink(cfg2, 0);
+    const ctrlThermal = new VerifiedController(cfg2, linkThermal, undefined, { delayMs: async () => undefined });
+    let l1ReadCount = 0;
+    let l2ReadCount = 0;
+    const baseSendThermal = linkThermal.send.getMockImplementation();
+    linkThermal.send.mockImplementation(async (address, payload) => {
+      if (payload[9] === 0x89) return; // Don't immediately change fan mode so polling fails/loops into recovery
+      if (baseSendThermal) await baseSendThermal(address, payload);
+    });
+    linkThermal.readFan.mockImplementation(async (address) => {
+      const fan = linkThermal.fans.get(address);
+      if (!fan) throw new Error(`Missing test fan ${address}`);
+      if (address === 10) {
+        l1ReadCount++;
+        if (l1ReadCount === 1) return { ...fan, supported: { ...fan.supported } }; // pre-read: smart
+        if (l1ReadCount <= 3) throw new Error('transient L1 fan read error'); // triggers firstFailure on L1
+        return { ...fan, mode: FAN_MODES.silent, supported: { ...fan.supported } }; // L1 recovers in recovery!
+      }
+      l2ReadCount++;
+      if (l2ReadCount === 1) return { ...fan, supported: { ...fan.supported } }; // pre-read: smart
+      if (l2ReadCount === 2) return { ...fan, mode: FAN_MODES.smart, supported: { ...fan.supported } }; // unverified
+      return { ...fan, highTemperature: true, supported: { ...fan.supported } }; // L2 thermal trip in recovery!
+    });
+    await expect(ctrlThermal.fans(['light-1', 'light-2'], 'silent')).rejects.toThrow(
+      /Fan batch stopped at light-2; verified targets: light-1\..*Thermal protection/
+    );
+
+    // (1b) Target L1 recovers while non-target L2 fails recovery (non-thermal) -> MUST reject!
+    const linkRecFail = makeTrackedLink(cfg2, 0);
+    const ctrlRecFail = new VerifiedController(cfg2, linkRecFail, undefined, { delayMs: async () => undefined });
+    let r1 = 0;
+    let r2 = 0;
+    linkRecFail.send.mockImplementation(async () => undefined);
+    linkRecFail.readFan.mockImplementation(async (address) => {
+      const fan = linkRecFail.fans.get(address);
+      if (!fan) throw new Error(`Missing test fan ${address}`);
+      if (address === 10) {
+        r1++;
+        if (r1 === 1) return { ...fan, supported: { ...fan.supported } };
+        if (r1 <= 3) throw new Error('transient L1 fan read error');
+        return { ...fan, mode: FAN_MODES.silent, supported: { ...fan.supported } }; // L1 recovers!
+      }
+      r2++;
+      if (r2 === 1) return { ...fan, supported: { ...fan.supported } };
+      return { ...fan, mode: FAN_MODES.medium, supported: { ...fan.supported } }; // L2 stuck -> recovery fails!
+    });
+    await expect(ctrlRecFail.fans(['light-1', 'light-2'], 'silent')).rejects.toThrow(
+      /Fan batch stopped at light-2; verified targets: light-1\./
+    );
+
+    // (2) sendFailure at L2 leaving L3 unsent while L2 recovers -> MUST reject instead of returning stale L3!
+    const cfg3 = makeConfig(3, true);
+    const linkUnsent = makeTrackedLink(cfg3, 0);
+    const ctrlUnsent = new VerifiedController(cfg3, linkUnsent, undefined, { delayMs: async () => undefined });
+    const baseSendUnsent = linkUnsent.send.getMockImplementation();
+    if (!baseSendUnsent) throw new Error('Missing mock send');
+    const sentFanAddrs: number[] = [];
+    linkUnsent.send.mockImplementation(async (address, payload) => {
+      if (payload[9] === 0x89) sentFanAddrs.push(address);
+      if (address === 11 && payload[9] === 0x89) {
+        // Fixture actually applied silent, but GATT write timed out so loop broke before L3!
+        await baseSendUnsent(address, payload);
+        throw new Error('BLE write timed out');
+      }
+      await baseSendUnsent(address, payload);
+    });
+    await expect(ctrlUnsent.fans(['light-1', 'light-2', 'light-3'], 'silent')).rejects.toThrow(
+      /remaining targets were not updated: light-3/
+    );
+    expect(sentFanAddrs).toEqual([10, 11]); // L3 (addr 12) was never sent
+    expect(linkUnsent.fans.get(12)?.mode).toBe(FAN_MODES.smart);
+  });
+
+  it('does not persist manual override holds when batch("on") fails due to disconnected BLE and never masks BLE errors', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'amaran-disc-hold-'));
+    dirs.push(dir);
+    const lib = new LocalLibrary(dir);
+    const cfg = makeConfig(2, true);
+    const link = makeTrackedLink(cfg, 0);
+    link.ready = false;
+    link.connect.mockRejectedValue(new Error('Bluetooth adapter is offline'));
+    const ctrl = new VerifiedController(cfg, link, lib, { delayMs: async () => undefined });
+
+    await expect(ctrl.batch(['light-1', 'light-2'], 'on', {})).rejects.toThrow('Bluetooth adapter is offline');
+    expect(ctrl.overrideStatus(['light-1', 'light-2'])).toEqual({ 'light-1': 0, 'light-2': 0 });
+    expect(lib.getOverride('light-1')).toBeUndefined();
+    expect(lib.getOverride('light-2')).toBeUndefined();
+    expect(link.send).not.toHaveBeenCalled();
+
+    // If hold() throws inside finally after a mid-batch send failure, the original BLE error must not be masked!
+    link.ready = true;
+    link.send.mockRejectedValueOnce(new Error('primary BLE send error'));
+    vi.spyOn(lib, 'updateRuntime').mockImplementation(() => {
+      throw new Error('disk full');
+    });
+    await expect(ctrl.batch(['light-1', 'light-2'], 'on', {})).rejects.toThrow('primary BLE send error');
+  });
+
+  it('isolates per-light planAutomaticTarget errors in automaticCctBatch without aborting other lights', async () => {
+    const cfg = makeConfig(2, true);
+    const link = makeTrackedLink(cfg, 0);
+    const ctrl = new VerifiedController(cfg, link, new LocalLibrary(), { delayMs: async () => undefined });
+
+    // light-1 has invalid gm (throws inside planAutomaticTarget); light-2 is valid and must still succeed!
+    const outcomes = await ctrl.automaticCctBatch([
+      { key: 'light-1', body: { kelvin: 4400, brightness: 60, gm: 999 } },
+      { key: 'light-2', body: { kelvin: 4400, brightness: 60 } },
+    ]);
+    expect(outcomes['light-1'].ok).toBe(false);
+    expect(outcomes['light-2'].ok).toBe(true);
+    if (outcomes['light-2'].ok && !outcomes['light-2'].result.skipped) {
+      expect(outcomes['light-2'].result.state.cct).toBe(4400);
+    } else {
+      throw new Error('Expected light-2 to apply CCT');
+    }
+  });
 });
