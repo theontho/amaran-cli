@@ -32,6 +32,10 @@ pub struct UnprovisionedDevice {
 pub trait MeshLink: Send + Sync {
     /// Authenticated and connected to a proxy.
     fn ready(&self) -> bool;
+    /// Notifies when `ready()` changes, if supported by this link.
+    fn subscribe_ready(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        None
+    }
     /// Connection diagnostics; `None` for links without backoff state.
     fn connection_status(&self) -> Option<ConnectionStatus> {
         None

@@ -27,6 +27,51 @@ export default function registerBle(program: Command, deps: CommandDeps): void {
   );
   addStandardOptions(
     ble
+      .command('wait-ready')
+      .description('Wait until the BLE daemon has an authenticated mesh proxy connection')
+      .option('--timeout <seconds>', 'Maximum wait in seconds (0-60)', '30')
+  ).action(
+    asyncCommand(async (options: CommandOptions) => {
+      const seconds = Number(options.timeout ?? '30');
+      if (!Number.isFinite(seconds) || seconds < 0 || seconds > 60)
+        throw new Error('Timeout must be between 0 and 60 seconds');
+      const controller = await deps.createController(options.url, options.clientId, options.debug, 'ble');
+      try {
+        const result = (await commandCallbackResult((cb) =>
+          requireBleController(controller).waitReady(Math.round(seconds * 1000), cb)
+        )) as { data?: { connected?: boolean; connection?: { lastError?: string } } };
+        if (result.data?.connected !== true) {
+          const reason = result.data?.connection?.lastError;
+          throw new Error(`BLE daemon is not connected after waiting ${seconds}s${reason ? `: ${reason}` : ''}`);
+        }
+        console.log(JSON.stringify(result, null, 2));
+      } finally {
+        await controller.disconnect();
+      }
+    })
+  );
+  addStandardOptions(
+    ble
+      .command('circadian-tick')
+      .description('Run one immediate circadian calculation and update cycle inside the daemon')
+  ).action(
+    asyncCommand(async (options: CommandOptions) => {
+      const controller = await deps.createController(options.url, options.clientId, options.debug, 'ble');
+      try {
+        console.log(
+          JSON.stringify(
+            await commandCallbackResult((cb) => requireBleController(controller).triggerCircadianTick(cb)),
+            null,
+            2
+          )
+        );
+      } finally {
+        await controller.disconnect();
+      }
+    })
+  );
+  addStandardOptions(
+    ble
       .command('disconnect <device>')
       .description('Mark a fixture disconnected (away) so polling, circadian and bulk commands skip it')
   ).action(

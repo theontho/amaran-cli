@@ -65,6 +65,40 @@ async fn print_result(std: &StdOpts, call: impl AsyncFnOnce(&BleHttp) -> CmdResu
 pub async fn run(command: BleCommand) -> Result<()> {
     match command {
         BleCommand::Health(args) => print_result(&args.std, async |c| c.get_health().await).await,
+        BleCommand::WaitReady { timeout, std } => {
+            let seconds = js::js_number(&timeout);
+            if !seconds.is_finite() || !(0.0..=60.0).contains(&seconds) {
+                bail!("Timeout must be between 0 and 60 seconds");
+            }
+            let wait_ms = (seconds * 1000.0).round() as u64;
+            let controller = create_ble_controller(&std).await?;
+            let data = ok(controller.wait_ready(wait_ms).await)?;
+            let connected = data
+                .as_ref()
+                .and_then(|value| value.get("data"))
+                .and_then(|value| value.get("connected"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            if !connected {
+                let reason = data
+                    .as_ref()
+                    .and_then(|value| value.get("data"))
+                    .and_then(|value| value.get("connection"))
+                    .and_then(|value| value.get("lastError"))
+                    .and_then(Value::as_str);
+                match reason {
+                    Some(reason) => {
+                        bail!("BLE daemon is not connected after waiting {timeout}s: {reason}")
+                    }
+                    None => bail!("BLE daemon is not connected after waiting {timeout}s"),
+                }
+            }
+            print_json(data.as_ref());
+            Ok(())
+        }
+        BleCommand::CircadianTick(args) => {
+            print_result(&args.std, async |c| c.trigger_circadian_tick().await).await
+        }
         BleCommand::Disconnect { device, std } => {
             let controller = create_ble_controller(&std).await?;
             let result = async {

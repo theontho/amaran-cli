@@ -307,6 +307,7 @@ impl Fixtures {
 pub struct FakeLink {
     pub fixtures: Arc<Fixtures>,
     pub ready: AtomicBool,
+    pub ready_tx: watch::Sender<bool>,
     pub sends: Mutex<Vec<(u16, Vec<u8>)>>,
     pub connects: AtomicUsize,
     pub disconnects: AtomicUsize,
@@ -345,9 +346,11 @@ impl FakeLink {
     }
 
     pub fn with_fixtures(fixtures: Arc<Fixtures>) -> Arc<Self> {
+        let (ready_tx, _) = watch::channel(true);
         Arc::new(Self {
             fixtures,
             ready: AtomicBool::new(true),
+            ready_tx,
             sends: Mutex::new(Vec::new()),
             connects: AtomicUsize::new(0),
             disconnects: AtomicUsize::new(0),
@@ -381,6 +384,11 @@ impl FakeLink {
         self.sends.lock().unwrap().clear();
     }
 
+    pub fn set_ready(&self, ready: bool) {
+        self.ready.store(ready, Ordering::SeqCst);
+        let _ = self.ready_tx.send(ready);
+    }
+
     /// Decrements `counter` unless it is zero. A compare-exchange loop works on
     /// every supported toolchain (`fetch_update` is deprecated in newer Rust).
     fn take(counter: &AtomicUsize) -> bool {
@@ -400,6 +408,9 @@ impl MeshLink for FakeLink {
     fn ready(&self) -> bool {
         self.ready.load(Ordering::SeqCst)
     }
+    fn subscribe_ready(&self) -> Option<watch::Receiver<bool>> {
+        Some(self.ready_tx.subscribe())
+    }
     fn connection_status(&self) -> Option<ConnectionStatus> {
         self.status.lock().unwrap().clone()
     }
@@ -408,12 +419,12 @@ impl MeshLink for FakeLink {
         if let Some(error) = self.connect_errors.lock().unwrap().pop_front() {
             return Err(error);
         }
-        self.ready.store(true, Ordering::SeqCst);
+        self.set_ready(true);
         Ok(())
     }
     async fn disconnect(&self) {
         self.disconnects.fetch_add(1, Ordering::SeqCst);
-        self.ready.store(false, Ordering::SeqCst);
+        self.set_ready(false);
     }
     async fn send(&self, address: u16, payload: &[u8]) -> Result<()> {
         self.sends.lock().unwrap().push((address, payload.to_vec()));

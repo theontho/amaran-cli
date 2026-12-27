@@ -127,6 +127,17 @@ impl BleHttp {
         method: Method,
         body: Option<&Value>,
     ) -> Result<Value, String> {
+        self.request_with_timeout(path, method, body, REQUEST_TIMEOUT_MS)
+            .await
+    }
+
+    async fn request_with_timeout(
+        &self,
+        path: &str,
+        method: Method,
+        body: Option<&Value>,
+        timeout_ms: u64,
+    ) -> Result<Value, String> {
         let url = format!("{}{}", self.base_url, path);
         let mut builder = self.client.request(method, &url);
         if let Some(body) = body {
@@ -143,15 +154,12 @@ impl BleHttp {
             let text = response.text().await?;
             Ok::<_, reqwest::Error>((status, text))
         };
-        let (status, raw) = match tokio::time::timeout(
-            Duration::from_millis(REQUEST_TIMEOUT_MS),
-            exchange,
-        )
-        .await
+        let (status, raw) = match tokio::time::timeout(Duration::from_millis(timeout_ms), exchange)
+            .await
         {
             Err(_) => {
                 return Err(format!(
-                    "BLE backend request timed out after {REQUEST_TIMEOUT_MS}ms: {url}"
+                    "BLE backend request timed out after {timeout_ms}ms: {url}"
                 ));
             }
             Ok(Err(error)) if error.is_builder() => {
@@ -395,6 +403,33 @@ impl BleHttp {
             return Err(error_or(&response, "BLE backend returned an error"));
         }
         Ok(Some(json!({ "data": response })))
+    }
+
+    pub async fn wait_ready(&self, wait_ms: u64) -> CmdResult {
+        let bounded = wait_ms.min(60_000);
+        let timeout_ms = REQUEST_TIMEOUT_MS.max(bounded + 5_000);
+        let response = self
+            .request_with_timeout(
+                &format!("/health?wait={bounded}"),
+                Method::GET,
+                None,
+                timeout_ms,
+            )
+            .await?;
+        if !ok_true(&response) {
+            return Err(error_or(&response, "BLE backend returned an error"));
+        }
+        Ok(Some(json!({ "data": response })))
+    }
+
+    pub async fn trigger_circadian_tick(&self) -> CmdResult {
+        let response = self
+            .request("/dashboard/circadian/tick", Method::POST, Some(&json!({})))
+            .await?;
+        if !ok_true(&response) {
+            return Err(error_or(&response, "BLE backend returned an error"));
+        }
+        Ok(response.get("result").cloned())
     }
 
     pub async fn get_dashboard_status(&self) -> CmdResult {

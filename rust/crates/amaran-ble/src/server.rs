@@ -43,6 +43,7 @@ use crate::programs::{Programs, TargetResolver};
 
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
 const DASHBOARD_READBACK_TIMEOUT_MS: u64 = 2000;
+const MAX_HEALTH_WAIT_MS: u64 = 60_000;
 /// Maximum age of a live status snapshot served when a `/dashboard/status` poll
 /// hits the 2 s HTTP wait while the BLE queue is busy (e.g. during a circadian tick).
 const DASHBOARD_FRESH_STATUS_MS: u64 = 15_000;
@@ -166,6 +167,7 @@ struct AppState {
     live_refresh: Arc<Mutex<LiveRefreshState>>,
     monitoring: AtomicBool,
     monitor_stop: Notify,
+    ready_notify: Notify,
     events: broadcast::Sender<SseEvent>,
     events_stop: watch::Sender<bool>,
 }
@@ -275,6 +277,7 @@ impl BleServer {
                 live_refresh,
                 monitoring: AtomicBool::new(false),
                 monitor_stop: Notify::new(),
+                ready_notify: Notify::new(),
                 events,
                 events_stop,
             }),
@@ -306,6 +309,7 @@ impl BleServer {
                 if let Err(error) = refresh_status(&state).await {
                     eprintln!("BLE background readback unavailable: {error}");
                 }
+                state.ready_notify.notify_waiters();
                 if !state.monitoring.load(Ordering::SeqCst) {
                     break;
                 }
@@ -408,7 +412,45 @@ async fn refresh_once(state: &AppState) -> Result<DashboardStatus> {
     if let Some(event) = SseEvent::status(&saved) {
         state.broadcast(event);
     }
+    state.ready_notify.notify_waiters();
     Ok(saved)
+}
+
+async fn wait_for_ready(state: &AppState, wait_ms: u64) {
+    if wait_ms == 0 || state.controller.link().ready() {
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+    let mut rx = state.controller.link().subscribe_ready();
+    loop {
+        if state.controller.link().ready() {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        match rx.as_mut() {
+            Some(watch_rx) => {
+                tokio::select! {
+                    changed = watch_rx.changed() => {
+                        if changed.is_err() {
+                            rx = None;
+                        }
+                    }
+                    () = state.ready_notify.notified() => {}
+                    () = tokio::time::sleep(remaining) => return,
+                }
+            }
+            None => {
+                let step = remaining.min(Duration::from_millis(25));
+                tokio::select! {
+                    () = state.ready_notify.notified() => {}
+                    () = tokio::time::sleep(step) => {}
+                }
+            }
+        }
+    }
 }
 
 fn respond(status: StatusCode, content_type: &str, body: String, cache: &str) -> Response {
@@ -721,6 +763,7 @@ impl AppState {
             "circadianDashboard": circadian.is_some(),
             "circadianTable": circadian.is_some(),
             "circadianSettings": circadian.is_some_and(|c| c.supports_settings()),
+            "circadianTick": circadian.is_some_and(|c| c.supports_tick()),
             "deviceDisconnect": true,
             "effectAnimationSpeed": true,
             "savedTargetSelection": true,
@@ -1135,6 +1178,17 @@ async fn dispatch(
         state.broadcast(SseEvent::changed("circadian"));
         return ok(updated);
     }
+    if route == "/dashboard/circadian/tick" && post {
+        let circadian = state
+            .options
+            .circadian
+            .as_ref()
+            .filter(|circadian| circadian.supports_tick())
+            .ok_or_else(|| BleError::msg("Circadian tick is unavailable"))?;
+        let updated = circadian.tick().await?;
+        state.broadcast(SseEvent::changed("circadian"));
+        return ok(updated);
+    }
     if route == "/dashboard/status" && get {
         let refresh = refresh_status(state);
         match deadline(refresh, DASHBOARD_READBACK_TIMEOUT_MS, "Dashboard readback").await {
@@ -1149,7 +1203,17 @@ async fn dispatch(
             }
         }
     }
-    if get && (route == "/" || route == "/lights" || route == "/health") {
+    if get && (route == "/" || route == "/lights" || route_path == "/health") {
+        if route_path == "/health" {
+            let params = parse_query_params(route_query)?;
+            if let Some(raw_wait) = params.get("wait") {
+                let parsed: u64 = raw_wait.parse().map_err(|_| {
+                    BleError::msg("wait must be a non-negative integer in milliseconds")
+                })?;
+                let wait_ms = parsed.min(MAX_HEALTH_WAIT_MS);
+                wait_for_ready(state, wait_ms).await;
+            }
+        }
         return Ok(reply(StatusCode::OK, state.health()));
     }
     if route == "/effects" && get {

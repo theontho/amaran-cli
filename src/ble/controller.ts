@@ -53,6 +53,7 @@ function inOrder<T>(lights: { key: string }[], states: Record<string, T>): Recor
 export interface MeshLink {
   readonly ready: boolean;
   readonly connectionStatus?: ConnectionStatus;
+  subscribeReady?(listener: (ready: boolean) => void): () => void;
   connect(): Promise<void>;
   disconnect(): Promise<void>;
   send(address: number, payload: Buffer): Promise<void>;

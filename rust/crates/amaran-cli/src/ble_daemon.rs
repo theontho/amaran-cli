@@ -16,6 +16,7 @@ use serde_json::Value;
 use crate::circadian::{live_deps, local_tz, settings_from_config};
 use crate::circadian_scheduler::{
     Calculate, CircadianScheduler, CircadianTarget, SchedulerDeps, TokioTimers,
+    daemon_circadian_settings,
 };
 use crate::config::{Config, home_dir, load_config_in, save_config_in};
 use crate::dashboard_settings::{SettingsDeps, update_circadian_dashboard_settings};
@@ -221,6 +222,21 @@ impl CircadianService for DaemonCircadian {
         }
         result?;
         // The daemon's cache wrapper refreshes the scheduler and re-reads the status.
+        Ok(Value::Null)
+    }
+
+    fn supports_tick(&self) -> bool {
+        true
+    }
+
+    async fn tick(&self) -> BleResult<Value> {
+        let config = load_config_in(&self.config_dir).map_err(|e| BleError::msg(e.to_string()))?;
+        if !daemon_circadian_settings(config.as_ref()).is_some_and(|(enabled, _)| enabled) {
+            return Err(BleError::msg(
+                "In-daemon circadian scheduler is not enabled; switch circadian runner to daemon first",
+            ));
+        }
+        CircadianScheduler::run_once(&self.scheduler).await;
         Ok(Value::Null)
     }
 

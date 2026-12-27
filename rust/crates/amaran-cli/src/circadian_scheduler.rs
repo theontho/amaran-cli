@@ -363,7 +363,7 @@ impl Inner {
         Ok(config)
     }
 
-    async fn run_once(this: &Arc<Self>) {
+    pub async fn run_once(this: &Arc<Self>) {
         let mut done = {
             let mut state = this.state.lock().unwrap();
             match &state.in_flight {

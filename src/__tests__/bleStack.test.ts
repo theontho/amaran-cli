@@ -101,6 +101,7 @@ function fakeLink() {
       },
     ])
   );
+  const readyListeners = new Set<(ready: boolean) => void>();
   const link = {
     ready: true,
     states,
@@ -110,11 +111,19 @@ function fakeLink() {
       if (!state) throw new Error('Missing fixture');
       return state;
     },
+    subscribeReady(listener: (ready: boolean) => void) {
+      readyListeners.add(listener);
+      return () => readyListeners.delete(listener);
+    },
+    setReady(ready: boolean) {
+      link.ready = ready;
+      for (const listener of [...readyListeners]) listener(ready);
+    },
     connect: vi.fn(async () => {
-      link.ready = true;
+      link.setReady(true);
     }),
     disconnect: vi.fn(async () => {
-      link.ready = false;
+      link.setReady(false);
     }),
     readState: vi.fn(async (address: number) => {
       const state = states.get(address);
@@ -1755,6 +1764,69 @@ describe('verified command execution', () => {
       const forced = await commandCallbackResult((cb) => client.reconnectLight('desk', true, cb));
       expect(forced).toMatchObject({ key: 'desk', disconnected: false, verified: false });
       expect(link.readState).not.toHaveBeenCalled();
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+  it('supports GET /health?wait=<ms> readiness wakeup and POST /dashboard/circadian/tick', async () => {
+    const link = fakeLink();
+    link.setReady(false);
+    const tickStatus = {
+      service: { active: true, running: false, intervalSeconds: 60 },
+      settings: {
+        mode: 'in-daemon',
+        curve: 'cie-daylight',
+        locationSource: 'manual',
+        coordinates: null,
+        curveBounds: {
+          cieDaylight: { startKelvin: 2000, endKelvin: 6500 },
+          adaptiveDaylight: { startKelvin: 2000, endKelvin: 6500 },
+          physics: { startKelvin: 2000, endKelvin: 6500 },
+        },
+        weatherEnabled: false,
+        weatherLocation: null,
+        adaptiveBrightnessEnabled: false,
+        manualOverrideMinutes: 30,
+        intensityLimits: { globalMax: 100, byLight: {} },
+      },
+      schedule: {
+        date: '2026-09-13',
+        curve: 'cie-daylight',
+        intervalMinutes: 15,
+        intensityLimit: 100,
+        weather: null,
+        sunTimes: null,
+        points: [],
+      },
+    } as unknown as CircadianDashboardStatus;
+    const circadianTick = vi.fn(async () => tickStatus);
+    const server = createBleServer(fastController(config, link), undefined, { circadianTick });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Missing server address');
+    const base = `http://127.0.0.1:${address.port}`;
+    try {
+      const client = await BleHttpController.connect(base);
+      const invalid = await fetch(`${base}/health?wait=abc`);
+      expect(invalid.status).toBe(400);
+
+      const timeoutHealth = (await commandCallbackResult((cb) => client.waitReady(20, cb))) as {
+        data: { connected: boolean; features: { circadianTick: boolean } };
+      };
+      expect(timeoutHealth.data.connected).toBe(false);
+      expect(timeoutHealth.data.features.circadianTick).toBe(true);
+
+      setTimeout(() => {
+        link.setReady(true);
+      }, 10);
+      const readyHealth = (await commandCallbackResult((cb) => client.waitReady(5000, cb))) as {
+        data: { connected: boolean };
+      };
+      expect(readyHealth.data.connected).toBe(true);
+
+      const ticked = await commandCallbackResult((cb) => client.triggerCircadianTick(cb));
+      expect(ticked).toMatchObject({ service: { active: true } });
+      expect(circadianTick).toHaveBeenCalledOnce();
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
