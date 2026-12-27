@@ -2476,4 +2476,235 @@ describe('PR 12 batched auto-cct, scene fan batching, and pipelined productInfoB
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('rejects stopped-cooling restore when LEDs are emitting (off and manual 0 RPM) without sending fan packets', async () => {
+    const link = fakeLink();
+    for (const light of config.lights) {
+      const fan = link.fans.get(light.address);
+      if (fan) {
+        fan.supported.off = true;
+        fan.supported.manual = true;
+      }
+      const state = link.states.get(light.address);
+      if (state) {
+        state.sleep = false;
+        state.intensity = 800;
+      }
+    }
+    const ctrl = fastController(config, link);
+
+    await expect(
+      ctrl.restore({
+        desk: {
+          sleep: false,
+          intensity: 800,
+          mode: 'cct',
+          cct: 4500,
+          observedAt: new Date().toISOString(),
+          fan: { mode: 'off' },
+        },
+      })
+    ).rejects.toThrow('stopped cooling');
+    expect(link.send.mock.calls.filter(([, p]) => p[9] === 0x89)).toHaveLength(0);
+
+    await expect(
+      ctrl.restore({
+        desk: {
+          sleep: false,
+          intensity: 800,
+          mode: 'cct',
+          cct: 4500,
+          observedAt: new Date().toISOString(),
+          fan: { mode: 'manual', rpm: 0 },
+        },
+      })
+    ).rejects.toThrow('stopped cooling');
+    expect(link.send.mock.calls.filter(([, p]) => p[9] === 0x89)).toHaveLength(0);
+
+    // Sleeping scene with stopped cooling succeeds with zero extra readState calls beyond lighting verification.
+    link.readState.mockClear();
+    link.send.mockClear();
+    await ctrl.restore({
+      desk: {
+        sleep: true,
+        intensity: 800,
+        mode: 'cct',
+        cct: 4500,
+        observedAt: new Date().toISOString(),
+        fan: { mode: 'off' },
+      },
+    });
+    expect(link.fans.get(6)?.mode).toBe(FAN_MODES.off);
+    // 3 lighting verify reads (phase1 cct@0, power off, sleep brightness=800), zero extra stopped-fan lighting reads.
+    expect(link.readState).toHaveBeenCalledTimes(3);
+  });
+
+  it('recovers sibling fixtures to Smart on multi-light verification failure, thermal error, and mid-settle abort', async () => {
+    const makePairLink = () => {
+      const link = fakeLink();
+      for (const light of config.lights) {
+        const state = link.states.get(light.address);
+        if (state) state.sleep = false;
+        const fan = link.fans.get(light.address);
+        if (fan) {
+          fan.supported.high = true;
+          fan.supported.silent = true;
+          fan.supported.medium = true;
+          fan.supported.smart = true;
+        }
+      }
+      return link;
+    };
+    const sceneWithFan = (mode: 'high' | 'silent') =>
+      Object.fromEntries(
+        config.lights.map((light) => [
+          light.key,
+          {
+            sleep: false,
+            intensity: 500,
+            mode: 'cct' as const,
+            cct: 4500,
+            gm: light.model === '150c' ? 0 : undefined,
+            observedAt: new Date().toISOString(),
+            fan: { mode },
+          },
+        ])
+      );
+
+    // (a) Light A and Light B both fail verification: BOTH must receive Smart recovery.
+    {
+      const link = makePairLink();
+      for (const light of config.lights) {
+        const fan = link.fans.get(light.address);
+        if (fan) fan.mode = FAN_MODES.medium;
+      }
+      const origSend = link.send.getMockImplementation();
+      if (!origSend) throw new Error('Missing send');
+      link.send.mockImplementation(async (address: number, payload: Buffer) => {
+        if (payload[9] === 0x89 && payload[8] === FAN_MODES.high) return;
+        await origSend(address, payload);
+      });
+      const ctrl = fastController(config, link);
+      await expect(ctrl.restore(sceneWithFan('high'))).rejects.toThrow('Smart automatic cooling is confirmed');
+      const smartSends = link.send.mock.calls
+        .filter(([, p]) => p[9] === 0x89 && p[8] === FAN_MODES.smart)
+        .map(([address]) => address);
+      expect(smartSends).toEqual([6, 10]);
+      expect(link.fans.get(6)?.mode).toBe(FAN_MODES.smart);
+      expect(link.fans.get(10)?.mode).toBe(FAN_MODES.smart);
+    }
+
+    // (b) Light A hits highTemperature thermal error while Light B fails verification:
+    // Light B still receives Smart recovery, Light A is untouched, and FanThermalError is thrown.
+    {
+      const link = makePairLink();
+      for (const light of config.lights) {
+        const fan = link.fans.get(light.address);
+        if (fan) fan.mode = FAN_MODES.medium;
+      }
+      const origSend = link.send.getMockImplementation();
+      if (!origSend) throw new Error('Missing send');
+      link.send.mockImplementation(async (address: number, payload: Buffer) => {
+        if (payload[9] === 0x89 && payload[8] === FAN_MODES.high) {
+          if (address === 6) {
+            const fan = link.fans.get(6);
+            if (fan) fan.highTemperature = true;
+          }
+          return;
+        }
+        await origSend(address, payload);
+      });
+      const ctrl = fastController(config, link);
+      await expect(ctrl.restore(sceneWithFan('high'))).rejects.toThrow('Thermal protection');
+      const smartSends = link.send.mock.calls
+        .filter(([, p]) => p[9] === 0x89 && p[8] === FAN_MODES.smart)
+        .map(([address]) => address);
+      expect(smartSends).toEqual([10]);
+      expect(link.fans.get(10)?.mode).toBe(FAN_MODES.smart);
+    }
+
+    // (c) Signal aborts during the 300ms settle after sending to 2 lights:
+    // BOTH lights receive Smart recovery before abort error is returned.
+    {
+      const link = makePairLink();
+      const abort = new AbortController();
+      const ctrl = new VerifiedController(config, link, undefined, {
+        delayMs: (ms: number, sig?: AbortSignal) => {
+          if (ms === 300 && sig) {
+            abort.abort(new Error('aborted during settle'));
+            sig.throwIfAborted();
+          }
+          return Promise.resolve();
+        },
+      });
+      await expect(ctrl.restore(sceneWithFan('silent'), abort.signal)).rejects.toThrow(
+        /aborted during settle.*Smart automatic cooling is confirmed/
+      );
+      const smartSends = link.send.mock.calls
+        .filter(([, p]) => p[9] === 0x89 && p[8] === FAN_MODES.smart)
+        .map(([address]) => address);
+      expect(smartSends).toEqual([6, 10]);
+      expect(link.fans.get(6)?.mode).toBe(FAN_MODES.smart);
+      expect(link.fans.get(10)?.mode).toBe(FAN_MODES.smart);
+    }
+  });
+
+  it('commits pending automaticOff and steady updates to library.json on early abort or BleUnavailableError', async () => {
+    const twoWhiteConfig: MeshConfig = {
+      ...config,
+      lights: [
+        { key: 'l1', name: 'White 1', address: 6, mac: '', model: '200x-s' },
+        { key: 'l2', name: 'White 2', address: 10, mac: '', model: '200x-s' },
+      ],
+    };
+
+    for (const mode of ['abort', 'unavailable'] as const) {
+      const dir = mkdtempSync(path.join(tmpdir(), `amaran-autocct-commit-${mode}-`));
+      dirs.push(dir);
+      const lib = new LocalLibrary(dir);
+      const link = fakeLink();
+      for (const light of twoWhiteConfig.lights) {
+        const state = link.states.get(light.address);
+        if (state) {
+          state.sleep = false;
+          state.cct = 4000;
+          state.intensity = 500;
+        }
+      }
+      const abort = new AbortController();
+      const origSend = link.send.getMockImplementation();
+      if (!origSend) throw new Error('Missing send');
+      link.send.mockImplementation(async (address: number, payload: Buffer) => {
+        if (address === 10) {
+          if (mode === 'abort') {
+            abort.abort(new Error('cancelled on light 2'));
+            throw abort.signal.reason;
+          }
+          throw new BleUnavailableError('Bluetooth adapter offline', 1000);
+        }
+        await origSend(address, payload);
+      });
+
+      const ctrl = fastController(twoWhiteConfig, link, lib);
+      const call = ctrl.automaticCctBatch(
+        [
+          { key: 'l1', kelvin: 2000, brightness: 50 },
+          { key: 'l2', kelvin: 2000, brightness: 50 },
+        ],
+        abort.signal
+      );
+      if (mode === 'abort') {
+        await expect(call).rejects.toThrow('cancelled on light 2');
+      } else {
+        await expect(call).rejects.toBeInstanceOf(BleUnavailableError);
+      }
+
+      const persisted = JSON.parse(readFileSync(path.join(dir, 'library.json'), 'utf8')) as {
+        automaticOff?: Record<string, boolean>;
+      };
+      expect(persisted.automaticOff?.l1).toBe(true);
+      const reloaded = new LocalLibrary(dir);
+      expect(reloaded.getAutomaticOff('l1')).toBe(true);
+    }
+  });
 });

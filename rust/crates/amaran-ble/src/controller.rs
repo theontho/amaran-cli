@@ -1395,6 +1395,9 @@ impl VerifiedController {
                     return Ok(state);
                 }
                 Err(error) => {
+                    if signal.is_some_and(Signal::is_aborted) || error.is_unavailable() {
+                        return Err(error);
+                    }
                     eprintln!(
                         "{} attempt {}/3 failed: {error}",
                         item.light.name,
@@ -2249,7 +2252,7 @@ impl VerifiedController {
             })
             .collect();
         if !non_stopped_fans.is_empty() {
-            self.apply_fans_batch(&non_stopped_fans, &initial_fans, signal, false)
+            self.apply_fans_batch(&non_stopped_fans, &initial_fans, signal, None)
                 .await?;
         }
 
@@ -2362,7 +2365,21 @@ impl VerifiedController {
             })
             .collect();
         if !stopped_fans.is_empty() {
-            self.apply_fans_batch(&stopped_fans, &initial_fans, signal, true)
+            for (light, _, _) in &stopped_fans {
+                let Some(observed) = result.get(&light.key) else {
+                    return Err(BleError::msg(format!(
+                        "{}: switch the LEDs off or set brightness to zero before requesting stopped cooling",
+                        light.name
+                    )));
+                };
+                if !observed.sleep && observed.intensity > 0 {
+                    return Err(BleError::msg(format!(
+                        "{}: switch the LEDs off or set brightness to zero before requesting stopped cooling",
+                        light.name
+                    )));
+                }
+            }
+            self.apply_fans_batch(&stopped_fans, &initial_fans, signal, Some(&result))
                 .await?;
         }
         for (light, _, _, state) in &actions {
@@ -2713,7 +2730,7 @@ impl VerifiedController {
             })
             .collect();
         if !non_stopped_fans.is_empty() {
-            self.apply_fans_batch(&non_stopped_fans, &initial_fans, signal, false)
+            self.apply_fans_batch(&non_stopped_fans, &initial_fans, signal, None)
                 .await?;
         }
         let steps = (duration / 500.0).ceil() as u32;
@@ -2924,7 +2941,7 @@ impl VerifiedController {
         items: &[(MeshLight, FanMode, Option<u32>)],
         initial_fans: &HashMap<String, FanState>,
         signal: Option<&Signal>,
-        lighting_verified_off: bool,
+        verified_lighting: Option<&States<FixtureState>>,
     ) -> Result<States<FanState>> {
         if items.is_empty() {
             return Ok(States::new());
@@ -2945,9 +2962,21 @@ impl VerifiedController {
                     light.name
                 )));
             }
-            if !lighting_verified_off && stopped_fan(*desired, *rpm) {
-                self.validate_fan(light, *desired, &initial, *rpm, signal)
-                    .await?;
+            if stopped_fan(*desired, *rpm) {
+                match verified_lighting.and_then(|states| states.get(&light.key)) {
+                    Some(observed) => {
+                        if !observed.sleep && observed.intensity > 0 {
+                            return Err(BleError::msg(format!(
+                                "{}: switch the LEDs off or set brightness to zero before requesting stopped cooling",
+                                light.name
+                            )));
+                        }
+                    }
+                    None => {
+                        self.validate_fan(light, *desired, &initial, *rpm, signal)
+                            .await?;
+                    }
+                }
             }
             if *desired != FanMode::Manual && Self::fan_matches(&initial, *desired, None) {
                 verified.insert(light.key.clone(), initial);
@@ -2958,40 +2987,59 @@ impl VerifiedController {
         if changing.is_empty() {
             return Ok(verified);
         }
+        let mut prepared = Vec::with_capacity(changing.len());
+        for (light, desired, rpm) in changing {
+            let packet = fan_packet(desired, rpm.map(f64::from))?;
+            prepared.push((light, desired, rpm, packet));
+        }
         check(signal)?;
         let link = &self.inner.link;
         if !link.ready() {
             link.connect().await?;
             self.inner.reach.lock().unwrap().connected();
         }
-        let mut sent_keys = HashSet::with_capacity(changing.len());
+        let mut sent_keys = HashSet::with_capacity(prepared.len());
         let mut send_errors: HashMap<String, BleError> = HashMap::new();
-        for (light, desired, rpm) in &changing {
-            check(signal)?;
-            let packet = fan_packet(*desired, rpm.map(f64::from))?;
-            match link.send(light.address, &packet).await {
+        let mut read_errors: HashMap<String, BleError> = HashMap::new();
+        let mut retry_errors: HashMap<String, BleError> = HashMap::new();
+        let mut thermal_keys: HashSet<String> = HashSet::new();
+        let mut thermal_err: Option<BleError> = None;
+        let mut aborted_err: Option<BleError> = None;
+        let mut first_err: Option<BleError> = None;
+
+        for (light, _, _, packet) in &prepared {
+            if let Err(error) = check(signal) {
+                aborted_err = Some(error);
+                break;
+            }
+            match link.send(light.address, packet).await {
                 Ok(()) => {
                     sent_keys.insert(light.key.clone());
                 }
                 Err(error) => {
-                    if signal.is_some_and(Signal::is_aborted) {
-                        return Err(error);
+                    let aborted = signal.is_some_and(Signal::is_aborted);
+                    if aborted && aborted_err.is_none() {
+                        aborted_err = Some(error.clone());
                     }
                     send_errors.insert(light.key.clone(), error);
+                    if aborted {
+                        break;
+                    }
                 }
             }
         }
-        if !sent_keys.is_empty() {
-            sleep(300, signal).await?;
+        if aborted_err.is_none()
+            && !sent_keys.is_empty()
+            && let Err(error) = sleep(300, signal).await
+        {
+            aborted_err = Some(error);
         }
-        let sent_items: Vec<(MeshLight, FanMode, Option<u32>)> = changing
-            .iter()
-            .filter(|(light, _, _)| sent_keys.contains(&light.key))
-            .cloned()
-            .collect();
-        let mut thermal_err: Option<BleError> = None;
-        let mut read_errors: HashMap<String, BleError> = HashMap::new();
-        if !sent_items.is_empty() {
+        if aborted_err.is_none() && !sent_keys.is_empty() {
+            let sent_items: Vec<(MeshLight, FanMode, Option<u32>)> = prepared
+                .iter()
+                .filter(|(light, _, _, _)| sent_keys.contains(&light.key))
+                .map(|(light, desired, rpm, _)| (light.clone(), *desired, *rpm))
+                .collect();
             let sig = signal.cloned();
             let reads = map_bounded(sent_items, MESH_PIPELINE_WIDTH, |(light, desired, rpm)| {
                 let this = self.clone();
@@ -3006,6 +3054,7 @@ impl VerifiedController {
                 match res {
                     Ok(state) => {
                         if state.high_temperature {
+                            thermal_keys.insert(light.key.clone());
                             if thermal_err.is_none() {
                                 thermal_err = Some(thermal(&light));
                             }
@@ -3015,9 +3064,109 @@ impl VerifiedController {
                     }
                     Err(error) => {
                         if signal.is_some_and(Signal::is_aborted) {
-                            return Err(error);
+                            if aborted_err.is_none() {
+                                aborted_err = Some(error);
+                            }
+                        } else {
+                            read_errors.insert(light.key, error);
                         }
-                        read_errors.insert(light.key, error);
+                    }
+                }
+            }
+        }
+        if aborted_err.is_none() && thermal_err.is_none() {
+            for (light, desired, rpm, _) in &prepared {
+                if verified.contains_key(&light.key)
+                    || thermal_keys.contains(&light.key)
+                    || !sent_keys.contains(&light.key)
+                    || send_errors.contains_key(&light.key)
+                    || read_errors.contains_key(&light.key)
+                {
+                    continue;
+                }
+                let retry = async {
+                    for _ in 1..5 {
+                        sleep(300, signal).await?;
+                        let state = self.read_fan(light.address, signal).await?;
+                        if state.high_temperature {
+                            return Err(thermal(light));
+                        }
+                        if Self::fan_matches(&state, *desired, *rpm) {
+                            return Ok(state);
+                        }
+                    }
+                    Err(BleError::msg(format!(
+                        "{} fan {} did not verify",
+                        light.name,
+                        if *desired == FanMode::Manual {
+                            "mode/RPM"
+                        } else {
+                            "mode"
+                        }
+                    )))
+                }
+                .await;
+                match retry {
+                    Ok(state) => {
+                        verified.insert(light.key.clone(), state);
+                    }
+                    Err(error @ BleError::Thermal(_)) => {
+                        thermal_keys.insert(light.key.clone());
+                        if thermal_err.is_none() {
+                            thermal_err = Some(error);
+                        }
+                        break;
+                    }
+                    Err(error) if signal.is_some_and(Signal::is_aborted) => {
+                        if aborted_err.is_none() {
+                            aborted_err = Some(error);
+                        }
+                        break;
+                    }
+                    Err(error) => {
+                        retry_errors.insert(light.key.clone(), error);
+                    }
+                }
+            }
+        }
+        for (light, desired, rpm, _) in &prepared {
+            if verified.contains_key(&light.key) || thermal_keys.contains(&light.key) {
+                continue;
+            }
+            if !sent_keys.contains(&light.key) && !send_errors.contains_key(&light.key) {
+                continue;
+            }
+            let cause = send_errors
+                .remove(&light.key)
+                .or_else(|| read_errors.remove(&light.key))
+                .or_else(|| retry_errors.remove(&light.key))
+                .or_else(|| aborted_err.clone())
+                .unwrap_or_else(|| {
+                    BleError::msg(format!(
+                        "{} fan {} did not verify",
+                        light.name,
+                        if *desired == FanMode::Manual {
+                            "mode/RPM"
+                        } else {
+                            "mode"
+                        }
+                    ))
+                });
+            match self
+                .recover_fan_to_smart(light, *desired, *rpm, cause, signal)
+                .await
+            {
+                Ok(state) => {
+                    verified.insert(light.key.clone(), state);
+                }
+                Err(error @ BleError::Thermal(_)) => {
+                    if thermal_err.is_none() {
+                        thermal_err = Some(error);
+                    }
+                }
+                Err(error) => {
+                    if first_err.is_none() {
+                        first_err = Some(error);
                     }
                 }
             }
@@ -3025,54 +3174,11 @@ impl VerifiedController {
         if let Some(error) = thermal_err {
             return Err(error);
         }
-        for (light, desired, rpm) in &changing {
-            if verified.contains_key(&light.key) {
-                continue;
-            }
-            if let Some(error) = send_errors.remove(&light.key) {
-                let recovered = self
-                    .recover_fan_to_smart(light, *desired, *rpm, error, signal)
-                    .await?;
-                verified.insert(light.key.clone(), recovered);
-                continue;
-            }
-            if let Some(error) = read_errors.remove(&light.key) {
-                let recovered = self
-                    .recover_fan_to_smart(light, *desired, *rpm, error, signal)
-                    .await?;
-                verified.insert(light.key.clone(), recovered);
-                continue;
-            }
-            let retry = async {
-                for _ in 1..5 {
-                    sleep(300, signal).await?;
-                    let state = self.read_fan(light.address, signal).await?;
-                    if state.high_temperature {
-                        return Err(thermal(light));
-                    }
-                    if Self::fan_matches(&state, *desired, *rpm) {
-                        return Ok(state);
-                    }
-                }
-                Err(BleError::msg(format!(
-                    "{} fan {} did not verify",
-                    light.name,
-                    if *desired == FanMode::Manual {
-                        "mode/RPM"
-                    } else {
-                        "mode"
-                    }
-                )))
-            }
-            .await;
-            let state = match retry {
-                Ok(state) => state,
-                Err(error) => {
-                    self.recover_fan_to_smart(light, *desired, *rpm, error, signal)
-                        .await?
-                }
-            };
-            verified.insert(light.key.clone(), state);
+        if let Some(error) = first_err {
+            return Err(error);
+        }
+        if let Some(error) = aborted_err {
+            return Err(error);
         }
         Ok(verified)
     }
@@ -3374,81 +3480,25 @@ impl VerifiedController {
                 this.inner.reach.lock().unwrap().connected();
             }
 
-            // Phase 1: pipelined state reads ordered by reachability.
-            let eligible_lights: Vec<MeshLight> =
-                eligible.iter().map(|(l, _, _, _)| l.clone()).collect();
-            let ordered_lights = this.by_reach(&eligible_lights);
-            let state_reads = map_bounded(ordered_lights, MESH_PIPELINE_WIDTH, |light| {
-                let this = this.clone();
-                let sig = task_signal.clone();
-                async move {
-                    let res = this.read_state(light.address, sig.as_ref()).await;
-                    (light.key, res)
-                }
-            })
-            .await;
-            let mut state_by_key: HashMap<String, FixtureState> = HashMap::new();
-            for (key, res) in state_reads {
-                match res {
-                    Ok(state) => {
-                        state_by_key.insert(key, state);
-                    }
-                    Err(error) => {
-                        if signal.is_some_and(Signal::is_aborted) || error.is_unavailable() {
-                            return Err(error);
-                        }
-                        results.insert(
-                            key,
-                            AutomaticBatchItem::Error {
-                                error: error.to_string(),
-                            },
-                        );
-                    }
-                }
-            }
-
-            let mut off_queue = Vec::new();
-            let mut fan_read_queue = Vec::new();
-            for (light, kelvin, brightness, gm) in eligible {
-                let Some(state) = state_by_key.remove(&light.key) else {
-                    continue;
-                };
-                let was_automatic_off = this.is_automatic_off(&light.key);
-                if state.sleep && !was_automatic_off {
-                    results.insert(
-                        light.key,
-                        AutomaticBatchItem::Outcome(AutomaticResult::skipped(SkipReason::LightOff)),
-                    );
-                    continue;
-                }
-                let caps = capabilities(&light);
-                if kelvin < f64::from(caps.cct_min) && !caps.hsi_support {
-                    off_queue.push((light, kelvin, brightness, gm, state));
-                } else {
-                    fan_read_queue.push((light, kelvin, brightness, gm, state));
-                }
-            }
-
-            // Phase 2: pipelined fan reads.
-            let mut fan_by_key: HashMap<String, FanState> = HashMap::new();
-            if !fan_read_queue.is_empty() {
-                let fan_lights: Vec<MeshLight> = fan_read_queue
-                    .iter()
-                    .map(|(l, _, _, _, _)| l.clone())
-                    .collect();
-                let fan_reads = map_bounded(fan_lights, MESH_PIPELINE_WIDTH, |light| {
+            let outcome: Result<()> = async {
+                // Phase 1: pipelined state reads ordered by reachability.
+                let eligible_lights: Vec<MeshLight> =
+                    eligible.iter().map(|(l, _, _, _)| l.clone()).collect();
+                let ordered_lights = this.by_reach(&eligible_lights);
+                let state_reads = map_bounded(ordered_lights, MESH_PIPELINE_WIDTH, |light| {
                     let this = this.clone();
                     let sig = task_signal.clone();
                     async move {
-                        let res = this.read_fan(light.address, sig.as_ref()).await;
+                        let res = this.read_state(light.address, sig.as_ref()).await;
                         (light.key, res)
                     }
                 })
                 .await;
-                for (key, res) in fan_reads {
+                let mut state_by_key: HashMap<String, FixtureState> = HashMap::new();
+                for (key, res) in state_reads {
                     match res {
-                        Ok(fan) => {
-                            fan_by_key.insert(key, fan);
+                        Ok(state) => {
+                            state_by_key.insert(key, state);
                         }
                         Err(error) => {
                             if signal.is_some_and(Signal::is_aborted) || error.is_unavailable() {
@@ -3463,328 +3513,51 @@ impl VerifiedController {
                         }
                     }
                 }
-            }
 
-            let mut write_queue: Vec<(Strategy, Prepared)> = Vec::new();
-            for (light, kelvin, brightness, gm, state) in fan_read_queue {
-                let Some(fan) = fan_by_key.remove(&light.key) else {
-                    continue;
-                };
-                if fan.high_temperature {
-                    results.insert(
-                        light.key,
-                        AutomaticBatchItem::Outcome(AutomaticResult::skipped(
-                            SkipReason::ThermalProtection,
-                        )),
-                    );
-                    continue;
-                }
-                if fan_mode_code(&fan, FanMode::Off)
-                    || (fan_mode_code(&fan, FanMode::Manual) && fan.speed == 0)
-                {
-                    results.insert(
-                        light.key,
-                        AutomaticBatchItem::Outcome(AutomaticResult::skipped(
-                            SkipReason::StoppedCooling,
-                        )),
-                    );
-                    continue;
-                }
-                let caps = capabilities(&light);
-                let (min, max) = (f64::from(caps.cct_min), f64::from(caps.cct_max));
-                let strategy = if caps.hsi_support && (kelvin < min || kelvin > max) {
-                    Strategy::Hsi
-                } else {
-                    Strategy::Cct
-                };
-                let target_intensity = match brightness {
-                    Some(b) => js_round(b) as u32 * 10,
-                    None => state.intensity,
-                };
-                let mut expected = Expected {
-                    sleep: Some(false),
-                    intensity: Some(target_intensity),
-                    ..Expected::default()
-                };
-                let mut hsi_target = None;
-                if strategy == Strategy::Hsi {
-                    let target = kelvin_to_hsi_for(kelvin, Some(light.model))?;
-                    expected.mode = Some(Mode::Hsi);
-                    expected.hue = Some(
-                        (js_round(range(Some(f64::from(target.hue)), "hue", 0.0, 360.0)?) as u32)
-                            % 360,
-                    );
-                    expected.sat = Some(js_round(range(
-                        Some(f64::from(target.saturation)),
-                        "saturation",
-                        0.0,
-                        100.0,
-                    )?) as u32);
-                    hsi_target = Some(target);
-                } else {
-                    expected.mode = Some(Mode::Cct);
-                    let cct =
-                        js_round(range(Some(kelvin.min(max)), "CCT", min, max)? / 100.0) * 100.0;
-                    expected.cct = Some(cct as u32);
-                    if caps.gm_support {
-                        let gm_val = gm.or(state.gm.map(f64::from)).or(Some(0.0));
-                        let gm_rounded =
-                            js_round(range(gm_val, "G/M", -100.0, 100.0)? / 10.0) * 10.0;
-                        expected.gm = Some(gm_rounded as i32);
-                    }
-                }
-                if expected.matches(&state) {
-                    if state.mode != Mode::Effect {
-                        pending_steady.insert(light.key.clone(), state.clone());
-                    }
-                    if this.is_automatic_off(&light.key) {
-                        pending_auto_off.insert(light.key.clone(), false);
-                    }
-                    results.insert(
-                        light.key,
-                        AutomaticBatchItem::Outcome(AutomaticResult::applied(strategy, state)),
-                    );
-                    continue;
-                }
-                if state.mode != Mode::Effect {
-                    pending_steady.insert(light.key.clone(), state.clone());
-                }
-                let prepared = if strategy == Strategy::Hsi {
-                    let target = hsi_target.unwrap();
-                    let mut next =
-                        object(json!({ "hue": target.hue, "saturation": target.saturation }));
-                    if let Some(b) = brightness {
-                        next.insert("brightness".into(), json!(b));
-                    }
-                    this.prepare_packet(&light, "hsi", &next, &state)?
-                } else {
-                    let mut next = Args::new();
-                    next.insert("kelvin".into(), json!(kelvin.min(max)));
-                    if let Some(b) = brightness {
-                        next.insert("brightness".into(), json!(b));
-                    }
-                    if let Some(g) = gm {
-                        next.insert("gm".into(), json!(g));
-                    }
-                    this.prepare_packet(&light, "cct", &next, &state)?
-                };
-                write_queue.push((strategy, prepared));
-            }
-
-            // Phase 3: white-only fixtures below native CCT range.
-            for (light, _kelvin, brightness, gm, state) in off_queue {
-                let caps = capabilities(&light);
-                let min = f64::from(caps.cct_min);
-                let outcome: Result<AutomaticBatchItem> = async {
-                    let mut latest = state;
-                    let needs_min_cct =
-                        latest.mode != Mode::Cct || latest.cct != Some(caps.cct_min);
-                    if !latest.sleep {
-                        let mut cct_error = None;
-                        if needs_min_cct {
-                            let current = f64::from(latest.intensity) / 10.0;
-                            let target_b = brightness.map_or(current, |req| req.min(current));
-                            if latest.mode != Mode::Effect {
-                                pending_steady.insert(light.key.clone(), latest.clone());
-                            }
-                            let mut next = Args::new();
-                            next.insert("kelvin".into(), json!(min));
-                            next.insert("brightness".into(), json!(target_b));
-                            if let Some(g) = gm {
-                                next.insert("gm".into(), json!(g));
-                            }
-                            match this.prepare_packet(&light, "cct", &next, &latest) {
-                                Ok(prepared) => match this.apply(&prepared, signal).await {
-                                    Ok(s) => latest = s,
-                                    Err(error) => {
-                                        if signal.is_some_and(Signal::is_aborted)
-                                            || error.is_unavailable()
-                                        {
-                                            return Err(error);
-                                        }
-                                        cct_error = Some(error);
-                                    }
-                                },
-                                Err(error) => cct_error = Some(error),
-                            }
-                        }
-                        if latest.mode != Mode::Effect {
-                            pending_steady.insert(light.key.clone(), latest.clone());
-                        }
-                        latest = this
-                            .apply(
-                                &this.prepare_packet(&light, "off", &Args::new(), &latest)?,
-                                signal,
-                            )
-                            .await?;
-                        if !this.is_automatic_off(&light.key) {
-                            pending_auto_off.insert(light.key.clone(), true);
-                        }
-                        if let Some(error) = cct_error {
-                            return Ok(AutomaticBatchItem::Error {
-                                error: error.to_string(),
-                            });
-                        }
-                    } else if needs_min_cct && (latest.intensity == 0 || brightness == Some(0.0)) {
-                        if latest.mode != Mode::Effect {
-                            pending_steady.insert(light.key.clone(), latest.clone());
-                        }
-                        let mut next = Args::new();
-                        next.insert("kelvin".into(), json!(min));
-                        next.insert("brightness".into(), json!(0));
-                        if let Some(g) = gm {
-                            next.insert("gm".into(), json!(g));
-                        }
-                        latest = this
-                            .apply(&this.prepare_packet(&light, "cct", &next, &latest)?, signal)
-                            .await?;
-                        if latest.mode != Mode::Effect {
-                            pending_steady.insert(light.key.clone(), latest.clone());
-                        }
-                        latest = this
-                            .apply(
-                                &this.prepare_packet(&light, "off", &Args::new(), &latest)?,
-                                signal,
-                            )
-                            .await?;
-                    }
-                    if !this.is_automatic_off(&light.key) {
-                        pending_auto_off.insert(light.key.clone(), true);
-                    }
-                    latest.sleep = true;
-                    Ok(AutomaticBatchItem::Outcome(AutomaticResult::applied(
-                        Strategy::Off,
-                        latest,
-                    )))
-                }
-                .await;
-                match outcome {
-                    Ok(item) => {
-                        results.insert(light.key, item);
-                    }
-                    Err(error) => {
-                        if signal.is_some_and(Signal::is_aborted) || error.is_unavailable() {
-                            return Err(error);
-                        }
+                let mut off_queue = Vec::new();
+                let mut fan_read_queue = Vec::new();
+                for (light, kelvin, brightness, gm) in eligible {
+                    let Some(state) = state_by_key.remove(&light.key) else {
+                        continue;
+                    };
+                    let was_automatic_off = this.is_automatic_off(&light.key);
+                    if state.sleep && !was_automatic_off {
                         results.insert(
                             light.key,
-                            AutomaticBatchItem::Error {
-                                error: error.to_string(),
-                            },
-                        );
-                    }
-                }
-            }
-
-            // Phase 4: burst-send changing targets + 1 shared 200ms settle + pipelined verify.
-            if write_queue.len() == 1 {
-                let (strategy, prepared) = write_queue.remove(0);
-                let key = prepared.light.key.clone();
-                match this.apply(&prepared, signal).await {
-                    Ok(applied) => {
-                        if this.is_automatic_off(&key) {
-                            pending_auto_off.insert(key.clone(), false);
-                        }
-                        results.insert(
-                            key,
-                            AutomaticBatchItem::Outcome(AutomaticResult::applied(
-                                strategy, applied,
+                            AutomaticBatchItem::Outcome(AutomaticResult::skipped(
+                                SkipReason::LightOff,
                             )),
                         );
+                        continue;
                     }
-                    Err(error) => {
-                        if signal.is_some_and(Signal::is_aborted) || error.is_unavailable() {
-                            return Err(error);
-                        }
-                        results.insert(
-                            key,
-                            AutomaticBatchItem::Error {
-                                error: error.to_string(),
-                            },
-                        );
+                    let caps = capabilities(&light);
+                    if kelvin < f64::from(caps.cct_min) && !caps.hsi_support {
+                        off_queue.push((light, kelvin, brightness, gm, state));
+                    } else {
+                        fan_read_queue.push((light, kelvin, brightness, gm, state));
                     }
                 }
-            } else if write_queue.len() > 1 {
-                let mut sent_keys = HashSet::with_capacity(write_queue.len());
-                let burst: Result<()> = async {
-                    if !this.inner.link.ready() {
-                        this.inner.link.connect().await?;
-                        this.inner.reach.lock().unwrap().connected();
-                    }
-                    for (_, prepared) in &write_queue {
-                        check(signal)?;
-                        this.inner
-                            .link
-                            .send(prepared.light.address, &prepared.payload)
-                            .await?;
-                        sent_keys.insert(prepared.light.key.clone());
-                    }
-                    Ok(())
-                }
-                .await;
-                if let Err(error) = burst
-                    && (signal.is_some_and(Signal::is_aborted) || error.is_unavailable())
-                {
-                    return Err(error);
-                }
-                if !sent_keys.is_empty() {
-                    sleep(200, signal).await?;
-                }
-                let sent_items: Vec<Prepared> = write_queue
-                    .iter()
-                    .filter(|(_, p)| sent_keys.contains(&p.light.key))
-                    .map(|(_, p)| p.clone())
-                    .collect();
-                let mut verified_map: HashMap<String, FixtureState> = HashMap::new();
-                if !sent_items.is_empty() {
-                    let reads = map_bounded(sent_items, MESH_PIPELINE_WIDTH, |item| {
+
+                // Phase 2: pipelined fan reads.
+                let mut fan_by_key: HashMap<String, FanState> = HashMap::new();
+                if !fan_read_queue.is_empty() {
+                    let fan_lights: Vec<MeshLight> = fan_read_queue
+                        .iter()
+                        .map(|(l, _, _, _, _)| l.clone())
+                        .collect();
+                    let fan_reads = map_bounded(fan_lights, MESH_PIPELINE_WIDTH, |light| {
                         let this = this.clone();
                         let sig = task_signal.clone();
                         async move {
-                            let res = this.read_state(item.light.address, sig.as_ref()).await;
-                            (item, res)
+                            let res = this.read_fan(light.address, sig.as_ref()).await;
+                            (light.key, res)
                         }
                     })
                     .await;
-                    for (item, res) in reads {
+                    for (key, res) in fan_reads {
                         match res {
-                            Ok(observed) if item.expected.matches(&observed) => {
-                                verified_map.insert(item.light.key, observed);
-                            }
-                            Err(error)
-                                if signal.is_some_and(Signal::is_aborted)
-                                    || error.is_unavailable() =>
-                            {
-                                return Err(error);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                for (strategy, prepared) in write_queue {
-                    let key = prepared.light.key.clone();
-                    if let Some(observed) = verified_map.remove(&key) {
-                        if this.is_automatic_off(&key) {
-                            pending_auto_off.insert(key.clone(), false);
-                        }
-                        results.insert(
-                            key,
-                            AutomaticBatchItem::Outcome(AutomaticResult::applied(
-                                strategy, observed,
-                            )),
-                        );
-                    } else {
-                        match this.apply(&prepared, signal).await {
-                            Ok(applied) => {
-                                if this.is_automatic_off(&key) {
-                                    pending_auto_off.insert(key.clone(), false);
-                                }
-                                results.insert(
-                                    key,
-                                    AutomaticBatchItem::Outcome(AutomaticResult::applied(
-                                        strategy, applied,
-                                    )),
-                                );
+                            Ok(fan) => {
+                                fan_by_key.insert(key, fan);
                             }
                             Err(error) => {
                                 if signal.is_some_and(Signal::is_aborted) || error.is_unavailable()
@@ -3801,10 +3574,357 @@ impl VerifiedController {
                         }
                     }
                 }
-            }
 
-            // Phase 5: single batched disk commit.
-            this.commit_runtime_batch(pending_steady, pending_auto_off)?;
+                let mut write_queue: Vec<(Strategy, Prepared)> = Vec::new();
+                for (light, kelvin, brightness, gm, state) in fan_read_queue {
+                    let Some(fan) = fan_by_key.remove(&light.key) else {
+                        continue;
+                    };
+                    if fan.high_temperature {
+                        results.insert(
+                            light.key,
+                            AutomaticBatchItem::Outcome(AutomaticResult::skipped(
+                                SkipReason::ThermalProtection,
+                            )),
+                        );
+                        continue;
+                    }
+                    if fan_mode_code(&fan, FanMode::Off)
+                        || (fan_mode_code(&fan, FanMode::Manual) && fan.speed == 0)
+                    {
+                        results.insert(
+                            light.key,
+                            AutomaticBatchItem::Outcome(AutomaticResult::skipped(
+                                SkipReason::StoppedCooling,
+                            )),
+                        );
+                        continue;
+                    }
+                    let caps = capabilities(&light);
+                    let (min, max) = (f64::from(caps.cct_min), f64::from(caps.cct_max));
+                    let strategy = if caps.hsi_support && (kelvin < min || kelvin > max) {
+                        Strategy::Hsi
+                    } else {
+                        Strategy::Cct
+                    };
+                    let target_intensity = match brightness {
+                        Some(b) => js_round(b) as u32 * 10,
+                        None => state.intensity,
+                    };
+                    let mut expected = Expected {
+                        sleep: Some(false),
+                        intensity: Some(target_intensity),
+                        ..Expected::default()
+                    };
+                    let mut hsi_target = None;
+                    if strategy == Strategy::Hsi {
+                        let target = kelvin_to_hsi_for(kelvin, Some(light.model))?;
+                        expected.mode = Some(Mode::Hsi);
+                        expected.hue = Some(
+                            (js_round(range(Some(f64::from(target.hue)), "hue", 0.0, 360.0)?)
+                                as u32)
+                                % 360,
+                        );
+                        expected.sat = Some(js_round(range(
+                            Some(f64::from(target.saturation)),
+                            "saturation",
+                            0.0,
+                            100.0,
+                        )?) as u32);
+                        hsi_target = Some(target);
+                    } else {
+                        expected.mode = Some(Mode::Cct);
+                        let cct = js_round(range(Some(kelvin.min(max)), "CCT", min, max)? / 100.0)
+                            * 100.0;
+                        expected.cct = Some(cct as u32);
+                        if caps.gm_support {
+                            let gm_val = gm.or(state.gm.map(f64::from)).or(Some(0.0));
+                            let gm_rounded =
+                                js_round(range(gm_val, "G/M", -100.0, 100.0)? / 10.0) * 10.0;
+                            expected.gm = Some(gm_rounded as i32);
+                        }
+                    }
+                    if expected.matches(&state) {
+                        if state.mode != Mode::Effect {
+                            pending_steady.insert(light.key.clone(), state.clone());
+                        }
+                        if this.is_automatic_off(&light.key) {
+                            pending_auto_off.insert(light.key.clone(), false);
+                        }
+                        results.insert(
+                            light.key,
+                            AutomaticBatchItem::Outcome(AutomaticResult::applied(strategy, state)),
+                        );
+                        continue;
+                    }
+                    if state.mode != Mode::Effect {
+                        pending_steady.insert(light.key.clone(), state.clone());
+                    }
+                    let prepared = if strategy == Strategy::Hsi {
+                        let target = hsi_target.unwrap();
+                        let mut next =
+                            object(json!({ "hue": target.hue, "saturation": target.saturation }));
+                        if let Some(b) = brightness {
+                            next.insert("brightness".into(), json!(b));
+                        }
+                        this.prepare_packet(&light, "hsi", &next, &state)?
+                    } else {
+                        let mut next = Args::new();
+                        next.insert("kelvin".into(), json!(kelvin.min(max)));
+                        if let Some(b) = brightness {
+                            next.insert("brightness".into(), json!(b));
+                        }
+                        if let Some(g) = gm {
+                            next.insert("gm".into(), json!(g));
+                        }
+                        this.prepare_packet(&light, "cct", &next, &state)?
+                    };
+                    write_queue.push((strategy, prepared));
+                }
+
+                // Phase 3: white-only fixtures below native CCT range.
+                for (light, _kelvin, brightness, gm, state) in off_queue {
+                    let caps = capabilities(&light);
+                    let min = f64::from(caps.cct_min);
+                    let outcome: Result<AutomaticBatchItem> = async {
+                        let mut latest = state;
+                        let needs_min_cct =
+                            latest.mode != Mode::Cct || latest.cct != Some(caps.cct_min);
+                        if !latest.sleep {
+                            let mut cct_error = None;
+                            if needs_min_cct {
+                                let current = f64::from(latest.intensity) / 10.0;
+                                let target_b = brightness.map_or(current, |req| req.min(current));
+                                if latest.mode != Mode::Effect {
+                                    pending_steady.insert(light.key.clone(), latest.clone());
+                                }
+                                let mut next = Args::new();
+                                next.insert("kelvin".into(), json!(min));
+                                next.insert("brightness".into(), json!(target_b));
+                                if let Some(g) = gm {
+                                    next.insert("gm".into(), json!(g));
+                                }
+                                match this.prepare_packet(&light, "cct", &next, &latest) {
+                                    Ok(prepared) => match this.apply(&prepared, signal).await {
+                                        Ok(s) => latest = s,
+                                        Err(error) => {
+                                            if signal.is_some_and(Signal::is_aborted)
+                                                || error.is_unavailable()
+                                            {
+                                                return Err(error);
+                                            }
+                                            cct_error = Some(error);
+                                        }
+                                    },
+                                    Err(error) => cct_error = Some(error),
+                                }
+                            }
+                            if latest.mode != Mode::Effect {
+                                pending_steady.insert(light.key.clone(), latest.clone());
+                            }
+                            latest = this
+                                .apply(
+                                    &this.prepare_packet(&light, "off", &Args::new(), &latest)?,
+                                    signal,
+                                )
+                                .await?;
+                            if !this.is_automatic_off(&light.key) {
+                                pending_auto_off.insert(light.key.clone(), true);
+                            }
+                            if let Some(error) = cct_error {
+                                return Ok(AutomaticBatchItem::Error {
+                                    error: error.to_string(),
+                                });
+                            }
+                        } else if needs_min_cct
+                            && (latest.intensity == 0 || brightness == Some(0.0))
+                        {
+                            if latest.mode != Mode::Effect {
+                                pending_steady.insert(light.key.clone(), latest.clone());
+                            }
+                            let mut next = Args::new();
+                            next.insert("kelvin".into(), json!(min));
+                            next.insert("brightness".into(), json!(0));
+                            if let Some(g) = gm {
+                                next.insert("gm".into(), json!(g));
+                            }
+                            latest = this
+                                .apply(&this.prepare_packet(&light, "cct", &next, &latest)?, signal)
+                                .await?;
+                            if latest.mode != Mode::Effect {
+                                pending_steady.insert(light.key.clone(), latest.clone());
+                            }
+                            latest = this
+                                .apply(
+                                    &this.prepare_packet(&light, "off", &Args::new(), &latest)?,
+                                    signal,
+                                )
+                                .await?;
+                        }
+                        if !this.is_automatic_off(&light.key) {
+                            pending_auto_off.insert(light.key.clone(), true);
+                        }
+                        latest.sleep = true;
+                        Ok(AutomaticBatchItem::Outcome(AutomaticResult::applied(
+                            Strategy::Off,
+                            latest,
+                        )))
+                    }
+                    .await;
+                    match outcome {
+                        Ok(item) => {
+                            results.insert(light.key, item);
+                        }
+                        Err(error) => {
+                            if signal.is_some_and(Signal::is_aborted) || error.is_unavailable() {
+                                return Err(error);
+                            }
+                            results.insert(
+                                light.key,
+                                AutomaticBatchItem::Error {
+                                    error: error.to_string(),
+                                },
+                            );
+                        }
+                    }
+                }
+
+                // Phase 4: burst-send changing targets + 1 shared 200ms settle + pipelined verify.
+                if write_queue.len() == 1 {
+                    let (strategy, prepared) = write_queue.remove(0);
+                    let key = prepared.light.key.clone();
+                    match this.apply(&prepared, signal).await {
+                        Ok(applied) => {
+                            if this.is_automatic_off(&key) {
+                                pending_auto_off.insert(key.clone(), false);
+                            }
+                            results.insert(
+                                key,
+                                AutomaticBatchItem::Outcome(AutomaticResult::applied(
+                                    strategy, applied,
+                                )),
+                            );
+                        }
+                        Err(error) => {
+                            if signal.is_some_and(Signal::is_aborted) || error.is_unavailable() {
+                                return Err(error);
+                            }
+                            results.insert(
+                                key,
+                                AutomaticBatchItem::Error {
+                                    error: error.to_string(),
+                                },
+                            );
+                        }
+                    }
+                } else if write_queue.len() > 1 {
+                    let mut sent_keys = HashSet::with_capacity(write_queue.len());
+                    let burst: Result<()> = async {
+                        if !this.inner.link.ready() {
+                            this.inner.link.connect().await?;
+                            this.inner.reach.lock().unwrap().connected();
+                        }
+                        for (_, prepared) in &write_queue {
+                            check(signal)?;
+                            this.inner
+                                .link
+                                .send(prepared.light.address, &prepared.payload)
+                                .await?;
+                            sent_keys.insert(prepared.light.key.clone());
+                        }
+                        Ok(())
+                    }
+                    .await;
+                    if let Err(error) = burst
+                        && (signal.is_some_and(Signal::is_aborted) || error.is_unavailable())
+                    {
+                        return Err(error);
+                    }
+                    if !sent_keys.is_empty() {
+                        sleep(200, signal).await?;
+                    }
+                    let sent_items: Vec<Prepared> = write_queue
+                        .iter()
+                        .filter(|(_, p)| sent_keys.contains(&p.light.key))
+                        .map(|(_, p)| p.clone())
+                        .collect();
+                    let mut verified_map: HashMap<String, FixtureState> = HashMap::new();
+                    if !sent_items.is_empty() {
+                        let reads = map_bounded(sent_items, MESH_PIPELINE_WIDTH, |item| {
+                            let this = this.clone();
+                            let sig = task_signal.clone();
+                            async move {
+                                let res = this.read_state(item.light.address, sig.as_ref()).await;
+                                (item, res)
+                            }
+                        })
+                        .await;
+                        for (item, res) in reads {
+                            match res {
+                                Ok(observed) if item.expected.matches(&observed) => {
+                                    verified_map.insert(item.light.key, observed);
+                                }
+                                Err(error)
+                                    if signal.is_some_and(Signal::is_aborted)
+                                        || error.is_unavailable() =>
+                                {
+                                    return Err(error);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    for (strategy, prepared) in write_queue {
+                        let key = prepared.light.key.clone();
+                        if let Some(observed) = verified_map.remove(&key) {
+                            if this.is_automatic_off(&key) {
+                                pending_auto_off.insert(key.clone(), false);
+                            }
+                            results.insert(
+                                key,
+                                AutomaticBatchItem::Outcome(AutomaticResult::applied(
+                                    strategy, observed,
+                                )),
+                            );
+                        } else {
+                            match this.apply(&prepared, signal).await {
+                                Ok(applied) => {
+                                    if this.is_automatic_off(&key) {
+                                        pending_auto_off.insert(key.clone(), false);
+                                    }
+                                    results.insert(
+                                        key,
+                                        AutomaticBatchItem::Outcome(AutomaticResult::applied(
+                                            strategy, applied,
+                                        )),
+                                    );
+                                }
+                                Err(error) => {
+                                    if signal.is_some_and(Signal::is_aborted)
+                                        || error.is_unavailable()
+                                    {
+                                        return Err(error);
+                                    }
+                                    results.insert(
+                                        key,
+                                        AutomaticBatchItem::Error {
+                                            error: error.to_string(),
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Ok(())
+            }
+            .await;
+
+            // Phase 5: single batched disk commit (always persisted even on early abort/unavailable).
+            let committed = this.commit_runtime_batch(pending_steady, pending_auto_off);
+            outcome?;
+            committed?;
             Ok(in_order(&target_lights, results))
         })
         .await

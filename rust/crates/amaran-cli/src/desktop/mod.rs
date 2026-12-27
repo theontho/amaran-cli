@@ -258,7 +258,9 @@ impl Inner {
     }
 
     fn remove_callback(&self, key: &str, seq: u64) -> Option<Callback> {
-        let mut state = self.state.lock().unwrap();
+        let Ok(mut state) = self.state.lock() else {
+            return None;
+        };
         let queue = state.callbacks.get_mut(key)?;
         let index = queue.iter().position(|(s, _)| *s == seq)?;
         let callback = queue.remove(index).map(|(_, callback)| callback);
