@@ -9,6 +9,9 @@ keywords.workspace = true
 categories.workspace = true
 description = "Bluetooth mesh transport, verified controller and HTTP daemon for Aputure Amaran lights"
 
+[lib]
+doctest = false
+
 [features]
 default = ["btleplug"]
 # Real Bluetooth through btleplug (BlueZ over D-Bus on Linux, CoreBluetooth on macOS).

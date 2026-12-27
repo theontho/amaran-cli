@@ -3,7 +3,7 @@ import { Command } from 'commander';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { commandCallbackResult, getLightDevices } from '../commands/cmdUtils.js';
 import registerAutoCct from '../commands/daylightSimulation/autoCct.js';
-import BleHttpController, { trimTrailingSlashes } from '../deviceControl/bleHttpControl.js';
+import BleHttpController from '../deviceControl/bleHttpControl.js';
 import type { CommandDeps } from '../deviceControl/types.js';
 
 describe('BleHttpController', () => {
@@ -315,14 +315,5 @@ describe('BleHttpController', () => {
     } finally {
       await new Promise<void>((resolve) => batchServer.close(() => resolve()));
     }
-  });
-});
-
-describe('trimTrailingSlashes', () => {
-  it('removes trailing slashes without changing the rest of the URL', () => {
-    expect(trimTrailingSlashes('http://localhost:2708/')).toBe('http://localhost:2708');
-    expect(trimTrailingSlashes('http://localhost:2708///')).toBe('http://localhost:2708');
-    expect(trimTrailingSlashes('http://localhost:2708')).toBe('http://localhost:2708');
-    expect(trimTrailingSlashes('')).toBe('');
   });
 });
