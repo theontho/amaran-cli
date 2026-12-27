@@ -4,6 +4,35 @@ const esc = (value) =>
     /[&<>"']/g,
     (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]
   );
+const numberFmt = typeof Intl !== 'undefined' && Intl.NumberFormat ? new Intl.NumberFormat() : null;
+const timeFullFmt =
+  typeof Intl !== 'undefined' && Intl.DateTimeFormat
+    ? new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: 'numeric', second: 'numeric' })
+    : null;
+const timeShortFmt =
+  typeof Intl !== 'undefined' && Intl.DateTimeFormat
+    ? new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' })
+    : null;
+const time2dFmt =
+  typeof Intl !== 'undefined' && Intl.DateTimeFormat
+    ? new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' })
+    : null;
+const formatNumber = (value) => (numberFmt ? numberFmt.format(value) : value.toLocaleString());
+function formatTime(value, fmt = timeFullFmt) {
+  const ts = typeof value === 'number' ? value : value instanceof Date ? value.getTime() : Date.parse(value);
+  if (fmt && Number.isFinite(ts)) return fmt.format(ts);
+  return new Date(value).toLocaleTimeString();
+}
+function setText(el, value) {
+  if (el && el.textContent !== value) el.textContent = value;
+}
+function activeView() {
+  return typeof document !== 'undefined' ? document.documentElement?.dataset?.view || null : null;
+}
+function isPanelVisible(panel) {
+  const view = activeView();
+  return !view || view === panel;
+}
 let health,
   settings,
   status,
@@ -17,25 +46,73 @@ let health,
   statusLive = false,
   statusRefreshing = false,
   circadianRefreshing = false,
-  metadataRefreshing = false;
+  metadataRefreshing = false,
+  circadianRenderDirty = false,
+  circadianTargetsDirty = false,
+  fixturesInfoDirty = false,
+  capabilitiesDirty = false,
+  lastSelectionKey = '',
+  lastFixturesInfoKey = '',
+  lastCircadianGraphKey = '',
+  lastCircadianTargetsKey = '',
+  lastCapabilitiesKey = '',
+  lastCapLightsRef = null,
+  lastCapFansRef = null,
+  lastCapSelectionRef,
+  lastCapLabelsRef,
+  lastCapControlsKey = '';
 const simulatedKelvin = {};
 const SLIDER_DEBOUNCE_MS = 140,
   SLIDER_MAX_WAIT_MS = 350,
-  OVERRIDE_NEVER = Number.MAX_SAFE_INTEGER;
+  OVERRIDE_NEVER = Number.MAX_SAFE_INTEGER,
+  LOG_MAX_ENTRIES = 200;
 const sliderChannels = new Map(),
   lightRevision = {},
   cardNodes = new Map(),
-  overrideUntil = {};
+  overrideUntil = {},
+  lightsByKey = new Map(),
+  luxCurveCache = new WeakMap(),
+  luxCalKeyCache = new WeakMap(),
+  fanSupKeyCache = new WeakMap(),
+  kelvinRgbCache = new Map(),
+  logRing = new Array(LOG_MAX_ENTRIES);
+let indexedLightsRef = null,
+  indexedLightsLen = -1,
+  cachedOrderLightsRef = null,
+  cachedOrderLightsLen = -1,
+  cachedOrderSettingRef = null,
+  cachedFixtureOrder = [],
+  logHead = 0,
+  logCount = 0;
+function ensureLightIndex() {
+  const lights = health?.lights;
+  if (!lights) {
+    if (indexedLightsRef !== null) {
+      lightsByKey.clear();
+      indexedLightsRef = null;
+      indexedLightsLen = -1;
+    }
+    return lightsByKey;
+  }
+  if (lights !== indexedLightsRef || lights.length !== indexedLightsLen) {
+    lightsByKey.clear();
+    for (let i = 0; i < lights.length; i++) lightsByKey.set(lights[i].key, lights[i]);
+    indexedLightsRef = lights;
+    indexedLightsLen = lights.length;
+  }
+  return lightsByKey;
+}
 const log = (label, value) => {
-  notify(label, value);
-  $('log').textContent =
-    new Date().toLocaleTimeString() +
-    ' ' +
-    label +
-    '\n' +
-    (value === undefined ? '' : JSON.stringify(value, null, 2)) +
-    '\n\n' +
-    $('log').textContent;
+  const ts = formatTime(Date.now(), timeFullFmt);
+  notify(label, value, ts);
+  logRing[logHead] = ts + ' ' + label + (value === undefined ? '' : '\n' + JSON.stringify(value, null, 2));
+  logHead = (logHead + 1) % LOG_MAX_ENTRIES;
+  if (logCount < LOG_MAX_ENTRIES) logCount++;
+  const el = $('log');
+  if (!el) return;
+  const lines = new Array(logCount);
+  for (let i = 0; i < logCount; i++) lines[i] = logRing[(logHead - 1 - i + LOG_MAX_ENTRIES) % LOG_MAX_ENTRIES];
+  el.textContent = lines.join('\n\n') + '\n\n';
 };
 function showAuthGate(visible, message = '') {
   authRequired = visible;
@@ -85,9 +162,39 @@ try {
   if (Array.isArray(saved)) selection = new Set(saved);
 } catch {}
 const fixtureOrder = () => {
-  const keys = (health?.lights || []).map((light) => light.key),
-    order = settings?.fixtureOrder || [];
-  return [...order.filter((key) => keys.includes(key)), ...keys.filter((key) => !order.includes(key))];
+  const lights = health?.lights;
+  const order = settings?.fixtureOrder;
+  const len = lights ? lights.length : 0;
+  if (lights === cachedOrderLightsRef && len === cachedOrderLightsLen && order === cachedOrderSettingRef) {
+    return cachedFixtureOrder;
+  }
+  const index = ensureLightIndex();
+  let result;
+  if (!len) {
+    result = [];
+  } else if (!order || !order.length) {
+    result = new Array(len);
+    for (let i = 0; i < len; i++) result[i] = lights[i].key;
+  } else {
+    const seen = new Set();
+    result = [];
+    for (let i = 0; i < order.length; i++) {
+      const key = order[i];
+      if (index.has(key) && !seen.has(key)) {
+        seen.add(key);
+        result.push(key);
+      }
+    }
+    for (let i = 0; i < len; i++) {
+      const key = lights[i].key;
+      if (!seen.has(key)) result.push(key);
+    }
+  }
+  cachedOrderLightsRef = lights;
+  cachedOrderLightsLen = len;
+  cachedOrderSettingRef = order;
+  cachedFixtureOrder = result;
+  return result;
 };
 const connectedOrder = () => fixtureOrder().filter((key) => !lightByKey(key)?.disconnected);
 const targetKeys = () => {
@@ -108,7 +215,7 @@ const targets = () => {
   if (!keys.length) throw new Error('Select at least one light');
   return selected() === 'all' ? 'all' : keys;
 };
-const lightByKey = (key) => health?.lights?.find((light) => light.key === key);
+const lightByKey = (key) => ensureLightIndex().get(key);
 async function lightAction(action, args = {}) {
   return runPlanned(() => ({ action, args }));
 }
@@ -192,18 +299,42 @@ async function act(label, fn) {
   }
 }
 function fixtureName(key) {
-  return settings?.fixtureLabels?.[key] || health?.lights?.find((light) => light.key === key)?.name || key;
+  return settings?.fixtureLabels?.[key] || lightByKey(key)?.name || key;
+}
+function sortedCalibrationPoints(calibration) {
+  if (!calibration || typeof calibration !== 'object') return [];
+  let points = luxCurveCache.get(calibration);
+  if (!points) {
+    points = Object.entries(calibration)
+      .map(([cct, lux]) => ({ cct: +cct, lux: +lux }))
+      .filter((point) => Number.isFinite(point.cct) && Number.isFinite(point.lux))
+      .sort((a, b) => a.cct - b.cct);
+    luxCurveCache.set(calibration, points);
+  }
+  return points;
+}
+function calibrationKey(calibration) {
+  if (typeof calibration === 'number') return String(calibration);
+  if (!calibration || typeof calibration !== 'object') return '';
+  let key = luxCalKeyCache.get(calibration);
+  if (key === undefined) {
+    let out = '';
+    for (const k in calibration) {
+      if (Object.hasOwn(calibration, k)) out += k + ':' + calibration[k] + ',';
+    }
+    key = out;
+    luxCalKeyCache.set(calibration, key);
+  }
+  return key;
 }
 function interpolateLux(calibration, kelvin) {
   if (typeof calibration === 'number') return calibration;
-  const points = Object.entries(calibration || {})
-    .map(([cct, lux]) => ({ cct: +cct, lux: +lux }))
-    .filter((point) => Number.isFinite(point.cct) && Number.isFinite(point.lux))
-    .sort((a, b) => a.cct - b.cct);
-  if (!points.length) return null;
+  const points = sortedCalibrationPoints(calibration);
+  const len = points.length;
+  if (!len) return null;
   if (kelvin <= points[0].cct) return points[0].lux;
-  if (kelvin >= points.at(-1).cct) return points.at(-1).lux;
-  for (let index = 0; index < points.length - 1; index++) {
+  if (kelvin >= points[len - 1].cct) return points[len - 1].lux;
+  for (let index = 0; index < len - 1; index++) {
     const left = points[index],
       right = points[index + 1];
     if (kelvin >= left.cct && kelvin <= right.cct)
@@ -222,18 +353,33 @@ function brightnessFromLux(light, kelvin, lux) {
   return full === null ? null : Math.max(0, Math.min(100, Math.round((lux / full) * 100)));
 }
 function luxLabel(value) {
-  return value === null ? 'Est. lux —' : 'Est. ' + value.toLocaleString() + ' lx';
+  return value === null ? 'Est. lux —' : 'Est. ' + formatNumber(value) + ' lx';
 }
 function statusClass(element, value) {
-  element.className = value;
+  if (element && element.className !== value) element.className = value;
 }
 const shortLux = (value) => (value >= 1000 ? Math.round(value / 100) / 10 + 'k lx' : Math.round(value) + ' lx');
 function syncRangeCss(input, text) {
   if (!input) return;
-  input.style?.setProperty?.('--attr-min', input.min === '' ? '0' : String(input.min));
-  input.style?.setProperty?.('--attr-max', input.max === '' ? '100' : String(input.max));
-  input.style?.setProperty?.('--control-value', String(input.value));
-  if (text !== undefined && input.setAttribute) input.setAttribute('aria-valuetext', text);
+  const min = input.min === '' ? '0' : String(input.min);
+  const max = input.max === '' ? '100' : String(input.max);
+  const val = String(input.value);
+  if (input._rangeMin !== min) {
+    input._rangeMin = min;
+    input.style?.setProperty?.('--attr-min', min);
+  }
+  if (input._rangeMax !== max) {
+    input._rangeMax = max;
+    input.style?.setProperty?.('--attr-max', max);
+  }
+  if (input._rangeVal !== val) {
+    input._rangeVal = val;
+    input.style?.setProperty?.('--control-value', val);
+  }
+  if (text !== undefined && input._rangeText !== text) {
+    input._rangeText = text;
+    input.setAttribute?.('aria-valuetext', text);
+  }
 }
 async function settleSliderWrites(key) {
   const channels = ['brightness', 'kelvin'].map((channel) => sliderChannel(key, channel));
@@ -309,16 +455,20 @@ function applyOverrideMap(map) {
   for (const [key, ms] of Object.entries(map))
     overrideUntil[key] = ms === 'never' || ms === null || ms >= OVERRIDE_NEVER ? OVERRIDE_NEVER : ms > 0 ? now + ms : 0;
   for (const key of cardNodes.keys()) syncCardCircadian(key);
+  if (isPanelVisible('circadian')) renderCircadianTargetsTable();
+  else circadianTargetsDirty = true;
 }
 function applyManualHoldLocally(key) {
   const configured = circadian?.settings?.manualOverrideMinutes;
   if (configured === null) {
     overrideUntil[key] = OVERRIDE_NEVER;
+    circadianTargetsDirty = true;
     return;
   }
   if (configured === 0) return;
   const minutes = configured ?? 30;
   overrideUntil[key] = Math.max(overrideUntil[key] || 0, Date.now() + minutes * 60000);
+  circadianTargetsDirty = true;
 }
 function syncCardCircadian(key) {
   cardNodes.get(key)?._syncCircadian?.();
@@ -336,7 +486,7 @@ function circadianTargetForLight(light) {
 }
 async function applyCircadianNow(key) {
   if (circadian?.settings?.enabled === false) return;
-  const light = health?.lights?.find((item) => item.key === key);
+  const light = lightByKey(key);
   const target = circadianTargetForLight(light);
   if (!target) return;
   for (const channel of ['brightness', 'kelvin']) {
@@ -378,7 +528,7 @@ function applyVerifiedLightState(key, nextState, requestedSimulatedKelvin) {
   status.lighting = { ...status.lighting, [key]: nextState };
   status.simulatedCct = { ...status.simulatedCct };
   status.estimatedLux = { ...status.estimatedLux };
-  const light = health?.lights?.find((item) => item.key === key);
+  const light = lightByKey(key);
   if (nextState.mode === 'hsi') {
     if (requestedSimulatedKelvin !== undefined) {
       simulatedKelvin[key] = requestedSimulatedKelvin;
@@ -397,7 +547,7 @@ function applyVerifiedLightState(key, nextState, requestedSimulatedKelvin) {
   }
   statusLive = true;
   syncSingleCard(key);
-  $('updated').textContent = 'Updated ' + new Date(status.updatedAt).toLocaleTimeString();
+  setText($('updated'), 'Updated ' + formatTime(status.updatedAt, timeFullFmt));
 }
 function scheduleChannelFlush(ch, immediate) {
   clearChannelTimer(ch);
@@ -474,45 +624,71 @@ async function flushSliderChannel(ch) {
 }
 function renderCircadian() {
   if (!circadian) return;
+  if (!isPanelVisible('circadian')) {
+    circadianRenderDirty = true;
+    circadianTargetsDirty = true;
+    return;
+  }
+  circadianRenderDirty = false;
   const service = circadian.service,
     current = circadian.current,
     schedule = circadian.schedule;
-  $('circadian-generated').textContent = 'Updated ' + new Date(circadian.generatedAt).toLocaleTimeString();
-  $('circadian-active').textContent = service.healthy ? 'Active' : service.active ? 'Loaded, waiting' : 'Inactive';
+  setText($('circadian-generated'), 'Updated ' + formatTime(circadian.generatedAt, timeFullFmt));
+  setText($('circadian-active'), service.healthy ? 'Active' : service.active ? 'Loaded, waiting' : 'Inactive');
   statusClass($('circadian-active'), service.healthy ? 'good' : service.active ? 'warn' : 'bad');
-  $('circadian-last-run').textContent = service.lastRunAt
-    ? 'Last run ' + new Date(service.lastRunAt).toLocaleTimeString()
-    : 'No recorded run';
+  setText(
+    $('circadian-last-run'),
+    service.lastRunAt ? 'Last run ' + formatTime(service.lastRunAt, timeFullFmt) : 'No recorded run'
+  );
   const target = service.lastTarget || current;
-  $('circadian-target').textContent = target ? Math.round(target.cct) + ' K · ' + target.intensity + '%' : '—';
+  setText($('circadian-target'), target ? Math.round(target.cct) + ' K · ' + target.intensity + '%' : '—');
   const applied = status?.lighting ? Object.values(status.lighting)[0] : undefined;
-  $('circadian-applied').textContent =
+  const appliedText =
     applied?.cct !== undefined
       ? 'Applied ' + applied.cct + ' K · ' + applied.intensity / 10 + '%'
       : 'No fixture readback';
-  $('circadian-curve').textContent = (current?.curve || service.curve || 'Unknown').replaceAll('-', ' ');
+  const live = !!(statusLive && status?.connected);
+  setText(
+    $('circadian-applied'),
+    !live && appliedText.startsWith('Applied ') ? 'Last known · ' + appliedText : appliedText
+  );
+  setText($('circadian-curve'), (current?.curve || service.curve || 'Unknown').replaceAll('-', ' '));
   if (schedule?.points?.length) {
-    const intensities = schedule.points.map((point) => point.intensity),
-      ccts = schedule.points.map((point) => point.cct),
-      sunlight = schedule.points.map((point) => point.sunlightLux || 0),
-      capacity = schedule.points.map((point) => point.systemCapacityLux || 0);
-    $('circadian-bounds').textContent =
-      Math.min(...ccts) +
-      '–' +
-      Math.max(...ccts) +
-      ' K · ' +
-      Math.min(...intensities) +
-      '–' +
-      Math.max(...intensities) +
-      '% · Sun ' +
-      shortLux(Math.max(...sunlight)) +
-      (Math.max(...capacity) > 0 ? ' · System ' + shortLux(Math.max(...capacity)) : '');
-  } else $('circadian-bounds').textContent = circadian.calculationError || 'Schedule unavailable';
-  $('circadian-weather').textContent = service.weatherConfigured
-    ? current?.weatherActive
-      ? 'Active'
-      : 'Configured, unavailable'
-    : 'Off';
+    let minCct = Infinity,
+      maxCct = -Infinity,
+      minInt = Infinity,
+      maxInt = -Infinity,
+      maxSun = 0,
+      maxCap = 0;
+    for (let i = 0; i < schedule.points.length; i++) {
+      const p = schedule.points[i];
+      if (p.cct < minCct) minCct = p.cct;
+      if (p.cct > maxCct) maxCct = p.cct;
+      if (p.intensity < minInt) minInt = p.intensity;
+      if (p.intensity > maxInt) maxInt = p.intensity;
+      const sun = p.sunlightLux || 0;
+      if (sun > maxSun) maxSun = sun;
+      const cap = p.systemCapacityLux || 0;
+      if (cap > maxCap) maxCap = cap;
+    }
+    setText(
+      $('circadian-bounds'),
+      minCct +
+        '–' +
+        maxCct +
+        ' K · ' +
+        minInt +
+        '–' +
+        maxInt +
+        '% · Sun ' +
+        shortLux(maxSun) +
+        (maxCap > 0 ? ' · System ' + shortLux(maxCap) : '')
+    );
+  } else setText($('circadian-bounds'), circadian.calculationError || 'Schedule unavailable');
+  setText(
+    $('circadian-weather'),
+    service.weatherConfigured ? (current?.weatherActive ? 'Active' : 'Configured, unavailable') : 'Off'
+  );
   statusClass($('circadian-weather'), current?.weatherActive ? 'good' : service.weatherConfigured ? 'warn' : '');
   const weather = [];
   if (current?.cloudCover !== undefined) weather.push(Math.round(current.cloudCover * 100) + '% cloud');
@@ -527,12 +703,12 @@ function renderCircadian() {
         '%' +
         (effect.cctDelta ? (effect.cctDelta >= 0 ? ' · +' : ' · ') + effect.cctDelta + ' K' : '') +
         (effect.sunlightLuxDelta !== undefined
-          ? ' · ' + (effect.sunlightLuxDelta >= 0 ? '+' : '') + effect.sunlightLuxDelta.toLocaleString() + ' lx'
+          ? ' · ' + (effect.sunlightLuxDelta >= 0 ? '+' : '') + formatNumber(effect.sunlightLuxDelta) + ' lx'
           : '') +
         ' vs clear'
     );
   }
-  $('circadian-weather-detail').textContent = weather.join(' · ') || 'No weather adjustment';
+  setText($('circadian-weather-detail'), weather.join(' · ') || 'No weather adjustment');
   if (!circadianSettingsDirty && circadian.settings) {
     const value = circadian.settings;
     $('circadian-setting-enabled').checked = value.enabled;
@@ -567,7 +743,10 @@ function renderCircadianGraph(schedule) {
   const svg = $('circadian-graph'),
     tooltip = $('circadian-tooltip');
   if (!schedule?.points?.length) {
-    svg.innerHTML = '<text x="550" y="150" text-anchor="middle" fill="#9ca9a1">Schedule unavailable</text>';
+    if (lastCircadianGraphKey !== 'unavailable') {
+      lastCircadianGraphKey = 'unavailable';
+      svg.innerHTML = '<text x="550" y="150" text-anchor="middle" fill="#9ca9a1">Schedule unavailable</text>';
+    }
     return;
   }
   const points = schedule.points,
@@ -579,10 +758,37 @@ function renderCircadianGraph(schedule) {
     bottom = 42,
     plotWidth = width - left - right,
     plotHeight = height - top - bottom,
-    minCct = Math.min(...points.map((point) => point.cct)),
+    intensityLimit = Math.max(0, Math.min(100, schedule.intensityLimit ?? 100)),
+    now = Date.now();
+  let currentIndex = 0,
+    bestDiff = Infinity;
+  let graphKey =
+    String(points.length) + ':' + intensityLimit + ':' + (schedule.date ?? '') + ':' + (points[0]?.time ?? '');
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
+    const diff = Math.abs(Date.parse(p.time) - now);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      currentIndex = i;
+    }
+    graphKey +=
+      '|' +
+      p.cct +
+      ',' +
+      p.intensity +
+      ',' +
+      (p.appliedIntensity ?? '') +
+      ',' +
+      (p.sunlightLux ?? p.lightOutput ?? 0) +
+      ',' +
+      (p.systemCapacityLux ?? '');
+  }
+  graphKey += ':' + currentIndex;
+  if (graphKey === lastCircadianGraphKey) return;
+  lastCircadianGraphKey = graphKey;
+  const minCct = Math.min(...points.map((point) => point.cct)),
     maxCct = Math.max(...points.map((point) => point.cct)),
     cctSpan = Math.max(1, maxCct - minCct),
-    intensityLimit = Math.max(0, Math.min(100, schedule.intensityLimit ?? 100)),
     sunlightValues = points.map((point) => point.sunlightLux ?? point.lightOutput ?? 0),
     capacityValues = points.map((point) => point.systemCapacityLux ?? 0),
     luxScale = Math.max(10000, Math.ceil(Math.max(...sunlightValues, ...capacityValues) / 10000) * 10000);
@@ -596,12 +802,6 @@ function renderCircadianGraph(schedule) {
     sunlight = line(sunlightValues.map(yLux)),
     capacity = line(capacityValues.map(yLux)),
     limitY = yIntensity(intensityLimit),
-    now = Date.now(),
-    currentIndex = points.reduce(
-      (best, point, index) =>
-        Math.abs(Date.parse(point.time) - now) < Math.abs(Date.parse(points[best].time) - now) ? index : best,
-      0
-    ),
     grid = [0, 0.25, 0.5, 0.75, 1]
       .map((factor) => {
         const y = top + factor * plotHeight;
@@ -717,7 +917,7 @@ function renderCircadianGraph(schedule) {
     tooltip.hidden = false;
     tooltip.innerHTML =
       '<strong>' +
-      new Date(point.time).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) +
+      formatTime(point.time, timeShortFmt) +
       '</strong><span class="graph-tip-row graph-tip-kelvin">' +
       point.cct +
       ' K</span><span class="graph-tip-row graph-tip-intensity">Natural ' +
@@ -725,11 +925,11 @@ function renderCircadianGraph(schedule) {
       '%</span><span class="graph-tip-row graph-tip-applied">Service applies ' +
       point.appliedIntensity +
       '%</span><span class="graph-tip-row graph-tip-sunlight">Actual sunlight ' +
-      Math.round(sunLux).toLocaleString() +
+      formatNumber(Math.round(sunLux)) +
       ' lx</span>' +
       (point.systemCapacityLux !== undefined
         ? '<span class="graph-tip-row graph-tip-capacity">System capacity ' +
-          Math.round(point.systemCapacityLux).toLocaleString() +
+          formatNumber(Math.round(point.systemCapacityLux)) +
           ' lx</span>'
         : '');
     tooltip.style.left = Math.min(box.width - 210, Math.max(8, event.clientX - box.left + 12)) + 'px';
@@ -752,7 +952,8 @@ function createFixtureCard(light) {
   card.setAttribute?.('data-card-key', light.key);
   card.innerHTML =
     '<div class="card-head"><span class="swatch" data-card-swatch aria-hidden="true"></span><div class="card-title"><h3 data-card-name></h3><p data-card-meta></p></div><button data-card-power></button></div><p data-card-summary class="off"></p><p data-card-metrics><strong data-card-lux></strong><span data-card-fan></span></p><label class="card-circadian" data-card-circadian-wrap><input data-card-circadian-follow type="checkbox"><span data-card-circadian-label>Circadian</span></label><div class="card-controls"><label>Brightness <input data-card-brightness type="range" min="0" max="100" step="1" value="0"><output data-card-brightness-output>0%</output></label><label>Lux target <input data-card-lux-target type="range" min="0" max="1" step="1" value="0"><output data-card-lux-output>—</output></label><label>Kelvin <input data-card-kelvin type="range" min="2500" max="7500" step="100" value="3200"><output data-card-kelvin-output>3200K</output></label></div><div class="card-away" data-card-away hidden><p class="card-away-note">Marked disconnected (away) — skipped by circadian, polling &amp; bulk commands.</p><div class="card-away-actions"><button type="button" class="primary" data-card-reconnect>Reconnect</button><button type="button" class="secondary" data-card-force-reconnect hidden>Force reconnect</button></div></div><div class="card-footer" data-card-footer><button type="button" class="card-disconnect-btn" data-card-disconnect>Disconnect (away)</button></div>';
-  const nameEl = card.querySelector('[data-card-name]'),
+  const swatchEl = card.querySelector('[data-card-swatch]'),
+    nameEl = card.querySelector('[data-card-name]'),
     metaEl = card.querySelector('[data-card-meta]'),
     powerBtn = card.querySelector('[data-card-power]'),
     summaryEl = card.querySelector('[data-card-summary]'),
@@ -782,9 +983,49 @@ function createFixtureCard(light) {
     overrideBusy: false,
     connectBusy: false,
     forceOffered: false,
+    lastMode: 0,
+    lastName: '',
+    lastModel: '',
+    lastLive: false,
+    lastFixtureLive: false,
+    lastPowerBusy: false,
+    lastConnectBusy: false,
+    lastForceOffered: false,
+    lastHasState: false,
+    lastSleep: false,
+    lastIntensity: -1,
+    lastStateMode: undefined,
+    lastCct: undefined,
+    lastGm: undefined,
+    lastHue: undefined,
+    lastSat: undefined,
+    lastEffect: undefined,
+    lastFreq: undefined,
+    lastSim: undefined,
+    lastEstLux: undefined,
+    lastHasFan: false,
+    lastFanMode: undefined,
+    lastFanSpeed: undefined,
+    lastFanTemp: undefined,
+    lastHsi: false,
+    lastCctMin: 0,
+    lastCctMax: 0,
+    lastCctStep: 0,
+    lastCalKey: '',
+    lastCircPaused: null,
+    lastCircChecked: null,
+    lastCircDisabled: null,
+    lastCircLabel: '',
+    lastBrightnessSync: null,
+    lastKelvinSync: null,
+    lastOfflineApplied: false,
   };
   card._ctx = ctx;
-  const updateControls = (source) => {
+  card._swatchEl = swatchEl;
+  card._summaryEl = summaryEl;
+  card._liveControls = [powerBtn, followInput, brightnessInput, luxInput, kelvinInput];
+  const updateControls = (source, displayLux) => {
+    if (source !== 'sync' && source !== 'lux-preserve') ctx.lastMode = 0;
     const light = ctx.light,
       state = ctx.state;
     const value = +kelvinInput.value,
@@ -792,18 +1033,23 @@ function createFixtureCard(light) {
       full = interpolateLux(light.luxCalibration, value),
       estimated = full === null ? null : Math.round((full * +brightnessInput.value) / 100);
     const kelvinText = (usesSimulation ? 'Simulated ' : '') + value + 'K';
-    brightnessOutput.value = brightnessInput.value + '%';
-    kelvinOutput.value = kelvinText;
-    luxOutput.textContent = luxLabel(state?.sleep ? 0 : estimated);
+    const brightnessText = brightnessInput.value + '%';
+    if (brightnessOutput.value !== brightnessText) brightnessOutput.value = brightnessText;
+    if (kelvinOutput.value !== kelvinText) kelvinOutput.value = kelvinText;
+    setText(luxOutput, luxLabel(displayLux !== undefined ? displayLux : state?.sleep ? 0 : estimated));
     const live = statusLive && status?.connected && Boolean(state);
-    luxInput.disabled = !live || full === null;
-    luxInput.max = String(Math.max(1, Math.round(full ?? 1)));
+    const nextLuxDisabled = !live || full === null;
+    if (luxInput.disabled !== nextLuxDisabled) luxInput.disabled = nextLuxDisabled;
+    const nextLuxMax = String(Math.max(1, Math.round(full ?? 1)));
+    if (luxInput.max !== nextLuxMax) luxInput.max = nextLuxMax;
     const luxDragging = sliderChannel(light.key, 'brightness').luxDragging;
-    if (source !== 'lux' && source !== 'lux-preserve' && !luxDragging)
-      luxInput.value = String(Math.min(+luxInput.max, estimated ?? 0));
-    const luxText = full === null ? '—' : Math.round(+luxInput.value).toLocaleString() + ' lx';
-    luxTargetOutput.value = luxText;
-    syncRangeCss(brightnessInput, brightnessInput.value + '%');
+    if (source !== 'lux' && source !== 'lux-preserve' && !luxDragging) {
+      const nextLuxVal = String(Math.min(+luxInput.max, estimated ?? 0));
+      if (luxInput.value !== nextLuxVal) luxInput.value = nextLuxVal;
+    }
+    const luxText = full === null ? '—' : formatNumber(Math.round(+luxInput.value)) + ' lx';
+    if (luxTargetOutput.value !== luxText) luxTargetOutput.value = luxText;
+    syncRangeCss(brightnessInput, brightnessText);
     syncRangeCss(luxInput, luxText);
     syncRangeCss(kelvinInput, kelvinText);
   };
@@ -1030,18 +1276,33 @@ function createFixtureCard(light) {
     const remaining = overrideRemainingMs(ctx.light.key),
       never = remaining >= OVERRIDE_NEVER,
       paused = remaining > 0,
-      live = statusLive && status?.connected;
-    if (!ctx.overrideBusy) followInput.checked = !paused;
-    followInput.disabled = !live || ctx.overrideBusy;
-    if (paused) {
-      circadianWrap?.setAttribute?.('data-paused', 'true');
-      followLabel.textContent = never
-        ? 'Circadian — paused (no expiry)'
-        : 'Circadian — paused ' + formatHold(remaining);
-    } else {
-      circadianWrap?.removeAttribute?.('data-paused');
-      followLabel.textContent = circadian?.settings?.enabled === false ? 'Circadian (service off)' : 'Circadian';
+      live = !!(statusLive && status?.connected && ctx.state),
+      checked = ctx.overrideBusy ? followInput.checked : !paused,
+      disabled = !live || ctx.overrideBusy,
+      labelText = paused
+        ? never
+          ? 'Circadian — paused (no expiry)'
+          : 'Circadian — paused ' + formatHold(remaining)
+        : circadian?.settings?.enabled === false
+          ? 'Circadian (service off)'
+          : 'Circadian';
+    if (
+      ctx.lastCircPaused === paused &&
+      ctx.lastCircChecked === checked &&
+      ctx.lastCircDisabled === disabled &&
+      ctx.lastCircLabel === labelText
+    ) {
+      return;
     }
+    ctx.lastCircPaused = paused;
+    ctx.lastCircChecked = checked;
+    ctx.lastCircDisabled = disabled;
+    ctx.lastCircLabel = labelText;
+    if (!ctx.overrideBusy) followInput.checked = !paused;
+    followInput.disabled = disabled;
+    if (paused) circadianWrap?.setAttribute?.('data-paused', 'true');
+    else circadianWrap?.removeAttribute?.('data-paused');
+    setText(followLabel, labelText);
   };
   card._setSyncing = (brightnessSync, kelvinSync) => {
     const setAttr = (el, active) => {
@@ -1049,23 +1310,47 @@ function createFixtureCard(light) {
       if (active) el.setAttribute('data-syncing', 'true');
       else el.removeAttribute?.('data-syncing');
     };
-    setAttr(brightnessOutput, brightnessSync);
-    setAttr(luxTargetOutput, brightnessSync);
-    setAttr(kelvinOutput, kelvinSync);
+    if (ctx.lastBrightnessSync !== brightnessSync) {
+      ctx.lastBrightnessSync = brightnessSync;
+      setAttr(brightnessOutput, brightnessSync);
+      setAttr(luxTargetOutput, brightnessSync);
+    }
+    if (ctx.lastKelvinSync !== kelvinSync) {
+      ctx.lastKelvinSync = kelvinSync;
+      setAttr(kelvinOutput, kelvinSync);
+    }
   };
   card._sync = (light, state, fan) => {
     ctx.light = light;
     ctx.state = state;
     ctx.fan = fan;
     const away = !!light.disconnected;
-    nameEl.textContent = fixtureName(light.key);
-    metaEl.textContent = light.model + ' · ' + light.key;
+    const name = fixtureName(light.key);
     if (away) {
+      if (
+        ctx.lastMode === 1 &&
+        ctx.lastName === name &&
+        ctx.lastModel === light.model &&
+        ctx.lastConnectBusy === ctx.connectBusy &&
+        ctx.lastForceOffered === ctx.forceOffered
+      ) {
+        return;
+      }
+      ctx.lastMode = 1;
+      ctx.lastName = name;
+      ctx.lastModel = light.model;
+      ctx.lastConnectBusy = ctx.connectBusy;
+      ctx.lastForceOffered = ctx.forceOffered;
+      ctx.lastCalKey = '';
+      ctx.lastOfflineApplied = false;
+      setText(nameEl, name);
+      setText(metaEl, light.model + ' · ' + light.key);
       card.setAttribute?.('data-disconnected', 'true');
       card.setAttribute?.('data-state', 'disconnected');
-      paintSwatch(card, undefined, 3200, 0);
+      card._lastDataState = 'disconnected';
+      paintSwatch(card, undefined, 3200, 0, swatchEl);
       summaryEl.className = 'off';
-      summaryEl.textContent = 'AWAY · Disconnected';
+      setText(summaryEl, 'AWAY · Disconnected');
       if (powerBtn) powerBtn.hidden = true;
       if (metricsEl) metricsEl.hidden = true;
       if (circadianWrap) circadianWrap.hidden = true;
@@ -1074,7 +1359,7 @@ function createFixtureCard(light) {
       if (awayWrap) awayWrap.hidden = false;
       if (reconnectBtn) {
         reconnectBtn.disabled = ctx.connectBusy;
-        reconnectBtn.textContent = ctx.connectBusy ? 'Checking BLE…' : 'Reconnect';
+        setText(reconnectBtn, ctx.connectBusy ? 'Checking BLE…' : 'Reconnect');
       }
       if (forceReconnectBtn) {
         forceReconnectBtn.hidden = !ctx.forceOffered;
@@ -1083,19 +1368,101 @@ function createFixtureCard(light) {
       return;
     }
     ctx.forceOffered = false;
-    card.removeAttribute?.('data-disconnected');
-    if (powerBtn) powerBtn.hidden = false;
-    if (metricsEl) metricsEl.hidden = false;
-    if (circadianWrap) circadianWrap.hidden = false;
-    if (controlsWrap) controlsWrap.hidden = false;
-    if (footerWrap) footerWrap.hidden = false;
-    if (awayWrap) awayWrap.hidden = true;
-    if (disconnectBtn) disconnectBtn.disabled = ctx.connectBusy;
-    const brightness = state ? state.intensity / 10 : 0;
+    const live = !!(statusLive && status?.connected);
+    const fixtureLive = Boolean(live && state);
+    const editingBrightness = isChannelActive(light.key, 'brightness');
+    const editingKelvin = isChannelActive(light.key, 'kelvin');
     const simulated =
       state?.mode === 'hsi' ? pickSimulated(status?.simulatedCct?.[light.key], simulatedKelvin[light.key]) : undefined;
-    const kelvin =
-      simulated ?? state?.cct ?? Math.max(light.capabilities.cct_min, Math.min(light.capabilities.cct_max, 3200));
+    const estLux = status?.estimatedLux?.[light.key];
+    const caps = light.capabilities;
+    const hasState = Boolean(state);
+    const hasFan = Boolean(fan);
+    const calKey = calibrationKey(light.luxCalibration);
+    if (
+      !editingBrightness &&
+      !editingKelvin &&
+      !ctx.lastOfflineApplied &&
+      ctx.lastMode === 2 &&
+      ctx.lastName === name &&
+      ctx.lastModel === light.model &&
+      ctx.lastLive === live &&
+      ctx.lastFixtureLive === fixtureLive &&
+      ctx.lastPowerBusy === ctx.powerBusy &&
+      ctx.lastConnectBusy === ctx.connectBusy &&
+      ctx.lastHasState === hasState &&
+      (!hasState ||
+        (ctx.lastSleep === !!state.sleep &&
+          ctx.lastIntensity === state.intensity &&
+          ctx.lastStateMode === state.mode &&
+          ctx.lastCct === state.cct &&
+          ctx.lastGm === state.gm &&
+          ctx.lastHue === state.hue &&
+          ctx.lastSat === state.sat &&
+          ctx.lastEffect === state.effect &&
+          ctx.lastFreq === state.frequency)) &&
+      ctx.lastSim === simulated &&
+      ctx.lastEstLux === estLux &&
+      ctx.lastHasFan === hasFan &&
+      (!hasFan ||
+        (ctx.lastFanMode === fan.modeName && ctx.lastFanSpeed === fan.speed && ctx.lastFanTemp === fan.temperature)) &&
+      ctx.lastHsi === !!caps.hsi_support &&
+      ctx.lastCctMin === caps.cct_min &&
+      ctx.lastCctMax === caps.cct_max &&
+      ctx.lastCctStep === caps.cct_step &&
+      ctx.lastCalKey === calKey
+    ) {
+      card._syncCircadian();
+      return;
+    }
+    const wasAway = ctx.lastMode !== 2;
+    ctx.lastMode = editingBrightness || editingKelvin ? 0 : 2;
+    ctx.lastName = name;
+    ctx.lastModel = light.model;
+    ctx.lastLive = live;
+    ctx.lastFixtureLive = fixtureLive;
+    ctx.lastPowerBusy = ctx.powerBusy;
+    ctx.lastConnectBusy = ctx.connectBusy;
+    ctx.lastHasState = hasState;
+    if (hasState) {
+      ctx.lastSleep = !!state.sleep;
+      ctx.lastIntensity = state.intensity;
+      ctx.lastStateMode = state.mode;
+      ctx.lastCct = state.cct;
+      ctx.lastGm = state.gm;
+      ctx.lastHue = state.hue;
+      ctx.lastSat = state.sat;
+      ctx.lastEffect = state.effect;
+      ctx.lastFreq = state.frequency;
+    }
+    ctx.lastSim = simulated;
+    ctx.lastEstLux = estLux;
+    ctx.lastHasFan = hasFan;
+    if (hasFan) {
+      ctx.lastFanMode = fan.modeName;
+      ctx.lastFanSpeed = fan.speed;
+      ctx.lastFanTemp = fan.temperature;
+    }
+    ctx.lastHsi = !!caps.hsi_support;
+    ctx.lastCctMin = caps.cct_min;
+    ctx.lastCctMax = caps.cct_max;
+    ctx.lastCctStep = caps.cct_step;
+    ctx.lastCalKey = calKey;
+    ctx.lastOfflineApplied = false;
+    setText(nameEl, name);
+    setText(metaEl, light.model + ' · ' + light.key);
+    if (wasAway) {
+      card.removeAttribute?.('data-disconnected');
+      if (powerBtn) powerBtn.hidden = false;
+      if (metricsEl) metricsEl.hidden = false;
+      if (circadianWrap) circadianWrap.hidden = false;
+      if (controlsWrap) controlsWrap.hidden = false;
+      if (footerWrap) footerWrap.hidden = false;
+      if (awayWrap) awayWrap.hidden = true;
+    }
+    if (disconnectBtn) disconnectBtn.disabled = ctx.connectBusy;
+    const brightness = state ? state.intensity / 10 : 0;
+    const kelvin = simulated ?? state?.cct ?? Math.max(caps.cct_min, Math.min(caps.cct_max, 3200));
     const temperature = simulated ? 'Simulated ' + simulated + 'K' : state?.mode === 'cct' ? kelvin + 'K' : 'HSI';
     const sliderMin = light.capabilities.hsi_support ? 1000 : light.capabilities.cct_min,
       sliderMax = light.capabilities.hsi_support ? 20000 : light.capabilities.cct_max;
@@ -1108,175 +1475,240 @@ function createFixtureCard(light) {
           ? 'H ' + state.hue + '° S ' + state.sat + '%'
           : state.effect + ' · F' + state.frequency
       : 'No live readback';
-    const fixtureLive = Boolean(statusLive && status?.connected && state);
-    powerBtn.textContent = state?.sleep ? 'Turn on' : 'Turn off';
-    card.setAttribute?.('data-state', state ? (state.sleep ? 'off' : 'on') : 'unknown');
-    paintSwatch(card, state, kelvin, brightness);
+    setText(powerBtn, state?.sleep ? 'Turn on' : 'Turn off');
+    const nextStateAttr = state ? (state.sleep ? 'off' : 'on') : 'unknown';
+    if (card._lastDataState !== nextStateAttr) {
+      card._lastDataState = nextStateAttr;
+      card.setAttribute?.('data-state', nextStateAttr);
+    }
+    paintSwatch(card, state, kelvin, brightness, swatchEl);
     summaryEl.className = !state || state.sleep ? 'off' : 'on';
-    summaryEl.textContent = state
-      ? (state.sleep ? 'OFF' : 'ON') + ' · ' + brightness + '% · ' + temperature + ' · ' + details
-      : statusLive && status?.connected
-        ? 'Offline — no response'
-        : 'No live readback';
-    fanEl.textContent = fan
-      ? ' · Fan ' +
-        (fan.modeName ?? 'unknown') +
-        ' · ' +
-        (fan.speed ?? '—') +
-        ' RPM · ' +
-        (fan.temperature ?? '—') +
-        '°'
-      : state
-        ? ' · Fan unknown'
-        : '';
+    setText(
+      summaryEl,
+      state
+        ? (state.sleep ? 'OFF' : 'ON') + ' · ' + brightness + '% · ' + temperature + ' · ' + details
+        : live
+          ? 'Offline — no response'
+          : 'No live readback'
+    );
+    setText(
+      fanEl,
+      fan
+        ? ' · Fan ' +
+            (fan.modeName ?? 'unknown') +
+            ' · ' +
+            (fan.speed ?? '—') +
+            ' RPM · ' +
+            (fan.temperature ?? '—') +
+            '°'
+        : state
+          ? ' · Fan unknown'
+          : ''
+    );
     kelvinInput.min = String(sliderMin);
     kelvinInput.max = String(sliderMax);
-    kelvinInput.step = String(light.capabilities.cct_step);
-    const editingBrightness = isChannelActive(light.key, 'brightness');
-    const editingKelvin = isChannelActive(light.key, 'kelvin');
+    kelvinInput.step = String(caps.cct_step);
     if (!editingBrightness) brightnessInput.value = String(brightness);
     if (!editingKelvin) kelvinInput.value = String(kelvin);
     powerBtn.disabled = !fixtureLive || ctx.powerBusy;
     brightnessInput.disabled = !fixtureLive;
     kelvinInput.disabled = !fixtureLive;
-    updateControls(editingBrightness ? 'lux-preserve' : 'sync');
-    if (!editingBrightness && !editingKelvin) {
-      const lux =
-        status?.estimatedLux?.[light.key] ?? cardLux(light, state, kelvin, brightness, simulated !== undefined);
-      luxOutput.textContent = luxLabel(lux);
-    }
+    const displayLux =
+      !editingBrightness && !editingKelvin
+        ? (estLux ?? cardLux(light, state, kelvin, brightness, simulated !== undefined))
+        : undefined;
+    updateControls(editingBrightness ? 'lux-preserve' : 'sync', displayLux);
     card._setSyncing(editingBrightness, editingKelvin);
     card._syncCircadian();
   };
   return card;
 }
 function syncSingleCard(key) {
-  const light = health?.lights?.find((item) => item.key === key);
+  const light = lightByKey(key);
   const card = cardNodes.get(key);
   if (!light || !card) return;
   card._sync(light, status?.lighting?.[key], status?.fans?.[key]);
 }
 function renderCircadianTargetsTable() {
+  if (!isPanelVisible('circadian')) {
+    circadianTargetsDirty = true;
+    return;
+  }
+  circadianTargetsDirty = false;
   const tbody = $('circadian-targets-body');
   if (!tbody) return;
   const lights = health?.lights || [];
   const rawTarget = circadian?.current || circadian?.service?.lastTarget;
   if (!lights.length || !rawTarget) {
-    tbody.innerHTML = '<tr><td colspan="7" class="muted-cell">Waiting for circadian data…</td></tr>';
+    if (lastCircadianTargetsKey !== 'empty') {
+      lastCircadianTargetsKey = 'empty';
+      tbody.innerHTML = '<tr><td colspan="7" class="muted-cell">Waiting for circadian data…</td></tr>';
+    }
     return;
   }
   const s = circadian?.settings || {};
-  const meta = $('targets-table-meta');
-  if (meta) {
-    meta.textContent =
-      'Schedule target ' +
-      Math.round(rawTarget.cct) +
-      'K · ' +
-      rawTarget.intensity +
-      '% (' +
-      (circadian?.current?.curve || s.curve || 'cie-daylight') +
-      ')';
+  const metaText =
+    'Schedule target ' +
+    Math.round(rawTarget.cct) +
+    'K · ' +
+    rawTarget.intensity +
+    '% (' +
+    (circadian?.current?.curve || s.curve || 'cie-daylight') +
+    ')';
+  const order = fixtureOrder();
+  const entries = [];
+  let targetsKey = metaText;
+  for (let i = 0; i < order.length; i++) {
+    const light = lightByKey(order[i]);
+    if (!light) continue;
+    const caps = light.capabilities;
+    const capPct = s.circadianMaxByLight?.[light.key] ?? 100;
+    const name = fixtureName(light.key);
+    if (light.disconnected) {
+      targetsKey += '|' + light.key + ':' + name + ':' + light.model + ':away:' + capPct;
+      entries.push({ light, name, caps, capPct, away: true });
+      continue;
+    }
+    const state = status?.lighting?.[light.key];
+    const remaining = overrideRemainingMs(light.key);
+    let statusTag = 'following';
+    let statusHtml = '<span class="mode-badge good">Following</span>';
+    if (remaining >= OVERRIDE_NEVER) {
+      statusTag = 'paused-never';
+      statusHtml = '<span class="mode-badge warn">Paused (no expiry)</span>';
+    } else if (remaining > 0) {
+      const hold = formatHold(remaining);
+      statusTag = 'paused-' + hold;
+      statusHtml = '<span class="mode-badge warn">Paused ' + esc(hold) + '</span>';
+    } else if (state?.sleep) {
+      statusTag = 'sleep';
+      statusHtml = '<span class="mode-badge">Off / sleeping</span>';
+    } else if (s.enabled === false) {
+      statusTag = 'service-off';
+      statusHtml = '<span class="mode-badge">Service off</span>';
+    }
+    const target = circadianTargetForLight(light);
+    const kelvin = target ? Math.round(target.kelvin) : Math.round(rawTarget.cct);
+    const brightness = target ? Math.round(target.brightness * 10) / 10 : rawTarget.intensity;
+    let cctBadge = '';
+    let autoSleep = false;
+    if (kelvin < caps.cct_min) {
+      if (caps.hsi_support) {
+        cctBadge = '<span class="mode-badge sim">Simulated HSI</span>';
+      } else {
+        cctBadge = '<span class="mode-badge warn">Auto-sleep</span>';
+        autoSleep = true;
+      }
+    } else if (kelvin > caps.cct_max) {
+      cctBadge = caps.hsi_support
+        ? '<span class="mode-badge sim">Simulated HSI</span>'
+        : '<span class="mode-badge">Clamped</span>';
+    }
+    const effKelvin = !caps.hsi_support && kelvin > caps.cct_max ? caps.cct_max : kelvin;
+    const lux = autoSleep ? 0 : cardLux(light, { sleep: false, mode: 'cct' }, effKelvin, brightness, caps.hsi_support);
+    targetsKey +=
+      '|' +
+      light.key +
+      ':' +
+      name +
+      ':' +
+      light.model +
+      ':' +
+      caps.cct_min +
+      '-' +
+      caps.cct_max +
+      ':' +
+      capPct +
+      ':' +
+      statusTag +
+      ':' +
+      effKelvin +
+      ':' +
+      (autoSleep ? '0' : brightness) +
+      ':' +
+      (lux ?? '') +
+      ':' +
+      cctBadge;
+    entries.push({
+      light,
+      name,
+      caps,
+      capPct,
+      away: false,
+      statusHtml,
+      effKelvin,
+      cctBadge,
+      autoSleep,
+      brightness,
+      lux,
+    });
   }
-  const rows = fixtureOrder()
-    .map((key) => lightByKey(key))
-    .filter(Boolean)
-    .map((light) => {
-      const caps = light.capabilities;
-      const capPct = s.circadianMaxByLight?.[light.key] ?? 100;
-      if (light.disconnected) {
-        return (
-          '<tr>' +
-          '<td><strong>' +
-          esc(fixtureName(light.key)) +
-          '</strong> <span class="cell-pct">' +
-          esc(light.model) +
-          '</span></td>' +
-          '<td>' +
-          caps.cct_min +
-          '–' +
-          caps.cct_max +
-          'K</td>' +
-          '<td>' +
-          capPct +
-          '%</td>' +
-          '<td><span class="mode-badge warn">Disconnected (away)</span></td>' +
-          '<td class="cell-pct">—</td>' +
-          '<td class="cell-pct">—</td>' +
-          '<td class="cell-pct">—</td>' +
-          '</tr>'
-        );
-      }
-      const state = status?.lighting?.[light.key];
-      const remaining = overrideRemainingMs(light.key);
-      let statusHtml = '<span class="mode-badge good">Following</span>';
-      if (remaining >= OVERRIDE_NEVER) {
-        statusHtml = '<span class="mode-badge warn">Paused (no expiry)</span>';
-      } else if (remaining > 0) {
-        statusHtml = '<span class="mode-badge warn">Paused ' + esc(formatHold(remaining)) + '</span>';
-      } else if (state?.sleep) {
-        statusHtml = '<span class="mode-badge">Off / sleeping</span>';
-      } else if (s.enabled === false) {
-        statusHtml = '<span class="mode-badge">Service off</span>';
-      }
-
-      const target = circadianTargetForLight(light);
-      const kelvin = target ? Math.round(target.kelvin) : Math.round(rawTarget.cct);
-      const brightness = target ? Math.round(target.brightness * 10) / 10 : rawTarget.intensity;
-      let cctBadge = '';
-      let autoSleep = false;
-      if (kelvin < caps.cct_min) {
-        if (caps.hsi_support) {
-          cctBadge = '<span class="mode-badge sim">Simulated HSI</span>';
-        } else {
-          cctBadge = '<span class="mode-badge warn">Auto-sleep</span>';
-          autoSleep = true;
-        }
-      } else if (kelvin > caps.cct_max) {
-        cctBadge = caps.hsi_support
-          ? '<span class="mode-badge sim">Simulated HSI</span>'
-          : '<span class="mode-badge">Clamped</span>';
-      }
-      const effKelvin = !caps.hsi_support && kelvin > caps.cct_max ? caps.cct_max : kelvin;
-      const lux = autoSleep
-        ? 0
-        : cardLux(light, { sleep: false, mode: 'cct' }, effKelvin, brightness, caps.hsi_support);
-      const dotColor = kelvinRgb(effKelvin);
-      return (
+  if (targetsKey === lastCircadianTargetsKey) return;
+  lastCircadianTargetsKey = targetsKey;
+  const meta = $('targets-table-meta');
+  if (meta) setText(meta, metaText);
+  const rows = new Array(entries.length);
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    if (e.away) {
+      rows[i] =
         '<tr>' +
         '<td><strong>' +
-        esc(fixtureName(light.key)) +
+        esc(e.name) +
         '</strong> <span class="cell-pct">' +
-        esc(light.model) +
+        esc(e.light.model) +
         '</span></td>' +
         '<td>' +
-        caps.cct_min +
+        e.caps.cct_min +
         '–' +
-        caps.cct_max +
+        e.caps.cct_max +
         'K</td>' +
         '<td>' +
-        capPct +
+        e.capPct +
+        '%</td>' +
+        '<td><span class="mode-badge warn">Disconnected (away)</span></td>' +
+        '<td class="cell-pct">—</td>' +
+        '<td class="cell-pct">—</td>' +
+        '<td class="cell-pct">—</td>' +
+        '</tr>';
+    } else {
+      const dotColor = kelvinRgb(e.effKelvin);
+      rows[i] =
+        '<tr>' +
+        '<td><strong>' +
+        esc(e.name) +
+        '</strong> <span class="cell-pct">' +
+        esc(e.light.model) +
+        '</span></td>' +
+        '<td>' +
+        e.caps.cct_min +
+        '–' +
+        e.caps.cct_max +
+        'K</td>' +
+        '<td>' +
+        e.capPct +
         '%</td>' +
         '<td>' +
-        statusHtml +
+        e.statusHtml +
         '</td>' +
         '<td><span class="cct-dot" style="background:' +
         dotColor +
         ';color:' +
         dotColor +
         '"></span>' +
-        effKelvin +
+        e.effKelvin +
         'K' +
-        cctBadge +
+        e.cctBadge +
         '</td>' +
         '<td>' +
-        (autoSleep ? '0%' : brightness + '%') +
+        (e.autoSleep ? '0%' : e.brightness + '%') +
         '</td>' +
         '<td>' +
-        (lux === null ? '—' : lux.toLocaleString() + ' lx') +
+        (e.lux === null ? '—' : formatNumber(e.lux) + ' lx') +
         '</td>' +
-        '</tr>'
-      );
-    });
+        '</tr>';
+    }
+  }
   tbody.innerHTML = rows.join('');
 }
 
@@ -1357,7 +1789,7 @@ function renderCircadianTable(table) {
   // Astronomical sun times strip
   sunGrid.innerHTML = (table.sunTimes || [])
     .map((item) => {
-      const clock = new Date(item.time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      const clock = formatTime(item.time, time2dFmt);
       return (
         '<div class="sun-pill" data-cat="' +
         esc(item.category || 'other') +
@@ -1382,6 +1814,11 @@ function renderCircadianTable(table) {
 
   const curves = table.curves || [];
   const activeId = table.activeCurve || circadian?.settings?.curve;
+  const curveMeta = curves.map((c) => ({
+    id: c.id,
+    labelEsc: esc(c.label),
+    tdOpen: '<td class="' + (c.id === activeId ? 'active-col' : '') + '"',
+  }));
   head.innerHTML =
     '<tr><th>Time</th>' +
     curves
@@ -1400,87 +1837,93 @@ function renderCircadianTable(table) {
     '</tr>';
 
   const rows = table.rows || [];
+  const rowCount = rows.length;
   const today = localIsoDate();
+  const isToday = table.date === today && rowCount > 0;
   const nowMs = Date.now();
+  const rowTimestamps = new Array(rowCount);
   let closestIdx = -1;
-  if (table.date === today && rows.length) {
-    let bestDiff = Number.POSITIVE_INFINITY;
-    rows.forEach((row, idx) => {
-      const diff = Math.abs(Date.parse(row.time) - nowMs);
+  let bestDiff = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < rowCount; i++) {
+    const ts = Date.parse(rows[i].time);
+    rowTimestamps[i] = ts;
+    if (isToday) {
+      const diff = Math.abs(ts - nowMs);
       if (diff < bestDiff) {
         bestDiff = diff;
-        closestIdx = idx;
+        closestIdx = i;
       }
-    });
+    }
   }
 
-  body.innerHTML = rows
-    .map((row, idx) => {
-      const clock = new Date(row.time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-      const classes = [];
-      if (row.isSpecial) classes.push('special-row');
-      if (idx === closestIdx) classes.push('now-row');
-      const badge = row.eventCode
-        ? '<span class="ev-badge" data-cat="' +
-          esc(row.eventCategory || 'other') +
-          '" title="' +
-          esc(row.eventLabel || '') +
-          '">' +
-          esc(row.eventCode) +
-          '</span>'
-        : '';
-      const nowBadge = idx === closestIdx ? '<span class="now-badge">NOW</span>' : '';
-      const cells = curves
-        .map((c) => {
-          const val = row.values?.[c.id];
-          if (!val) return '<td class="' + (c.id === activeId ? 'active-col' : '') + '">—</td>';
-          const dot = kelvinRgb(val.cct);
-          const pct = Math.round(val.intensity);
-          const appPct = Math.round(val.appliedIntensity ?? val.intensity);
-          const capped = appPct !== pct;
-          const tip =
-            c.label +
-            ': ' +
-            val.cct +
-            'K · Natural ' +
-            val.intensity +
-            '%' +
-            (capped ? ' (service applies ' + val.appliedIntensity + '%)' : '') +
-            (val.lightOutput !== undefined ? ' · ' + Math.round(val.lightOutput).toLocaleString() + ' lx' : '');
-          return (
-            '<td class="' +
-            (c.id === activeId ? 'active-col' : '') +
-            '" title="' +
-            esc(tip) +
-            '"><span class="cct-dot" style="background:' +
-            dot +
-            ';color:' +
-            dot +
-            '"></span>' +
-            val.cct +
-            'K <span class="cell-pct">' +
-            pct +
-            '%</span>' +
-            (capped ? ' <span class="cell-cap">→' + appPct + '%</span>' : '') +
-            '</td>'
-          );
-        })
-        .join('');
-      return (
-        '<tr class="' +
-        classes.join(' ') +
-        '"' +
-        (row.eventCategory ? ' data-cat="' + esc(row.eventCategory) + '"' : '') +
-        '><td>' +
-        esc(clock) +
-        badge +
-        nowBadge +
-        '</td>' +
-        cells +
-        '</tr>'
-      );
-    })
-    .join('');
+  const curveCount = curveMeta.length;
+  const rowHtml = new Array(rowCount);
+  for (let idx = 0; idx < rowCount; idx++) {
+    const row = rows[idx];
+    const ts = rowTimestamps[idx];
+    const clock = time2dFmt && Number.isFinite(ts) ? time2dFmt.format(ts) : formatTime(row.time, time2dFmt);
+    const isNow = idx === closestIdx;
+    const rowClass = row.isSpecial ? (isNow ? 'special-row now-row' : 'special-row') : isNow ? 'now-row' : '';
+    const badge = row.eventCode
+      ? '<span class="ev-badge" data-cat="' +
+        esc(row.eventCategory || 'other') +
+        '" title="' +
+        esc(row.eventLabel || '') +
+        '">' +
+        esc(row.eventCode) +
+        '</span>'
+      : '';
+    const nowBadge = isNow ? '<span class="now-badge">NOW</span>' : '';
+    const values = row.values;
+    let cells = '';
+    for (let c = 0; c < curveCount; c++) {
+      const metaItem = curveMeta[c];
+      const val = values?.[metaItem.id];
+      if (!val) {
+        cells += metaItem.tdOpen + '>—</td>';
+        continue;
+      }
+      const dot = kelvinRgb(val.cct);
+      const pct = Math.round(val.intensity);
+      const appPct = Math.round(val.appliedIntensity ?? val.intensity);
+      const capped = appPct !== pct;
+      cells +=
+        metaItem.tdOpen +
+        ' title="' +
+        metaItem.labelEsc +
+        ': ' +
+        val.cct +
+        'K · Natural ' +
+        val.intensity +
+        '%' +
+        (capped ? ' (service applies ' + val.appliedIntensity + '%)' : '') +
+        (val.lightOutput !== undefined ? ' · ' + formatNumber(Math.round(val.lightOutput)) + ' lx' : '') +
+        '"><span class="cct-dot" style="background:' +
+        dot +
+        ';color:' +
+        dot +
+        '"></span>' +
+        val.cct +
+        'K <span class="cell-pct">' +
+        pct +
+        '%</span>' +
+        (capped ? ' <span class="cell-cap">→' + appPct + '%</span>' : '') +
+        '</td>';
+    }
+    rowHtml[idx] =
+      '<tr class="' +
+      rowClass +
+      '"' +
+      (row.eventCategory ? ' data-cat="' + esc(row.eventCategory) + '"' : '') +
+      '><td>' +
+      esc(clock) +
+      badge +
+      nowBadge +
+      '</td>' +
+      cells +
+      '</tr>';
+  }
+  body.innerHTML = rowHtml.join('');
 }
 
 async function refreshCircadianTable() {
@@ -1536,78 +1979,130 @@ function exportCircadianTableCsv() {
 }
 
 function renderFixturesInfoTable() {
+  if (!isPanelVisible('system')) {
+    fixturesInfoDirty = true;
+    return;
+  }
+  fixturesInfoDirty = false;
   const tbody = $('fixtures-info-body');
   if (!tbody) return;
-  const lights = fixtureOrder()
-    .map((key) => lightByKey(key))
-    .filter(Boolean);
+  const order = fixtureOrder();
+  const lights = [];
+  for (let i = 0; i < order.length; i++) {
+    const light = lightByKey(order[i]);
+    if (light) lights.push(light);
+  }
   if (!lights.length) {
-    tbody.innerHTML = '<tr><td colspan="8" class="muted-cell">No configured fixtures.</td></tr>';
+    if (lastFixturesInfoKey !== 'empty') {
+      lastFixturesInfoKey = 'empty';
+      tbody.innerHTML = '<tr><td colspan="8" class="muted-cell">No configured fixtures.</td></tr>';
+    }
     return;
   }
   const formatCurve = (cal) => {
-    if (typeof cal === 'number') return cal.toLocaleString() + ' lx (constant)';
+    if (typeof cal === 'number') return formatNumber(cal) + ' lx (constant)';
     if (!cal || typeof cal !== 'object') return '—';
-    return Object.entries(cal)
-      .map(([k, v]) => [+k, +v])
-      .filter(([k, v]) => Number.isFinite(k) && Number.isFinite(v))
-      .sort((a, b) => a[0] - b[0])
-      .map(([k, v]) => k + 'K: ' + Math.round(v).toLocaleString() + ' lx')
-      .join(' · ');
+    const points = sortedCalibrationPoints(cal);
+    if (!points.length) return '';
+    return points.map((p) => p.cct + 'K: ' + formatNumber(Math.round(p.lux)) + ' lx').join(' · ');
   };
-  tbody.innerHTML = lights
-    .map((light) => {
-      const caps = light.capabilities || {};
-      const yes = (v) => (v ? '<span class="mode-badge good">Yes</span>' : '<span class="mode-badge">No</span>');
-      const addr = light.address !== undefined ? '0x' + Number(light.address).toString(16).padStart(4, '0') : '—';
-      return (
-        '<tr>' +
-        '<td><strong>' +
-        esc(fixtureName(light.key)) +
-        '</strong> <span class="cell-pct">(' +
-        esc(light.key) +
-        ')</span>' +
-        (light.disconnected ? ' <span class="mode-badge warn">Away</span>' : '') +
-        '</td>' +
-        '<td>' +
-        esc(light.model || '—') +
-        '</td>' +
-        '<td>' +
-        esc(addr) +
-        '</td>' +
-        '<td>' +
-        (caps.cct_min ?? '—') +
-        '–' +
-        (caps.cct_max ?? '—') +
-        'K</td>' +
-        '<td>' +
-        yes(caps.hsi_support) +
-        '</td>' +
-        '<td>' +
-        (caps.gm_support
-          ? '<span class="mode-badge good">' + caps.gm_min + '…+' + caps.gm_max + '</span>'
-          : yes(false)) +
-        '</td>' +
-        '<td>' +
-        (caps.effects?.length || 0) +
-        '</td>' +
-        '<td class="cell-pct">' +
-        esc(formatCurve(light.luxCalibration)) +
-        '</td>' +
-        '</tr>'
-      );
-    })
-    .join('');
+  let fixturesKey = String(lights.length);
+  const curves = new Array(lights.length);
+  const names = new Array(lights.length);
+  for (let i = 0; i < lights.length; i++) {
+    const light = lights[i];
+    const caps = light.capabilities || {};
+    const name = fixtureName(light.key);
+    const curve = formatCurve(light.luxCalibration);
+    names[i] = name;
+    curves[i] = curve;
+    fixturesKey +=
+      '|' +
+      light.key +
+      ':' +
+      name +
+      ':' +
+      (light.disconnected ? '1' : '0') +
+      ':' +
+      (light.model || '') +
+      ':' +
+      (light.address ?? '') +
+      ':' +
+      (caps.cct_min ?? '') +
+      '-' +
+      (caps.cct_max ?? '') +
+      ':' +
+      (caps.hsi_support ? '1' : '0') +
+      ':' +
+      (caps.gm_support ? caps.gm_min + ',' + caps.gm_max : '0') +
+      ':' +
+      (caps.effects?.length || 0) +
+      ':' +
+      curve;
+  }
+  if (fixturesKey === lastFixturesInfoKey) return;
+  lastFixturesInfoKey = fixturesKey;
+  const yes = (v) => (v ? '<span class="mode-badge good">Yes</span>' : '<span class="mode-badge">No</span>');
+  const rows = new Array(lights.length);
+  for (let i = 0; i < lights.length; i++) {
+    const light = lights[i];
+    const caps = light.capabilities || {};
+    const addr = light.address !== undefined ? '0x' + Number(light.address).toString(16).padStart(4, '0') : '—';
+    rows[i] =
+      '<tr>' +
+      '<td><strong>' +
+      esc(names[i]) +
+      '</strong> <span class="cell-pct">(' +
+      esc(light.key) +
+      ')</span>' +
+      (light.disconnected ? ' <span class="mode-badge warn">Away</span>' : '') +
+      '</td>' +
+      '<td>' +
+      esc(light.model || '—') +
+      '</td>' +
+      '<td>' +
+      esc(addr) +
+      '</td>' +
+      '<td>' +
+      (caps.cct_min ?? '—') +
+      '–' +
+      (caps.cct_max ?? '—') +
+      'K</td>' +
+      '<td>' +
+      yes(caps.hsi_support) +
+      '</td>' +
+      '<td>' +
+      (caps.gm_support ? '<span class="mode-badge good">' + caps.gm_min + '…+' + caps.gm_max + '</span>' : yes(false)) +
+      '</td>' +
+      '<td>' +
+      (caps.effects?.length || 0) +
+      '</td>' +
+      '<td class="cell-pct">' +
+      esc(curves[i]) +
+      '</td>' +
+      '</tr>';
+  }
+  tbody.innerHTML = rows.join('');
 }
 
 function renderStatus() {
   const root = $('fixture-cards');
   const lights = health?.lights || [];
-  const wanted = lights.map((light) => light.key);
-  const current = [...root.children].map((node) => node.getAttribute?.('data-card-key'));
-  const sameOrder = wanted.length === current.length && wanted.every((key, index) => key === current[index]);
+  const wantedSet = ensureLightIndex();
+  const children = root.children;
+  let sameOrder = lights.length === children.length;
+  if (sameOrder) {
+    for (let i = 0; i < lights.length; i++) {
+      const node = children[i];
+      const nodeKey = node._ctx ? node._ctx.light.key : node.getAttribute?.('data-card-key');
+      if (nodeKey !== lights[i].key) {
+        sameOrder = false;
+        break;
+      }
+    }
+  }
   if (!sameOrder) {
-    for (const key of [...cardNodes.keys()]) if (!wanted.includes(key)) cardNodes.delete(key);
+    for (const key of [...cardNodes.keys()]) if (!wantedSet.has(key)) cardNodes.delete(key);
     root.textContent = '';
     for (const light of lights) {
       let card = cardNodes.get(light.key);
@@ -1618,11 +2113,12 @@ function renderStatus() {
       root.append(card);
     }
   }
-  for (const light of lights) {
+  for (let i = 0; i < lights.length; i++) {
+    const light = lights[i];
     const card = cardNodes.get(light.key);
     card?._sync(light, status?.lighting?.[light.key], status?.fans?.[light.key]);
   }
-  $('updated').textContent = status ? 'Updated ' + new Date(status.updatedAt).toLocaleTimeString() : 'No cached state';
+  setText($('updated'), status ? 'Updated ' + formatTime(status.updatedAt, timeFullFmt) : 'No cached state');
   markSelectedCards();
   renderCircadianTargetsTable();
   renderFixturesInfoTable();
@@ -1634,7 +2130,7 @@ function renderCircadianMaxControls() {
   for (const [index, light] of (health?.lights || []).entries()) {
     const card = cards[index];
     if (!card) continue;
-    let input = card.querySelector('[data-card-circadian-max]');
+    let input = card._circadianMaxInput || card.querySelector('[data-card-circadian-max]');
     if (!input) {
       const label = document.createElement('label');
       label.textContent = 'Circadian service max %';
@@ -1672,8 +2168,9 @@ function renderCircadianMaxControls() {
         }
       };
     }
-    if (document.activeElement !== input && !input.disabled)
-      input.value = String(circadian.settings.circadianMaxByLight?.[light.key] ?? 100);
+    card._circadianMaxInput = input;
+    const nextVal = String(circadian.settings.circadianMaxByLight?.[light.key] ?? 100);
+    if (document.activeElement !== input && !input.disabled && input.value !== nextVal) input.value = nextVal;
   }
 }
 function renderConnection() {
@@ -1682,22 +2179,56 @@ function renderConnection() {
   const state = health?.connection?.state;
   const connectedCount = connectedOrder().length;
   const answered = Object.keys(status?.lighting || {}).length;
-  $('connection').textContent = allAway
-    ? 'All lights away'
-    : live
-      ? connectedCount && answered < connectedCount
-        ? 'Connected (' + answered + '/' + connectedCount + ' lights)'
-        : 'Connected'
-      : state === 'connecting'
-        ? 'Reconnecting'
-        : state === 'recovering'
-          ? 'Recovering Bluetooth'
-          : 'Offline — waiting for lights';
-  $('connection-dot').style.background = live ? '#79f2a7' : '#ffbb55';
-  $('updated').textContent = status
-    ? (live ? 'Updated ' : 'Last known ') + new Date(status.updatedAt).toLocaleTimeString()
-    : 'No fixture readback yet';
+  setText(
+    $('connection'),
+    allAway
+      ? 'All lights away'
+      : live
+        ? connectedCount && answered < connectedCount
+          ? 'Connected (' + answered + '/' + connectedCount + ' lights)'
+          : 'Connected'
+        : state === 'connecting'
+          ? 'Reconnecting'
+          : state === 'recovering'
+            ? 'Recovering Bluetooth'
+            : 'Offline — waiting for lights'
+  );
+  const dot = $('connection-dot');
+  const nextBg = live ? '#79f2a7' : '#ffbb55';
+  if (dot && dot.style.background !== nextBg) dot.style.background = nextBg;
+  setText(
+    $('updated'),
+    status ? (live ? 'Updated ' : 'Last known ') + formatTime(status.updatedAt, timeFullFmt) : 'No fixture readback yet'
+  );
   for (const card of $('fixture-cards').children) {
+    if (card._ctx) {
+      if (card._ctx.light.disconnected) continue;
+      const key = card._ctx.light.key;
+      const cardLive = Boolean(live && key && status?.lighting?.[key]);
+      if (cardLive) continue;
+      let mutated = false;
+      if (!live && card._summaryEl) {
+        const nextSummary = status
+          ? 'Last known: ' + card._summaryEl.textContent.replace(/^Last known: /, '')
+          : 'Unavailable — no readback';
+        if (card._summaryEl.textContent !== nextSummary) {
+          setText(card._summaryEl, nextSummary);
+          mutated = true;
+        }
+      }
+      for (let i = 0; i < card._liveControls.length; i++) {
+        const control = card._liveControls[i];
+        if (control && !control.disabled) {
+          control.disabled = true;
+          mutated = true;
+        }
+      }
+      if (mutated || !live) {
+        card._ctx.lastOfflineApplied = true;
+        card._ctx.lastCircDisabled = null;
+      }
+      continue;
+    }
     if (card.getAttribute?.('data-disconnected') === 'true') continue;
     const key = card.getAttribute?.('data-card-key');
     const cardLive = Boolean(live && key && status?.lighting?.[key]);
@@ -1716,8 +2247,15 @@ function renderConnection() {
       )
         control.disabled = true;
   }
-  if (!live && $('circadian-applied').textContent.startsWith('Applied '))
-    $('circadian-applied').textContent = 'Last known · ' + $('circadian-applied').textContent;
+  if (!live) {
+    if (isPanelVisible('circadian')) {
+      const appliedEl = $('circadian-applied');
+      if (appliedEl?.textContent.startsWith('Applied '))
+        appliedEl.textContent = 'Last known · ' + appliedEl.textContent;
+    } else if (circadian) {
+      circadianRenderDirty = true;
+    }
+  }
   renderCircadianMaxControls();
 }
 function mergePolledStatus(next, pollStartRevisions) {
@@ -1766,6 +2304,7 @@ async function refreshCircadian() {
     for (const key of cardNodes.keys()) syncCardCircadian(key);
     renderConnection();
   } catch (error) {
+    circadianRenderDirty = false;
     $('circadian-active').textContent = 'Unavailable';
     statusClass($('circadian-active'), 'bad');
     $('circadian-bounds').textContent = error.message;
@@ -1830,67 +2369,178 @@ $('circadian-save-settings').onclick = async () => {
 };
 function rebuildTargets() {
   const order = fixtureOrder(),
-    connected = connectedOrder();
-  if (selection && order.length) for (const key of [...selection]) if (!connected.includes(key)) selection.delete(key);
+    connected = connectedOrder(),
+    connectedSet = new Set(connected);
+  if (selection && order.length) {
+    for (const key of [...selection]) {
+      if (!connectedSet.has(key)) {
+        selection.delete(key);
+        lastCapSelectionRef = undefined;
+      }
+    }
+  }
   const keys = targetKeys(),
-    all = selected() === 'all';
-  $('selection').innerHTML =
-    '<button type="button" data-select="*" aria-pressed="' +
-    all +
-    '"' +
-    (!connected.length ? ' disabled' : '') +
-    '>All lights</button>' +
-    order
-      .map((key) => {
-        const away = !!lightByKey(key)?.disconnected;
-        return (
-          '<button type="button" data-select="' +
-          esc(key) +
-          '" aria-pressed="' +
-          (!away && !all && keys.includes(key)) +
-          '"' +
-          (away ? ' disabled data-disconnected="true"' : '') +
-          '>' +
-          esc(fixtureName(key)) +
-          (away ? ' (away)' : '') +
-          '</button>'
-        );
-      })
-      .join('') +
-    (health?.groups || [])
-      .map(
-        (group) =>
-          '<button type="button" data-select-group="' + esc(group.id) + '">Group: ' + esc(group.name) + '</button>'
-      )
-      .join('');
-  $('selection-summary').textContent = !connected.length
-    ? 'All lights are marked away — reconnect a light to control it'
-    : !keys.length
-      ? 'No lights selected — pick at least one'
-      : all
-        ? 'Controls apply to all ' +
-          keys.length +
-          ' connected light' +
-          (keys.length === 1 ? '' : 's') +
-          (order.length > connected.length ? ' (' + (order.length - connected.length) + ' away)' : '')
-        : 'Controls apply to ' + keys.map(fixtureName).join(', ');
-  markSelectedCards();
+    all = selected() === 'all',
+    keySet = new Set(keys);
+  const groups = health?.groups || [];
+  let selKey = (all ? '1' : '0') + ':' + connected.length + ':' + keys.length;
+  for (let i = 0; i < order.length; i++) {
+    const key = order[i];
+    const away = !!lightByKey(key)?.disconnected;
+    selKey +=
+      '|' +
+      key +
+      ':' +
+      fixtureName(key) +
+      ':' +
+      (away ? '1' : '0') +
+      ':' +
+      (!away && !all && keySet.has(key) ? '1' : '0');
+  }
+  for (let i = 0; i < groups.length; i++) selKey += '|g:' + groups[i].id + ':' + groups[i].name;
+  if (selKey !== lastSelectionKey) {
+    lastSelectionKey = selKey;
+    $('selection').innerHTML =
+      '<button type="button" data-select="*" aria-pressed="' +
+      all +
+      '"' +
+      (!connected.length ? ' disabled' : '') +
+      '>All lights</button>' +
+      order
+        .map((key) => {
+          const away = !!lightByKey(key)?.disconnected;
+          return (
+            '<button type="button" data-select="' +
+            esc(key) +
+            '" aria-pressed="' +
+            (!away && !all && keySet.has(key)) +
+            '"' +
+            (away ? ' disabled data-disconnected="true"' : '') +
+            '>' +
+            esc(fixtureName(key)) +
+            (away ? ' (away)' : '') +
+            '</button>'
+          );
+        })
+        .join('') +
+      groups
+        .map(
+          (group) =>
+            '<button type="button" data-select-group="' + esc(group.id) + '">Group: ' + esc(group.name) + '</button>'
+        )
+        .join('');
+    setText(
+      $('selection-summary'),
+      !connected.length
+        ? 'All lights are marked away — reconnect a light to control it'
+        : !keys.length
+          ? 'No lights selected — pick at least one'
+          : all
+            ? 'Controls apply to all ' +
+              keys.length +
+              ' connected light' +
+              (keys.length === 1 ? '' : 's') +
+              (order.length > connected.length ? ' (' + (order.length - connected.length) + ' away)' : '')
+            : 'Controls apply to ' + keys.map(fixtureName).join(', ')
+    );
+  }
+  markSelectedCards(keys, all, keySet);
 }
-function markSelectedCards() {
-  const keys = targetKeys(),
-    all = selected() === 'all';
-  for (const [key, card] of cardNodes) card.setAttribute?.('data-selected', String(!all && keys.includes(key)));
-  renderCapabilities();
+function markSelectedCards(keys, all, keySet) {
+  const effectiveKeys = keys ?? targetKeys();
+  const effectiveAll = all ?? selected() === 'all';
+  const effectiveSet = keySet ?? new Set(effectiveKeys);
+  for (const [key, card] of cardNodes) {
+    const val = String(!effectiveAll && effectiveSet.has(key));
+    if (card._lastSelected !== val) {
+      card._lastSelected = val;
+      card.setAttribute?.('data-selected', val);
+    }
+  }
+  renderCapabilities(effectiveKeys);
 }
-function renderCapabilities() {
+function renderCapabilities(precomputedKeys) {
   if (!browserUi()) return;
-  const lights = targetKeys().map(lightByKey).filter(Boolean),
-    names = (list) => list.map((light) => fixtureName(light.key)).join(', '),
+  if (!isPanelVisible('lights') && !isPanelVisible('create')) {
+    capabilitiesDirty = true;
+    return;
+  }
+  capabilitiesDirty = false;
+  const effectEl = $('effect'),
+    effectTintEl = $('effect-tint'),
+    fanModeEl = $('fan-mode');
+  const effect = effectEl.value,
+    effectTint = effectTintEl.value,
+    mode = fanModeEl.value;
+  const controlsKey = effect + '|' + effectEl.options.length + '|' + effectTint + '|' + mode;
+  const curLightsRef = health?.lights ?? null;
+  const curFansRef = status?.fans ?? null;
+  const curLabelsRef = settings?.fixtureLabels;
+  if (
+    controlsKey === lastCapControlsKey &&
+    curLightsRef === lastCapLightsRef &&
+    curFansRef === lastCapFansRef &&
+    selection === lastCapSelectionRef &&
+    curLabelsRef === lastCapLabelsRef
+  ) {
+    return;
+  }
+  const keys = precomputedKeys ?? targetKeys();
+  const lights = [];
+  for (let i = 0; i < keys.length; i++) {
+    const light = lightByKey(keys[i]);
+    if (light) lights.push(light);
+  }
+  let capKey = controlsKey;
+  for (let i = 0; i < lights.length; i++) {
+    const light = lights[i];
+    const caps = light.capabilities;
+    const fanSup = status?.fans?.[light.key]?.supported;
+    let fanSupKey = '';
+    if (fanSup) {
+      fanSupKey = fanSupKeyCache.get(fanSup);
+      if (fanSupKey === undefined) {
+        fanSupKey = '';
+        for (let j = 0; j < fanModeEl.options.length; j++) {
+          fanSupKey += fanSup[fanModeEl.options[j].value] === false ? '0' : '1';
+        }
+        fanSupKeyCache.set(fanSup, fanSupKey);
+      }
+    }
+    capKey +=
+      '|' +
+      light.key +
+      ':' +
+      fixtureName(light.key) +
+      ':' +
+      (caps.hsi_support ? '1' : '0') +
+      ':' +
+      (caps.gm_support ? '1' : '0') +
+      ':' +
+      caps.cct_min +
+      '-' +
+      caps.cct_max +
+      ':' +
+      (caps.fan_support === false ? '0' : '1') +
+      ':' +
+      (caps.effects?.length || 0) +
+      ':' +
+      fanSupKey;
+  }
+  lastCapControlsKey = controlsKey;
+  lastCapLightsRef = curLightsRef;
+  lastCapFansRef = curFansRef;
+  lastCapSelectionRef = selection;
+  lastCapLabelsRef = curLabelsRef;
+  if (capKey === lastCapabilitiesKey) return;
+  lastCapabilitiesKey = capKey;
+  const names = (list) => list.map((light) => fixtureName(light.key)).join(', '),
     split = (test) => [lights.filter(test), lights.filter((light) => !test(light))],
     note = (id, text, level = 'info') => {
-      $(id).textContent = text;
-      $(id).dataset.level = level;
-      $(id).hidden = !text;
+      const el = $(id);
+      setText(el, text);
+      el.dataset.level = level;
+      el.hidden = !text;
     };
   const show = (selector, visible) => {
     for (const node of document.querySelectorAll(selector)) node.hidden = !visible;
@@ -1945,14 +2595,19 @@ function renderCapabilities() {
         : '',
     hsiYes.length ? 'warn' : 'error'
   );
-  const effect = $('effect').value,
-    [effectYes, effectNo] = split((light) => light.capabilities.effects?.includes(effect));
-  for (const option of $('effect').options) {
-    const count = lights.filter((light) => light.capabilities.effects?.includes(option.value)).length;
+  const effectCounts = new Map();
+  for (let i = 0; i < lights.length; i++) {
+    const effs = lights[i].capabilities.effects;
+    if (!effs) continue;
+    for (let j = 0; j < effs.length; j++) effectCounts.set(effs[j], (effectCounts.get(effs[j]) || 0) + 1);
+  }
+  const [effectYes, effectNo] = split((light) => light.capabilities.effects?.includes(effect));
+  for (const option of effectEl.options) {
+    const count = effectCounts.get(option.value) || 0;
     option.textContent = option.value + (count < lights.length ? ' (' + count + '/' + lights.length + ' lights)' : '');
   }
   const tintAvailable = EFFECT_COLOR.includes(effect) && effectYes.some((light) => light.capabilities.hsi_support),
-    colour = tintAvailable && $('effect-tint').value === 'color',
+    colour = tintAvailable && effectTint === 'color',
     whiteUsers = effectYes.filter((light) => !colour || !light.capabilities.hsi_support);
   show('[data-effect-field="tint"]', tintAvailable);
   show('[data-effect-field="speed"]', EFFECT_SPEED.includes(effect));
@@ -1979,16 +2634,17 @@ function renderCapabilities() {
       .join(' '),
     effectYes.length ? 'warn' : 'error'
   );
-  const mode = $('fan-mode').value,
-    fanOk = (light) =>
+  const fanOk = (light) =>
       light.capabilities.fan_support !== false && status?.fans?.[light.key]?.supported?.[mode] !== false,
     [fanYes, fanNo] = split(fanOk);
-  for (const option of $('fan-mode').options) {
-    const count = lights.filter(
-      (light) =>
-        light.capabilities.fan_support !== false && status?.fans?.[light.key]?.supported?.[option.value] !== false
-    ).length;
-    option.textContent = option.value + (count < lights.length ? ' (' + count + '/' + lights.length + ' lights)' : '');
+  for (const option of fanModeEl.options) {
+    const val = option.value;
+    let count = 0;
+    for (let i = 0; i < lights.length; i++) {
+      const light = lights[i];
+      if (light.capabilities.fan_support !== false && status?.fans?.[light.key]?.supported?.[val] !== false) count++;
+    }
+    option.textContent = val + (count < lights.length ? ' (' + count + '/' + lights.length + ' lights)' : '');
   }
   show('[data-fan-rpm]', mode === 'manual');
   note(
@@ -2003,7 +2659,8 @@ function renderCapabilities() {
 }
 function setSelection(next) {
   const connected = connectedOrder();
-  if (next) next = new Set([...next].filter((key) => connected.includes(key)));
+  const connectedSet = new Set(connected);
+  if (next) next = new Set([...next].filter((key) => connectedSet.has(key)));
   selection = next && next.size < connected.length ? next : null;
   try {
     localStorage.setItem(SELECTION_KEY, JSON.stringify(selection ? [...selection] : null));
@@ -2318,7 +2975,7 @@ $('automatic-cct').onclick = () =>
   act('Automatic CCT', () =>
     Promise.all(
       targetKeys().map((key) => {
-        const light = health.lights.find((item) => item.key === key);
+        const light = lightByKey(key);
         return api('/lights/' + encodeURIComponent(key) + '/auto-cct', {
           method: 'POST',
           body: JSON.stringify({
@@ -2542,10 +3199,15 @@ $('save-settings').onclick = () =>
     $('title').textContent = settings.title;
     applyFont(settings.font);
     rebuildTargets();
+    renderCircadianTargetsTable();
+    renderFixturesInfoTable();
     return settings;
   });
 $('refresh').onclick = refreshStatus;
 $('clear-log').onclick = () => {
+  logHead = 0;
+  logCount = 0;
+  logRing.fill(undefined);
   $('log').textContent = '';
 };
 const authForm = $('auth-form');
@@ -2575,12 +3237,17 @@ function browserUi() {
   return typeof window !== 'undefined' && typeof location !== 'undefined' && !!document.body;
 }
 function kelvinRgb(kelvin) {
+  const cached = kelvinRgbCache.get(kelvin);
+  if (cached !== undefined) return cached;
   const t = Math.max(1000, Math.min(40000, kelvin)) / 100,
     clamp = (value) => Math.round(Math.max(0, Math.min(255, value)));
   const r = t <= 66 ? 255 : 329.698727446 * (t - 60) ** -0.1332047592,
     g = t <= 66 ? 99.4708025861 * Math.log(t) - 161.1195681661 : 288.1221695283 * (t - 60) ** -0.0755148492,
     b = t >= 66 ? 255 : t <= 19 ? 0 : 138.5177312231 * Math.log(t - 10) - 305.0447927307;
-  return 'rgb(' + clamp(r) + ' ' + clamp(g) + ' ' + clamp(b) + ')';
+  const color = 'rgb(' + clamp(r) + ' ' + clamp(g) + ' ' + clamp(b) + ')';
+  if (kelvinRgbCache.size >= 4096) kelvinRgbCache.clear();
+  kelvinRgbCache.set(kelvin, color);
+  return color;
 }
 function lightColor(state, kelvin) {
   if (!state || state.sleep) return null;
@@ -2591,16 +3258,27 @@ function lightColor(state, kelvin) {
   if (state.mode === 'cct') return kelvinRgb(state.cct ?? kelvin);
   return null;
 }
-function paintSwatch(card, state, kelvin, brightness) {
-  const color = lightColor(state, kelvin),
-    swatch = card.querySelector?.('[data-card-swatch]');
-  card.setAttribute?.(
-    'data-effect',
-    state && !state.sleep && state.mode !== 'cct' && state.mode !== 'hsi' ? 'true' : 'false'
-  );
-  for (const node of [card, swatch]) {
-    node?.style?.setProperty?.('--light', color ?? '#2b332f');
-    node?.style?.setProperty?.('--glow', color ? String(Math.max(0.35, Math.min(1, brightness / 60))) : '0');
+function paintSwatch(card, state, kelvin, brightness, swatchEl) {
+  const color = lightColor(state, kelvin) ?? '#2b332f',
+    glow = color !== '#2b332f' ? String(Math.max(0.35, Math.min(1, brightness / 60))) : '0',
+    effect = state && !state.sleep && state.mode !== 'cct' && state.mode !== 'hsi' ? 'true' : 'false';
+  if (card._swatchEffect !== effect) {
+    card._swatchEffect = effect;
+    card.setAttribute?.('data-effect', effect);
+  }
+  const colorChanged = card._swatchColor !== color;
+  const glowChanged = card._swatchGlow !== glow;
+  if (!colorChanged && !glowChanged) return;
+  const swatch = swatchEl !== undefined ? swatchEl : card.querySelector?.('[data-card-swatch]');
+  if (colorChanged) {
+    card._swatchColor = color;
+    card?.style?.setProperty?.('--light', color);
+    swatch?.style?.setProperty?.('--light', color);
+  }
+  if (glowChanged) {
+    card._swatchGlow = glow;
+    card?.style?.setProperty?.('--glow', glow);
+    swatch?.style?.setProperty?.('--glow', glow);
   }
 }
 function toast(message, kind = 'ok', detail) {
@@ -2628,14 +3306,24 @@ function toast(message, kind = 'ok', detail) {
     kind === 'error' ? 7000 : 2600
   );
 }
-function notify(label, value) {
+function notify(label, value, ts) {
   const latest = $('activity-latest');
   if (!latest) return;
   const failed = String(label).startsWith('ERROR');
   latest.textContent =
-    new Date().toLocaleTimeString() + ' · ' + label + (failed && value?.error ? ' — ' + value.error : '');
+    (ts || formatTime(Date.now(), timeFullFmt)) + ' · ' + label + (failed && value?.error ? ' — ' + value.error : '');
   latest.setAttribute?.('data-error', failed ? 'true' : 'false');
   if (failed) toast(String(label).replace(/^ERROR: /, ''), 'error', value?.error);
+}
+function flushVisiblePanel(name) {
+  if (name === 'circadian') {
+    if (circadianRenderDirty) renderCircadian();
+    else if (circadianTargetsDirty) renderCircadianTargetsTable();
+  } else if (name === 'system') {
+    if (fixturesInfoDirty) renderFixturesInfoTable();
+  } else if (name === 'lights' || name === 'create') {
+    if (capabilitiesDirty) renderCapabilities();
+  }
 }
 function initUi() {
   if (!browserUi()) return;
@@ -2666,6 +3354,7 @@ function initUi() {
       localStorage.setItem('amaran-tab', name);
     } catch {}
     if (location.hash !== '#' + name) history.replaceState(null, '', '#' + name);
+    flushVisiblePanel(name);
     if (name === 'circadian' && !circadianTable && !circadianTableLoading && !authRequired) {
       void refreshCircadianTable();
     }
