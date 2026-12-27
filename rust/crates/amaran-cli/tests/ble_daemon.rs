@@ -172,10 +172,12 @@ async fn serves_circadian_status_and_settings_from_the_in_daemon_scheduler() {
     }
     let service = &last["result"]["service"];
     assert!(service["lastRunAt"].is_string(), "{last}");
+    // Enabling from the dashboard saves the config and runs promptly; when Bluetooth is off,
+    // the scheduler breaks early after the unavailable error and records it instead of stopping.
     assert!(
         service["lastError"]
             .as_str()
-            .is_some_and(|e| e.starts_with("desk: ") && e.contains("; back: ")),
+            .is_some_and(|e| e.starts_with("desk: ") && e.contains("Bluetooth is poweredOff")),
         "{last}"
     );
 

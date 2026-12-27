@@ -799,7 +799,7 @@ export default class BleHttpController {
       this.unsupported(callback);
       return;
     }
-    if (this.features.batch && command !== 'toggle') {
+    if (this.features.batch) {
       await this.batch('all', command, body, false, callback);
       return;
     }

@@ -565,3 +565,18 @@ fn programs_poll_until_completion_or_return_in_background() {
         "Error: Use jobs list, jobs status ID, or jobs stop ID\n"
     );
 }
+
+#[test]
+fn toggle_all_routes_through_batch_when_supported() {
+    let daemon = basic_daemon(json!({ "batch": true, "toggle": true }));
+    let run = Cli::new().run(&["toggle", "all", "-u", &daemon.url]);
+    assert_eq!(run.status, 0, "{}", run.output());
+    assert_eq!(
+        daemon.commands(),
+        vec![post(
+            "/batch",
+            json!({ "targets": "all", "action": "toggle", "args": {}, "broadcast": false }),
+            None
+        )]
+    );
+}

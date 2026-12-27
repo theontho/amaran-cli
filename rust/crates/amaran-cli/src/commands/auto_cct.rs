@@ -18,8 +18,6 @@ use crate::commands::{create_controller, exit_with};
 use crate::devices::{find_device, is_light_device};
 use crate::style::{blue, gray, yellow};
 
-/// `DEVICE_DEFAULTS.statusCheckDelay`: pause between lights.
-const STATUS_CHECK_DELAY: Duration = Duration::from_millis(250);
 /// How long `getSleepStatus` waits for a reply before treating the light as off.
 const SLEEP_STATUS_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -247,6 +245,7 @@ pub async fn run(args: AutoCctArgs) -> Result<()> {
     );
     let lights = active;
 
+    let wait = crate::desktop::command_throttle();
     for (index, device) in lights.iter().enumerate() {
         let node_id = crate::commands::nid(device);
         let name = automatic_display_name(device, &node_id);
@@ -286,8 +285,8 @@ pub async fn run(args: AutoCctArgs) -> Result<()> {
         if skipped {
             println!("{}", gray(&format!("  {name}: {message}")));
         }
-        if index < lights.len() - 1 {
-            tokio::time::sleep(STATUS_CHECK_DELAY).await;
+        if index < lights.len() - 1 && backend != LightBackend::Ble && !wait.is_zero() {
+            tokio::time::sleep(wait).await;
         }
     }
     Ok(())

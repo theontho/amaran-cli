@@ -1622,3 +1622,197 @@ async fn disconnect_and_reconnect_persists_skips_ble_and_verifies_return() {
     assert!(forced.state.is_none());
     assert_eq!(link.state_reads.load(Ordering::SeqCst), reads_before_force);
 }
+
+#[tokio::test(start_paused = true)]
+async fn short_circuits_steady_state_automatic_cct_while_preserving_fan_safety() {
+    let link = FakeLink::new(&config());
+    let mut desk = link.fixtures.state(6);
+    desk.sleep = false;
+    desk.mode = Mode::Cct;
+    desk.cct = Some(5600);
+    desk.intensity = 500;
+    link.fixtures.set_state(6, &desk);
+
+    let mut back = link.fixtures.state(10);
+    back.sleep = false;
+    back.mode = Mode::Hsi;
+    back.hue = Some(31);
+    back.sat = Some(58);
+    back.intensity = 50;
+    link.fixtures.set_state(10, &back);
+
+    let control = controller(&link, None);
+    let reads_before = link.state_reads.load(Ordering::SeqCst);
+    let start = tokio::time::Instant::now();
+    let cct = control
+        .automatic_cct(
+            "desk",
+            args(json!({"kelvin": 5600, "brightness": 50})),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!cct.skipped);
+    assert_eq!(cct.strategy, Some(Strategy::Cct));
+    assert!(link.sends.lock().unwrap().is_empty());
+    assert_eq!(link.state_reads.load(Ordering::SeqCst) - reads_before, 1);
+    assert!(
+        start.elapsed() < Duration::from_millis(50),
+        "steady-state automatic_cct must skip the 200ms settle sleep"
+    );
+
+    let reads_before_hsi = link.state_reads.load(Ordering::SeqCst);
+    let start_hsi = tokio::time::Instant::now();
+    let hsi = control
+        .automatic_cct("back", args(json!({"kelvin": 2000, "brightness": 5})), None)
+        .await
+        .unwrap();
+    assert!(!hsi.skipped);
+    assert_eq!(hsi.strategy, Some(Strategy::Hsi));
+    assert!(link.sends.lock().unwrap().is_empty());
+    assert_eq!(
+        link.state_reads.load(Ordering::SeqCst) - reads_before_hsi,
+        1
+    );
+    assert!(start_hsi.elapsed() < Duration::from_millis(50));
+
+    // Thermal protection and stopped cooling are still enforced on steady-state matches.
+    link.fixtures
+        .update_fan(6, |fan| fan.high_temperature = true);
+    assert_eq!(
+        control
+            .automatic_cct(
+                "desk",
+                args(json!({"kelvin": 5600, "brightness": 50})),
+                None
+            )
+            .await
+            .unwrap()
+            .reason,
+        Some(SkipReason::ThermalProtection)
+    );
+    link.fixtures.update_fan(6, |fan| {
+        fan.high_temperature = false;
+        fan.mode = 3;
+    });
+    assert_eq!(
+        control
+            .automatic_cct(
+                "desk",
+                args(json!({"kelvin": 5600, "brightness": 50})),
+                None
+            )
+            .await
+            .unwrap()
+            .reason,
+        Some(SkipReason::StoppedCooling)
+    );
+    assert!(link.sends.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn batches_restore_now_across_multiple_lights_with_single_sleep_per_phase() {
+    let mut cfg = config();
+    cfg.lights = (0..4)
+        .map(|i| amaran_mesh::MeshLight {
+            key: format!("l{}", i + 1),
+            name: format!("Light {}", i + 1),
+            mac: String::new(),
+            address: 6 + (i as u16) * 4,
+            model: if i % 2 == 0 {
+                amaran_mesh::LightModel::Amaran200xS
+            } else {
+                amaran_mesh::LightModel::Amaran150c
+            },
+            device_key: None,
+        })
+        .collect();
+    let link = FakeLink::new(&cfg);
+    for light in &cfg.lights {
+        awake(&link, light.address);
+    }
+    let control = VerifiedController::new(
+        shared_config(cfg.clone()),
+        link.clone() as Arc<dyn MeshLink>,
+        None,
+    );
+
+    let mut awake_scene = indexmap::IndexMap::new();
+    for light in &cfg.lights {
+        let mut s = link.fixtures.state(light.address);
+        s.sleep = false;
+        s.mode = Mode::Cct;
+        s.cct = Some(4500);
+        s.intensity = 600;
+        awake_scene.insert(light.key.clone(), s);
+    }
+    let start_awake = tokio::time::Instant::now();
+    let restored = control.restore(awake_scene, None).await.unwrap();
+    let awake_elapsed = start_awake.elapsed();
+    assert!(
+        awake_elapsed < Duration::from_millis(350),
+        "4-light awake restore should take ~200ms (1 phase), took {awake_elapsed:?}"
+    );
+    for light in &cfg.lights {
+        assert_eq!(restored[&light.key].cct, Some(4500));
+        assert_eq!(restored[&light.key].intensity, 600);
+    }
+
+    // Sleeping scene with non-zero intensity: 3 batched phases (~600ms, not 4*600=2400ms) and zero bright flashes.
+    link.clear_sends();
+    let mut sleep_scene = indexmap::IndexMap::new();
+    for light in &cfg.lights {
+        let mut s = link.fixtures.state(light.address);
+        s.sleep = true;
+        s.mode = Mode::Cct;
+        s.cct = Some(3200);
+        s.intensity = 250;
+        sleep_scene.insert(light.key.clone(), s);
+    }
+    let start_sleep = tokio::time::Instant::now();
+    let restored_sleep = control.restore(sleep_scene, None).await.unwrap();
+    let sleep_elapsed = start_sleep.elapsed();
+    assert!(
+        sleep_elapsed < Duration::from_millis(800),
+        "4-light sleeping restore should take ~600ms (3 phases), took {sleep_elapsed:?}"
+    );
+    for (_, payload) in link
+        .sends
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, p)| p[9] == 0x82)
+    {
+        assert_eq!(intensity_of(payload), 0);
+    }
+    for light in &cfg.lights {
+        assert!(restored_sleep[&light.key].sleep);
+        assert_eq!(restored_sleep[&light.key].intensity, 250);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn exposes_reachability_order_cooldown_and_recovers_silent_lights() {
+    let link = FakeLink::new(&config());
+    link.silent.lock().unwrap().insert(6);
+    let control = controller(&link, None);
+
+    let (lighting, _fans) = control.dashboard_snapshot(None, None).await.unwrap();
+    assert!(!lighting.contains_key("desk"));
+    assert!(lighting.contains_key("back"));
+    assert!(control.is_cooling("desk"));
+    assert!(control.was_silent_key("desk"));
+    assert_eq!(
+        control.order_keys(&keys(&["desk", "back"])),
+        vec!["back".to_string(), "desk".to_string()]
+    );
+
+    // After cooldown expires and desk comes back online, dashboard_snapshot recovers it.
+    link.silent.lock().unwrap().remove(&6);
+    tokio::time::advance(Duration::from_secs(65)).await;
+    assert!(!control.is_cooling("desk"));
+    assert!(control.was_silent_key("desk"));
+    let (recovered, _) = control.dashboard_snapshot(None, None).await.unwrap();
+    assert!(recovered.contains_key("desk"));
+    assert!(!control.was_silent_key("desk"));
+}
