@@ -1622,3 +1622,85 @@ async fn disconnect_and_reconnect_persists_skips_ble_and_verifies_return() {
     assert!(forced.state.is_none());
     assert_eq!(link.state_reads.load(Ordering::SeqCst), reads_before_force);
 }
+
+#[tokio::test(start_paused = true)]
+async fn batched_hold_batch_transition_and_abort_persist_accurately() {
+    let dir = temp_dir();
+    let library = Arc::new(LocalLibrary::open(dir.path()).unwrap());
+    let link = FakeLink::new(&config());
+    awake(&link, 6);
+    awake(&link, 10);
+    let control = controller(&link, Some(library.clone()));
+
+    control
+        .override_hold(keys(&["desk", "back"]), Some(30.0), None)
+        .await
+        .unwrap();
+    control
+        .batch(
+            keys(&["desk", "back"]),
+            "cct",
+            args(json!({"kelvin": 4200, "brightness": 50})),
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    control
+        .transition(
+            keys(&["desk", "back"]),
+            "cct",
+            args(json!({"kelvin": 5000, "brightness": 60})),
+            5.0,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let reopened = LocalLibrary::open(dir.path()).unwrap();
+    assert!(reopened.get_override("desk").unwrap_or(0) > 0);
+    assert!(reopened.get_override("back").unwrap_or(0) > 0);
+    assert!(reopened.get_steady("desk").is_some());
+    assert!(reopened.get_steady("back").is_some());
+
+    // Heterogenous restore_overrides persists all keys in one operation.
+    let mut restored = indexmap::IndexMap::new();
+    restored.insert("desk".into(), Some(15.0));
+    restored.insert("back".into(), Some(0.0));
+    let status = control.restore_overrides(restored, None).await.unwrap();
+    assert!(status["desk"] > 0);
+    assert_eq!(status["back"], 0);
+    let reopened = LocalLibrary::open(dir.path()).unwrap();
+    assert!(reopened.get_override("desk").unwrap_or(0) > 0);
+    assert_eq!(reopened.get_override("back"), Some(0));
+
+    // Mid-transition abort still leaves pre-transition steady state saved on disk.
+    let abort_dir = temp_dir();
+    let abort_lib = Arc::new(LocalLibrary::open(abort_dir.path()).unwrap());
+    let abort_link = FakeLink::new(&config());
+    awake(&abort_link, 6);
+    awake(&abort_link, 10);
+    let abort_ctrl = controller(&abort_link, Some(abort_lib));
+    let signal = Signal::new();
+    let cancel = signal.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        cancel.abort_with(BleError::msg("mid-transition drop"));
+    });
+    fails(
+        abort_ctrl
+            .transition(
+                keys(&["desk", "back"]),
+                "cct",
+                args(json!({"kelvin": 5600, "brightness": 80})),
+                5.0,
+                Some(signal),
+            )
+            .await,
+        "Transition interrupted",
+    );
+    let reopened_abort = LocalLibrary::open(abort_dir.path()).unwrap();
+    assert_eq!(reopened_abort.get_steady("desk").unwrap().cct, Some(3200));
+    assert_eq!(reopened_abort.get_steady("back").unwrap().cct, Some(3200));
+}

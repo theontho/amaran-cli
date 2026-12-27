@@ -34,7 +34,7 @@ use amaran_mesh::{FanMode, FanState, FixtureState, MeshConfig, MeshLight, Mode};
 use crate::SharedConfig;
 use crate::clock::{Signal, check, monotonic_ms, now_ms, sleep};
 use crate::error::{BleError, Result};
-use crate::library::{LightingGroup, LocalLibrary, validate_fan_setting};
+use crate::library::{LightingGroup, LocalLibrary, RuntimeUpdate, validate_fan_setting};
 use crate::link::{MeshLink, UnprovisionedDevice};
 use crate::native_groups::{Inspection, NativeGroups, read_composition};
 
@@ -658,25 +658,70 @@ impl VerifiedController {
         replace: bool,
         clear_automatic_off: bool,
     ) -> Result<()> {
+        self.hold_with_steady(keys, minutes, replace, clear_automatic_off, IndexMap::new())
+    }
+
+    fn hold_with_steady(
+        &self,
+        keys: &[String],
+        minutes: Option<f64>,
+        replace: bool,
+        clear_automatic_off: bool,
+        steady: IndexMap<String, FixtureState>,
+    ) -> Result<()> {
         let until = match minutes {
             None => NO_EXPIRY,
             Some(0.0) => 0,
-            Some(m) => now_ms() + (m * 60_000.0) as i64,
+            Some(m) => now_ms() + (m * 60_000.0).round() as i64,
         };
-        for key in keys {
-            if clear_automatic_off {
-                self.set_automatic_off(key, false)?;
+        let mut patch = RuntimeUpdate::default();
+        if !steady.is_empty() {
+            let mut steady_map = self.inner.steady.lock().unwrap();
+            for (key, state) in &steady {
+                steady_map.insert(key.clone(), state.clone());
             }
-            let current = self.stored_override(key);
-            let expires = if replace { until } else { until.max(current) };
-            self.inner
-                .overrides
-                .lock()
-                .unwrap()
-                .insert(key.clone(), expires);
-            if let Some(history) = &self.inner.history {
-                history.set_override(key, expires)?;
+            patch.steady = steady;
+        }
+        if clear_automatic_off {
+            let mut auto_off = self.inner.automatic_off.lock().unwrap();
+            for key in keys {
+                auto_off.remove(key);
+                patch.automatic_off.insert(key.clone(), false);
             }
+        }
+        {
+            let mut overrides = self.inner.overrides.lock().unwrap();
+            for key in keys {
+                let current = self
+                    .inner
+                    .history
+                    .as_ref()
+                    .and_then(|history| history.get_override(key))
+                    .or_else(|| overrides.get(key).copied())
+                    .unwrap_or(0);
+                let expires = if replace { until } else { until.max(current) };
+                overrides.insert(key.clone(), expires);
+                patch.overrides.insert(key.clone(), expires);
+            }
+        }
+        if let Some(history) = &self.inner.history {
+            history.update_runtime(patch)?;
+        }
+        Ok(())
+    }
+
+    fn persist_steady_batch(&self, steady: IndexMap<String, FixtureState>) -> Result<()> {
+        if steady.is_empty() {
+            return Ok(());
+        }
+        {
+            let mut steady_map = self.inner.steady.lock().unwrap();
+            for (key, state) in &steady {
+                steady_map.insert(key.clone(), state.clone());
+            }
+        }
+        if let Some(history) = &self.inner.history {
+            history.save_steady_batch(steady)?;
         }
         Ok(())
     }
@@ -752,6 +797,49 @@ impl VerifiedController {
         }
         self.serialize(signal, move |this| async move {
             this.hold(&keys, minutes, true, false)?;
+            this.override_status(&keys)
+        })
+        .await
+    }
+
+    /// Restores per-fixture manual overrides in a single serialized operation and
+    /// at most one disk commit.
+    pub async fn restore_overrides(
+        &self,
+        overrides: States<Option<f64>>,
+        signal: Option<Signal>,
+    ) -> Result<States<i64>> {
+        if overrides.is_empty() {
+            return Err(BleError::msg("Override requires targets"));
+        }
+        let keys: Vec<String> = overrides.keys().cloned().collect();
+        self.lights(&keys)?;
+        for minutes in overrides.values().flatten() {
+            range(
+                Some(*minutes),
+                "override minutes",
+                0.0,
+                MAX_OVERRIDE_MINUTES,
+            )?;
+        }
+        self.serialize(signal, move |this| async move {
+            let now = now_ms();
+            let mut patch = RuntimeUpdate::default();
+            {
+                let mut map = this.inner.overrides.lock().unwrap();
+                for (key, minutes) in overrides {
+                    let expires = match minutes {
+                        None => NO_EXPIRY,
+                        Some(0.0) => 0,
+                        Some(m) => now + (m * 60_000.0).round() as i64,
+                    };
+                    map.insert(key.clone(), expires);
+                    patch.overrides.insert(key, expires);
+                }
+            }
+            if let Some(history) = &this.inner.history {
+                history.update_runtime(patch)?;
+            }
             this.override_status(&keys)
         })
         .await
@@ -1243,6 +1331,16 @@ impl VerifiedController {
         previous: &FixtureState,
     ) -> Result<Prepared> {
         self.remember_steady(light, previous)?;
+        self.prepare_packet(light, action, body, previous)
+    }
+
+    fn prepare_packet(
+        &self,
+        light: &MeshLight,
+        action: &str,
+        body: &Args,
+        previous: &FixtureState,
+    ) -> Result<Prepared> {
         let caps = capabilities(light);
         let (cct_min, cct_max) = (f64::from(caps.cct_min), f64::from(caps.cct_max));
         match action {
@@ -1255,12 +1353,17 @@ impl VerifiedController {
                 } else {
                     "cct"
                 };
-                return self.prepare(light, mode, &Self::steady_args(light, &steady), previous);
+                return self.prepare_packet(
+                    light,
+                    mode,
+                    &Self::steady_args(light, &steady),
+                    previous,
+                );
             }
             "increment-brightness" => {
                 let delta = range(arg(body, "delta"), "delta", -100.0, 100.0)?;
                 let value = (f64::from(previous.intensity) / 10.0 + delta).clamp(0.0, 100.0);
-                return self.prepare(
+                return self.prepare_packet(
                     light,
                     "brightness",
                     &object(json!({ "value": value })),
@@ -1277,7 +1380,7 @@ impl VerifiedController {
                 if let Some(brightness) = body.get("brightness") {
                     next.insert("brightness".into(), brightness.clone());
                 }
-                return self.prepare(light, "cct", &next, previous);
+                return self.prepare_packet(light, "cct", &next, previous);
             }
             "gm" => {
                 if previous.mode != Mode::Cct {
@@ -1291,7 +1394,7 @@ impl VerifiedController {
                     "gm".into(),
                     body.get("value").cloned().unwrap_or(Value::Null),
                 );
-                return self.prepare(light, "cct", &next, previous);
+                return self.prepare_packet(light, "cct", &next, previous);
             }
             "simulated-cct" => {
                 let kelvin = range(
@@ -1301,7 +1404,7 @@ impl VerifiedController {
                     SIMULATED_CCT_MAX,
                 )?;
                 if kelvin >= cct_min && kelvin <= cct_max {
-                    return self.prepare(light, "cct", body, previous);
+                    return self.prepare_packet(light, "cct", body, previous);
                 }
                 let target = kelvin_to_hsi_for(kelvin, Some(light.model))?;
                 let mut next =
@@ -1309,7 +1412,7 @@ impl VerifiedController {
                 if let Some(brightness) = body.get("brightness") {
                     next.insert("brightness".into(), brightness.clone());
                 }
-                return self.prepare(light, "hsi", &next, previous);
+                return self.prepare_packet(light, "hsi", &next, previous);
             }
             "color" => {
                 let color = match body.get("color") {
@@ -1320,7 +1423,7 @@ impl VerifiedController {
                 if let Some(brightness) = body.get("brightness") {
                     next.insert("brightness".into(), brightness.clone());
                 }
-                return self.prepare(light, "hsi", &next, previous);
+                return self.prepare_packet(light, "hsi", &next, previous);
             }
             "effect-speed" | "effect-animation-speed" | "effect-intensity" | "effect-trigger" => {
                 let (Mode::Effect, Some(effect)) = (previous.mode, previous.effect) else {
@@ -1371,7 +1474,7 @@ impl VerifiedController {
                 if action == "effect-trigger" {
                     next.insert("_trigger".into(), Value::Bool(true));
                 }
-                return self.prepare(light, "effect", &next, previous);
+                return self.prepare_packet(light, "effect", &next, previous);
             }
             _ => {}
         }
@@ -1577,8 +1680,18 @@ impl VerifiedController {
             if action == "state" || (action == "effect-stop" && previous.mode != Mode::Effect) {
                 return plain(previous);
             }
-            let prepared = this.prepare(&light, &action, &body, &previous)?;
-            this.hold_manual(std::slice::from_ref(&light.key))?;
+            let prepared = this.prepare_packet(&light, &action, &body, &previous)?;
+            let mut steady = IndexMap::new();
+            if previous.mode != Mode::Effect {
+                steady.insert(light.key.clone(), previous.clone());
+            }
+            this.hold_with_steady(
+                std::slice::from_ref(&light.key),
+                this.manual_override_minutes(),
+                false,
+                true,
+                steady,
+            )?;
             if action == "effect-trigger" {
                 check(signal)?;
                 this.inner
@@ -1670,9 +1783,13 @@ impl VerifiedController {
         self.serialize(signal, move |this| async move {
             let signal = task_signal.as_ref();
             let mut prepared = Vec::new();
+            let mut steady_batch = IndexMap::new();
             for light in &lights {
                 let state = this.read_state(light.address, signal).await?;
-                prepared.push(this.prepare(light, &action, &body, &state)?);
+                if state.mode != Mode::Effect {
+                    steady_batch.insert(light.key.clone(), state.clone());
+                }
+                prepared.push(this.prepare_packet(light, &action, &body, &state)?);
             }
             let identical = prepared.iter().all(|item| item.payload == prepared[0].payload);
             if broadcast && !identical {
@@ -1681,7 +1798,7 @@ impl VerifiedController {
                 ));
             }
             check(signal)?;
-            this.hold_manual(&keys)?;
+            this.hold_with_steady(&keys, this.manual_override_minutes(), false, true, steady_batch)?;
             let native = group_address.is_some() && identical;
             if let Some(address) = group_address
                 && !(0xc000..=0xfeff).contains(&address) {
@@ -1917,55 +2034,74 @@ impl VerifiedController {
         let keys: Vec<String> = states.keys().cloned().collect();
         self.hold_manual(&keys)?;
         let mut result = States::new();
-        for (light, action, body, state) in actions {
-            let stopped = state
-                .fan
-                .as_ref()
-                .is_some_and(|fan| stopped_fan(fan.mode, fan.rpm));
-            if let (Some(fan), false) = (&state.fan, stopped) {
-                self.apply_fan(&light, fan.mode, fan.rpm, signal).await?;
-            }
-            let before = self.read_state(light.address, signal).await?;
-            let mut body = body;
-            if state.sleep {
-                body.insert("brightness".into(), json!(0));
-            }
-            let applied = self
-                .apply(&self.prepare(&light, action, &body, &before)?, signal)
-                .await?;
-            let mut applied = if applied.sleep == state.sleep {
-                applied
-            } else {
-                let item = Prepared {
-                    light: light.clone(),
-                    payload: power_packet(!state.sleep),
-                    expected: Expected {
-                        sleep: Some(state.sleep),
-                        ..Expected::default()
-                    },
+        let mut steady_batch = IndexMap::new();
+        let outcome: Result<()> = async {
+            for (light, action, body, state) in actions {
+                let stopped = state
+                    .fan
+                    .as_ref()
+                    .is_some_and(|fan| stopped_fan(fan.mode, fan.rpm));
+                if let (Some(fan), false) = (&state.fan, stopped) {
+                    self.apply_fan(&light, fan.mode, fan.rpm, signal).await?;
+                }
+                let before = self.read_state(light.address, signal).await?;
+                if before.mode != Mode::Effect {
+                    self.inner
+                        .steady
+                        .lock()
+                        .unwrap()
+                        .insert(light.key.clone(), before.clone());
+                    steady_batch.insert(light.key.clone(), before.clone());
+                }
+                let mut body = body;
+                if state.sleep {
+                    body.insert("brightness".into(), json!(0));
+                }
+                let applied = self
+                    .apply(
+                        &self.prepare_packet(&light, action, &body, &before)?,
+                        signal,
+                    )
+                    .await?;
+                let mut applied = if applied.sleep == state.sleep {
+                    applied
+                } else {
+                    let item = Prepared {
+                        light: light.clone(),
+                        payload: power_packet(!state.sleep),
+                        expected: Expected {
+                            sleep: Some(state.sleep),
+                            ..Expected::default()
+                        },
+                    };
+                    self.apply(&item, signal).await?
                 };
-                self.apply(&item, signal).await?
-            };
-            if state.sleep && state.intensity != 0 {
-                let item = Prepared {
-                    light: light.clone(),
-                    payload: brightness_packet(f64::from(state.intensity))?,
-                    expected: Expected {
-                        sleep: Some(true),
-                        intensity: Some(state.intensity),
-                        ..Expected::default()
-                    },
-                };
-                applied = self.apply(&item, signal).await?;
+                if state.sleep && state.intensity != 0 {
+                    let item = Prepared {
+                        light: light.clone(),
+                        payload: brightness_packet(f64::from(state.intensity))?,
+                        expected: Expected {
+                            sleep: Some(true),
+                            intensity: Some(state.intensity),
+                            ..Expected::default()
+                        },
+                    };
+                    applied = self.apply(&item, signal).await?;
+                }
+                if let (Some(fan), true) = (&state.fan, stopped) {
+                    self.apply_fan(&light, fan.mode, fan.rpm, signal).await?;
+                }
+                if state.fan.is_some() {
+                    applied.fan = state.fan.clone();
+                }
+                result.insert(light.key.clone(), applied);
             }
-            if let (Some(fan), true) = (&state.fan, stopped) {
-                self.apply_fan(&light, fan.mode, fan.rpm, signal).await?;
-            }
-            if state.fan.is_some() {
-                applied.fan = state.fan.clone();
-            }
-            result.insert(light.key.clone(), applied);
+            Ok(())
         }
+        .await;
+        let persisted = self.persist_steady_batch(steady_batch);
+        outcome?;
+        persisted?;
         Ok(result)
     }
 
@@ -2082,7 +2218,7 @@ impl VerifiedController {
             for light in &lights {
                 let state = this.read_state(light.address, signal).await?;
                 let mut target = state.clone();
-                this.prepare(light, &action, &body, &state)?
+                this.prepare_packet(light, &action, &body, &state)?
                     .expected
                     .apply_to(&mut target);
                 target.sleep = state.sleep;
@@ -2195,7 +2331,20 @@ impl VerifiedController {
             }
         }
         check(signal)?;
-        self.hold_manual(&keys)?;
+        let mut steady_starts = IndexMap::new();
+        for light in &lights {
+            let from = &starts[&light.key];
+            if from.mode != Mode::Effect {
+                steady_starts.insert(light.key.clone(), from.clone());
+            }
+        }
+        self.hold_with_steady(
+            &keys,
+            self.manual_override_minutes(),
+            false,
+            true,
+            steady_starts,
+        )?;
         for light in &lights {
             if let Some(fan) = &targets[&light.key].fan
                 && !stopped_fan(fan.mode, fan.rpm)
@@ -2217,7 +2366,7 @@ impl VerifiedController {
                         f64::from(step) / f64::from(steps),
                     )?;
                     let payload = self
-                        .prepare(
+                        .prepare_packet(
                             light,
                             Self::mode_action(frame.mode),
                             &Self::steady_body(light, &frame)?,

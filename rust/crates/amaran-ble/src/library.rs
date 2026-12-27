@@ -357,6 +357,34 @@ pub fn validate_fan_setting(mode: FanMode, rpm: Option<u32>) -> Result<()> {
     Ok(())
 }
 
+/// Whether two fixture states have identical lighting and fan parameters
+/// (ignoring `observed_at`).
+pub fn same_fixture_state(a: &FixtureState, b: &FixtureState) -> bool {
+    a.sleep == b.sleep
+        && a.intensity == b.intensity
+        && a.mode == b.mode
+        && a.cct == b.cct
+        && a.gm == b.gm
+        && a.hue == b.hue
+        && a.sat == b.sat
+        && a.effect == b.effect
+        && a.frequency == b.frequency
+        && a.speed == b.speed
+        && a.trigger == b.trigger
+        && a.palette == b.palette
+        && a.fan == b.fan
+}
+
+/// Batched runtime-state mutations persisted in at most one disk commit
+/// without cloning or re-validating scenes, presets, quickshots or groups.
+#[derive(Debug, Default)]
+pub struct RuntimeUpdate {
+    pub steady: IndexMap<String, FixtureState>,
+    pub overrides: IndexMap<String, i64>,
+    pub automatic_off: IndexMap<String, bool>,
+    pub disconnected: IndexMap<String, bool>,
+}
+
 /// The local library. All methods are synchronous and persist before returning.
 #[derive(Debug)]
 pub struct LocalLibrary {
@@ -673,11 +701,112 @@ impl LocalLibrary {
         self.data.lock().unwrap().steady.get(key).cloned()
     }
 
+    /// Applies batched runtime mutations (`steady`, `overrides`, `automatic_off`,
+    /// `disconnected`) with per-entry dirty checking and at most one disk commit.
+    pub fn update_runtime(&self, patch: RuntimeUpdate) -> Result<()> {
+        for state in patch.steady.values() {
+            validate_saved_state(state)?;
+        }
+        let mut data = self.data.lock().unwrap();
+        let steady_changed = patch.steady.iter().any(|(key, state)| {
+            data.steady
+                .get(key)
+                .is_none_or(|existing| !same_fixture_state(existing, state))
+        });
+        let overrides_changed = patch
+            .overrides
+            .iter()
+            .any(|(key, &until)| data.overrides.get(key) != Some(&until.max(0)));
+        let automatic_off_changed = patch.automatic_off.iter().any(|(key, &off)| {
+            if off {
+                data.automatic_off.get(key) != Some(&true)
+            } else {
+                data.automatic_off.contains_key(key)
+            }
+        });
+        let disconnected_changed = patch.disconnected.iter().any(|(key, &disconnected)| {
+            if disconnected {
+                data.disconnected.get(key) != Some(&true)
+            } else {
+                data.disconnected.contains_key(key)
+            }
+        });
+        if !steady_changed && !overrides_changed && !automatic_off_changed && !disconnected_changed
+        {
+            return Ok(());
+        }
+        let prev_steady = steady_changed.then(|| data.steady.clone());
+        let prev_overrides = overrides_changed.then(|| data.overrides.clone());
+        let prev_automatic_off = automatic_off_changed.then(|| data.automatic_off.clone());
+        let prev_disconnected = disconnected_changed.then(|| data.disconnected.clone());
+
+        if steady_changed {
+            for (key, state) in patch.steady {
+                if data
+                    .steady
+                    .get(&key)
+                    .is_none_or(|existing| !same_fixture_state(existing, &state))
+                {
+                    data.steady.insert(key, state);
+                }
+            }
+        }
+        if overrides_changed {
+            for (key, until) in patch.overrides {
+                let value = until.max(0);
+                if data.overrides.get(&key) != Some(&value) {
+                    data.overrides.insert(key, value);
+                }
+            }
+        }
+        if automatic_off_changed {
+            for (key, off) in patch.automatic_off {
+                if off {
+                    data.automatic_off.insert(key, true);
+                } else {
+                    data.automatic_off.shift_remove(&key);
+                }
+            }
+        }
+        if disconnected_changed {
+            for (key, disconnected) in patch.disconnected {
+                if disconnected {
+                    data.disconnected.insert(key, true);
+                } else {
+                    data.disconnected.shift_remove(&key);
+                }
+            }
+        }
+        if let Some(filename) = &self.filename
+            && let Err(error) = atomic_json(filename, &*data)
+        {
+            if let Some(prev) = prev_steady {
+                data.steady = prev;
+            }
+            if let Some(prev) = prev_overrides {
+                data.overrides = prev;
+            }
+            if let Some(prev) = prev_automatic_off {
+                data.automatic_off = prev;
+            }
+            if let Some(prev) = prev_disconnected {
+                data.disconnected = prev;
+            }
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
     pub fn save_steady(&self, key: &str, state: &FixtureState) -> Result<()> {
-        validate_saved_state(state)?;
-        self.update(|data| {
-            data.steady.insert(key.to_owned(), state.clone());
-            Ok(())
+        let mut patch = RuntimeUpdate::default();
+        patch.steady.insert(key.to_owned(), state.clone());
+        self.update_runtime(patch)
+    }
+
+    pub fn save_steady_batch(&self, steady: IndexMap<String, FixtureState>) -> Result<()> {
+        self.update_runtime(RuntimeUpdate {
+            steady,
+            ..RuntimeUpdate::default()
         })
     }
 
@@ -686,9 +815,15 @@ impl LocalLibrary {
     }
 
     pub fn set_override(&self, key: &str, until: i64) -> Result<()> {
-        self.update(|data| {
-            data.overrides.insert(key.to_owned(), until.max(0));
-            Ok(())
+        let mut patch = RuntimeUpdate::default();
+        patch.overrides.insert(key.to_owned(), until);
+        self.update_runtime(patch)
+    }
+
+    pub fn set_overrides_batch(&self, overrides: IndexMap<String, i64>) -> Result<()> {
+        self.update_runtime(RuntimeUpdate {
+            overrides,
+            ..RuntimeUpdate::default()
         })
     }
 
@@ -697,14 +832,9 @@ impl LocalLibrary {
     }
 
     pub fn set_automatic_off(&self, key: &str, off: bool) -> Result<()> {
-        self.update(|data| {
-            if off {
-                data.automatic_off.insert(key.to_owned(), true);
-            } else {
-                data.automatic_off.shift_remove(key);
-            }
-            Ok(())
-        })
+        let mut patch = RuntimeUpdate::default();
+        patch.automatic_off.insert(key.to_owned(), off);
+        self.update_runtime(patch)
     }
 
     pub fn is_disconnected(&self, key: &str) -> bool {
@@ -712,14 +842,9 @@ impl LocalLibrary {
     }
 
     pub fn set_disconnected(&self, key: &str, disconnected: bool) -> Result<()> {
-        self.update(|data| {
-            if disconnected {
-                data.disconnected.insert(key.to_owned(), true);
-            } else {
-                data.disconnected.shift_remove(key);
-            }
-            Ok(())
-        })
+        let mut patch = RuntimeUpdate::default();
+        patch.disconnected.insert(key.to_owned(), disconnected);
+        self.update_runtime(patch)
     }
 
     pub fn disconnected_keys(&self) -> Vec<String> {

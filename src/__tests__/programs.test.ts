@@ -189,4 +189,72 @@ describe('bounded media programs', () => {
     expect(control.restore).toHaveBeenCalledOnce();
     await jobs.close();
   });
+  it('restores prior overrides across multiple fixtures in a single batched call', async () => {
+    const baseState: FixtureState = {
+      mode: 'cct',
+      cct: 3200,
+      gm: 0,
+      intensity: 100,
+      sleep: false,
+      observedAt: new Date().toISOString(),
+    };
+    const multiConfig: MeshConfig = {
+      source: 32766,
+      netKey: '0'.repeat(32),
+      appKey: '1'.repeat(32),
+      lights: [
+        { key: 'desk', name: 'Desk', mac: '', address: 6, model: '200x-s' },
+        { key: 'back', name: 'Back', mac: '', address: 10, model: '150c' },
+      ],
+    };
+
+    // Uniform prior overrides (all 0) restore in one batched controller.override call.
+    const uniformControl = {
+      config: multiConfig,
+      snapshot: vi.fn(async () => ({ desk: structuredClone(baseState), back: structuredClone(baseState) })),
+      overrideStatus: () => ({ desk: 0, back: 0 }),
+      override: vi.fn(async () => ({ desk: 0, back: 0 })),
+      restoreOverrides: vi.fn(async () => ({ desk: 0, back: 0 })),
+      reserveControl: vi.fn(async () => undefined),
+      batch: vi.fn(
+        async (): Promise<BatchResult> => ({
+          delivery: 'batched-unicast',
+          states: { desk: structuredClone(baseState), back: structuredClone(baseState) },
+        })
+      ),
+      restore: vi.fn(async (states: Record<string, FixtureState>) => states),
+    };
+    const uniformJobs = new Programs(uniformControl, () => ['desk', 'back'], { timeScale: FAST_TIME_SCALE });
+    const job1 = await uniformJobs.start({
+      kind: 'timeline',
+      targets: 'all',
+      duration: 1,
+      steps: [{ at: 0, action: 'brightness', args: { value: 20 } }],
+    });
+    await waitFor(() => uniformJobs.get(job1.id).state === 'completed');
+    expect(uniformControl.override).toHaveBeenCalledExactlyOnceWith(['desk', 'back'], 0);
+    await uniformJobs.close();
+
+    // Heterogeneous prior overrides restore in one batched restoreOverrides call.
+    const heteroControl = {
+      ...uniformControl,
+      overrideStatus: () => ({ desk: 600_000, back: 0 }),
+      override: vi.fn(async () => ({ desk: 600_000, back: 0 })),
+      restoreOverrides: vi.fn(async (_overrides: Record<string, number | null>) => ({ desk: 600_000, back: 0 })),
+    };
+    const heteroJobs = new Programs(heteroControl, () => ['desk', 'back'], { timeScale: FAST_TIME_SCALE });
+    const job2 = await heteroJobs.start({
+      kind: 'timeline',
+      targets: 'all',
+      duration: 1,
+      steps: [{ at: 0, action: 'brightness', args: { value: 20 } }],
+    });
+    await waitFor(() => heteroJobs.get(job2.id).state === 'completed');
+    expect(heteroControl.override).not.toHaveBeenCalled();
+    expect(heteroControl.restoreOverrides).toHaveBeenCalledOnce();
+    const arg = heteroControl.restoreOverrides.mock.calls[0]?.[0];
+    expect(arg?.back).toBe(0);
+    expect(arg?.desk).toBeGreaterThan(9);
+    await heteroJobs.close();
+  });
 });

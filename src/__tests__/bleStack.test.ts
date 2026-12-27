@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -1830,5 +1830,120 @@ describe('verified command execution', () => {
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+});
+
+describe('LocalLibrary runtime dirty-checking and batched persistence', () => {
+  it('skips disk rewrites for no-op saveSteady, setOverride, and setAutomaticOff', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'amaran-lib-dirty-'));
+    dirs.push(dir);
+    const lib = new LocalLibrary(dir);
+    const file = path.join(dir, 'library.json');
+    const sentinel = new Date('2000-01-01T00:00:00.000Z');
+    const resetMtime = () => utimesSync(file, sentinel, sentinel);
+
+    lib.saveSteady('desk', {
+      sleep: false,
+      intensity: 500,
+      mode: 'cct',
+      cct: 4200,
+      gm: 0,
+      observedAt: '2026-01-01T12:00:00.000Z',
+    });
+    lib.setOverride('desk', 123456);
+    lib.setAutomaticOff('back', true);
+    resetMtime();
+
+    // Differing only in observedAt must not rewrite library.json.
+    lib.saveSteady('desk', {
+      sleep: false,
+      intensity: 500,
+      mode: 'cct',
+      cct: 4200,
+      gm: 0,
+      observedAt: '2026-01-01T12:05:00.000Z',
+    });
+    expect(statSync(file).mtimeMs).toBe(sentinel.getTime());
+    expect(JSON.parse(readFileSync(file, 'utf8')).steady.desk.observedAt).toBe('2026-01-01T12:00:00.000Z');
+
+    // No-op override and automaticOff mutations must not rewrite library.json.
+    lib.setOverride('desk', 123456);
+    lib.setAutomaticOff('back', true);
+    lib.setAutomaticOff('desk', false);
+    expect(statSync(file).mtimeMs).toBe(sentinel.getTime());
+
+    // Actual lighting change persists to disk and survives reload.
+    lib.saveSteady('desk', {
+      sleep: false,
+      intensity: 600,
+      mode: 'cct',
+      cct: 4200,
+      gm: 0,
+      observedAt: '2026-01-01T12:06:00.000Z',
+    });
+    expect(statSync(file).mtimeMs).toBeGreaterThan(sentinel.getTime());
+    const reloaded = new LocalLibrary(dir);
+    expect(reloaded.getSteady('desk')?.intensity).toBe(600);
+    expect(reloaded.getOverride('desk')).toBe(123456);
+    expect(reloaded.getAutomaticOff('back')).toBe(true);
+  });
+
+  it('batches disk commits across hold, batch, transition, and preserves steady states on mid-transition abort', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'amaran-lib-batch-'));
+    dirs.push(dir);
+    const lib = new LocalLibrary(dir);
+    const link = fakeLink();
+    for (const light of config.lights) {
+      const state = link.states.get(light.address);
+      if (state) state.sleep = false;
+    }
+    const ctrl = fastController(config, link, lib);
+    const updateSpy = vi.spyOn(lib, 'updateRuntime');
+
+    await ctrl.override(['desk', 'back'], 30);
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+
+    updateSpy.mockClear();
+    await ctrl.batch(['desk', 'back'], 'cct', { kelvin: 4000, brightness: 50 });
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+
+    updateSpy.mockClear();
+    await ctrl.transition(['desk', 'back'], 'cct', { kelvin: 5000, brightness: 60 }, 5);
+    // 1 commit before frame loop (steadyStarts + hold) + restoreNow hold + restoreNow steadyBatch (at most 3, never 10*2+!).
+    expect(updateSpy.mock.calls.length).toBeLessThanOrEqual(3);
+
+    const reloaded = new LocalLibrary(dir);
+    expect(reloaded.getOverride('desk')).toBeGreaterThan(0);
+    expect(reloaded.getOverride('back')).toBeGreaterThan(0);
+    expect(reloaded.getSteady('desk')?.cct).toBeDefined();
+    expect(reloaded.getSteady('back')?.cct).toBeDefined();
+
+    // Mid-transition abort still leaves pre-transition steady state persisted on disk.
+    const abortDir = mkdtempSync(path.join(tmpdir(), 'amaran-lib-abort-'));
+    dirs.push(abortDir);
+    const abortLib = new LocalLibrary(abortDir);
+    const abortLink = fakeLink();
+    for (const light of config.lights) {
+      const state = abortLink.states.get(light.address);
+      if (state) {
+        state.sleep = false;
+        state.cct = 3200;
+      }
+    }
+    const abort = new AbortController();
+    let sends = 0;
+    const origSend = abortLink.send;
+    abortLink.send = vi.fn(async (address: number, payload: Buffer) => {
+      sends++;
+      if (sends === 3) abort.abort(new Error('mid-transition drop'));
+      return origSend(address, payload);
+    });
+    const abortCtrl = fastController(config, abortLink, abortLib);
+    await expect(
+      abortCtrl.transition(['desk', 'back'], 'cct', { kelvin: 5600, brightness: 80 }, 5, abort.signal)
+    ).rejects.toThrow('Transition interrupted');
+    const reloadedAbort = new LocalLibrary(abortDir);
+    expect(reloadedAbort.getSteady('desk')?.cct).toBe(3200);
+    expect(reloadedAbort.getSteady('back')?.cct).toBe(3200);
   });
 });

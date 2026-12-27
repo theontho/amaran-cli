@@ -85,7 +85,8 @@ export class Programs {
     private readonly controller: Pick<
       VerifiedController,
       'config' | 'snapshot' | 'override' | 'overrideStatus' | 'reserveControl' | 'batch' | 'restore'
-    >,
+    > &
+      Partial<Pick<VerifiedController, 'restoreOverrides'>>,
     private readonly targets: (targets: Program['targets']) => string[],
     options?: { timeScale?: number }
   ) {
@@ -342,12 +343,28 @@ export class Programs {
         job.status.state = 'restoring';
         try {
           if (job.changed) await this.controller.restore(before);
-          if (held)
-            for (const [key, until] of Object.entries(prior))
-              await this.controller.override(
-                [key],
-                until >= NO_EXPIRY ? null : Math.max(0, (until - Date.now()) / 60_000)
-              );
+          if (held) {
+            const entries = Object.entries(prior);
+            if (entries.length > 0) {
+              const now = Date.now();
+              const targets: Record<string, number | null> = {};
+              let uniform = true;
+              let firstMinutes: number | null | undefined;
+              for (const [key, until] of entries) {
+                const minutes = until >= NO_EXPIRY ? null : Math.max(0, (until - now) / 60_000);
+                targets[key] = minutes;
+                if (firstMinutes === undefined) firstMinutes = minutes;
+                else if (firstMinutes !== minutes) uniform = false;
+              }
+              if (uniform) {
+                await this.controller.override(Object.keys(targets), firstMinutes ?? 0);
+              } else if (this.controller.restoreOverrides) {
+                await this.controller.restoreOverrides(targets);
+              } else {
+                for (const [key, minutes] of Object.entries(targets)) await this.controller.override([key], minutes);
+              }
+            }
+          }
           job.status.state = cancel.signal.aborted && outcome !== 'failed' ? 'cancelled' : outcome;
         } catch (error) {
           job.status.state = 'failed';
