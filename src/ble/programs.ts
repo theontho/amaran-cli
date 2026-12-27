@@ -171,6 +171,19 @@ export class Programs {
       release();
     }
   }
+  hasActiveTargets(keys: string[]): boolean {
+    if (!keys.length || !this.jobs.size) return false;
+    const targets = new Set(keys);
+    for (const job of this.jobs.values()) {
+      if (
+        ['running', 'preparing', 'restoring'].includes(job.status.state) &&
+        job.status.targets.some((key) => targets.has(key))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
   async cancelTargets(keys: string[]): Promise<void> {
     for (const key of keys) this.generations.set(key, (this.generations.get(key) ?? 0) + 1);
     await this.cancelExisting(keys);

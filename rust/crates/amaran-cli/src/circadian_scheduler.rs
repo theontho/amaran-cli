@@ -111,6 +111,14 @@ pub trait AutomaticCct: Send + Sync {
         signal: Signal,
     ) -> Result<AutomaticOutcome, BleError>;
 
+    async fn automatic_cct_batch(
+        &self,
+        _targets: Vec<(String, f64, f64)>,
+        _signal: Signal,
+    ) -> Option<Result<Vec<(String, Result<AutomaticOutcome, BleError>)>, BleError>> {
+        None
+    }
+
     fn order_keys(&self, keys: &[String]) -> Vec<String> {
         keys.to_vec()
     }
@@ -149,6 +157,45 @@ impl AutomaticCct for VerifiedController {
         } else {
             AutomaticOutcome::Applied(result.strategy.as_ref().map(kebab).unwrap_or_default())
         })
+    }
+
+    async fn automatic_cct_batch(
+        &self,
+        targets: Vec<(String, f64, f64)>,
+        signal: Signal,
+    ) -> Option<Result<Vec<(String, Result<AutomaticOutcome, BleError>)>, BleError>> {
+        let requests: Vec<(String, Map<String, serde_json::Value>)> = targets
+            .into_iter()
+            .map(|(key, kelvin, brightness)| {
+                let mut body = Map::new();
+                body.insert("kelvin".into(), crate::js::num(kelvin));
+                body.insert("brightness".into(), crate::js::num(brightness));
+                (key, body)
+            })
+            .collect();
+        let outcomes =
+            match VerifiedController::automatic_cct_batch(self, requests, Some(signal)).await {
+                Ok(outcomes) => outcomes,
+                Err(error) => return Some(Err(error)),
+            };
+        let mapped = outcomes
+            .into_iter()
+            .map(|(key, res)| {
+                let outcome = res.map(|result| {
+                    if result.skipped {
+                        AutomaticOutcome::Skipped(
+                            result.reason.as_ref().map(kebab).unwrap_or_default(),
+                        )
+                    } else {
+                        AutomaticOutcome::Applied(
+                            result.strategy.as_ref().map(kebab).unwrap_or_default(),
+                        )
+                    }
+                });
+                (key, outcome)
+            })
+            .collect();
+        Some(Ok(mapped))
     }
 
     fn order_keys(&self, keys: &[String]) -> Vec<String> {
@@ -473,21 +520,14 @@ impl Inner {
             let offset = silent_cursor % expired_silent.len();
             expired_silent.rotate_left(offset);
         }
-        let ordered_lights: Vec<&MeshLight> = non_silent
-            .into_iter()
-            .chain(expired_silent)
-            .chain(cooling_silent)
-            .collect();
         let mut results_by_key: std::collections::HashMap<String, CircadianLightResult> =
             std::collections::HashMap::with_capacity(self.deps.lights.len());
         let mut failures = Vec::new();
         let mut any_answered = false;
         let mut reprobed_silent_failed = false;
         let mut ble_unavailable = false;
-        for light in ordered_lights {
-            abort
-                .check()
-                .map_err(|error| RunError::Aborted(error.to_string()))?;
+
+        let target_for = |light: &MeshLight| {
             let caps = capabilities(light);
             let kelvin = automatic_cct_for_device(
                 target.cct,
@@ -497,6 +537,115 @@ impl Inner {
                 &settings,
             );
             let brightness = brightness_for_light(target.intensity, &light.key, &settings);
+            (kelvin, brightness)
+        };
+
+        let mut remaining_sequential: Vec<&MeshLight> = Vec::new();
+        if !non_silent.is_empty() {
+            abort
+                .check()
+                .map_err(|error| RunError::Aborted(error.to_string()))?;
+            let planned: Vec<(&MeshLight, f64, f64)> = non_silent
+                .iter()
+                .map(|light| {
+                    let (kelvin, brightness) = target_for(light);
+                    (*light, kelvin, brightness)
+                })
+                .collect();
+            let batch_args: Vec<(String, f64, f64)> = planned
+                .iter()
+                .map(|(light, kelvin, brightness)| (light.key.clone(), *kelvin, *brightness))
+                .collect();
+            let batch_call = self
+                .deps
+                .controller
+                .automatic_cct_batch(batch_args, abort.clone());
+            let batch_result = tokio::select! {
+                res = batch_call => res,
+                () = abort.cancelled() => return Err(RunError::Aborted(abort.reason().to_string())),
+            };
+            if let Some(batch_outcome) = batch_result {
+                let mut outcomes_map: std::collections::HashMap<
+                    String,
+                    Result<AutomaticOutcome, BleError>,
+                > = match batch_outcome {
+                    Ok(entries) => entries.into_iter().collect(),
+                    Err(error) => {
+                        if abort.is_aborted() {
+                            return Err(RunError::Aborted(error.to_string()));
+                        }
+                        let mut fallback = std::collections::HashMap::new();
+                        if let Some((first, _, _)) = planned.first() {
+                            fallback.insert(first.key.clone(), Err(error));
+                        }
+                        fallback
+                    }
+                };
+                for (light, kelvin, brightness) in planned {
+                    if ble_unavailable {
+                        results_by_key.insert(
+                            light.key.clone(),
+                            CircadianLightResult {
+                                key: light.key.clone(),
+                                kelvin,
+                                brightness,
+                                outcome: "skipped (ble-unavailable)".into(),
+                            },
+                        );
+                        continue;
+                    }
+                    let Some(result) = outcomes_map.remove(&light.key) else {
+                        continue;
+                    };
+                    let outcome = match result {
+                        Ok(AutomaticOutcome::Skipped(reason)) => {
+                            if reason != "disconnected" && reason != "manual-override" {
+                                any_answered = true;
+                            }
+                            format!("skipped ({reason})")
+                        }
+                        Ok(AutomaticOutcome::Applied(strategy)) => {
+                            any_answered = true;
+                            strategy
+                        }
+                        Err(error) => {
+                            if abort.is_aborted() {
+                                return Err(RunError::Aborted(error.to_string()));
+                            }
+                            if error.is_unavailable() {
+                                ble_unavailable = true;
+                            }
+                            failures.push(format!("{}: {error}", light.key));
+                            format!("failed ({error})")
+                        }
+                    };
+                    results_by_key.insert(
+                        light.key.clone(),
+                        CircadianLightResult {
+                            key: light.key.clone(),
+                            kelvin,
+                            brightness,
+                            outcome,
+                        },
+                    );
+                }
+                remaining_sequential.extend(expired_silent);
+                remaining_sequential.extend(cooling_silent);
+            } else {
+                remaining_sequential.extend(non_silent);
+                remaining_sequential.extend(expired_silent);
+                remaining_sequential.extend(cooling_silent);
+            }
+        } else {
+            remaining_sequential.extend(expired_silent);
+            remaining_sequential.extend(cooling_silent);
+        }
+
+        for light in remaining_sequential {
+            abort
+                .check()
+                .map_err(|error| RunError::Aborted(error.to_string()))?;
+            let (kelvin, brightness) = target_for(light);
             if ble_unavailable {
                 results_by_key.insert(
                     light.key.clone(),

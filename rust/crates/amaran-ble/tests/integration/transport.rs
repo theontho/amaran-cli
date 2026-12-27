@@ -479,3 +479,63 @@ async fn adapter_init_timeout_does_not_call_stop_scan_or_trigger_native_reset() 
         tokio::time::advance(Duration::from_secs(35)).await;
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn fast_connect_early_settle_cached_iv_reconnect_and_monotonic_concurrent_sequences() {
+    // 4-light config where only 1 proxy advertises -> settles at 300ms (not 5000ms!),
+    // and cold connect finishes well under 500ms (no unconditional 500ms sleep!).
+    let mut cfg = transport_config();
+    for i in 1..4 {
+        cfg.lights.push(light(
+            &format!("light-{i}"),
+            &format!("Light {i}"),
+            10 + i as u16,
+            LightModel::Amaran150c,
+        ));
+    }
+    let rig = Rig::new(cfg.clone());
+    let proxy = rig.proxy("proxy-1");
+    let start_cold = tokio::time::Instant::now();
+    rig.link.connect().await.unwrap();
+    let cold_elapsed = start_cold.elapsed();
+    assert!(
+        cold_elapsed < Duration::from_millis(500),
+        "partial-proxy cold connect should settle at ~300ms (got {cold_elapsed:?})"
+    );
+    assert!(rig.link.ready());
+
+    // Concurrent read_state + read_fan to the SAME fixture must transmit strictly monotonic sequences!
+    let (state_res, fan_res) = tokio::join!(rig.link.read_state(6), rig.link.read_fan(6));
+    assert!(state_res.is_ok());
+    assert!(fan_res.is_ok());
+    let writes = proxy.writes.lock().unwrap().clone();
+    let mut assembler = amaran_mesh::proxy::ProxyAssembler::new();
+    let mut seqs = Vec::new();
+    for frag in &writes {
+        if let Some(pdu) = assembler.push(frag).unwrap()
+            && pdu.kind == 0
+        {
+            let msg = rig.link.crypto().read_network(&pdu.data, 0, false).unwrap();
+            seqs.push(msg.sequence);
+        }
+    }
+    assert!(seqs.len() >= 2, "expected at least 2 network PDUs");
+    for pair in seqs.windows(2) {
+        assert!(
+            pair[1] > pair[0],
+            "wire sequences must be strictly increasing, got {seqs:?}"
+        );
+    }
+
+    // Ray 120c reconnect (no beacon, cached last_iv) finishes in ~1300ms (300ms settle + 1000ms beacon wait), not 13500ms!
+    rig.link.disconnect().await;
+    proxy.skip_beacon.store(true, Ordering::SeqCst);
+    let start_reconnect = tokio::time::Instant::now();
+    rig.link.connect().await.unwrap();
+    let reconnect_elapsed = start_reconnect.elapsed();
+    assert!(
+        reconnect_elapsed < Duration::from_millis(1800),
+        "cached-IV Ray 120c reconnect should complete in ~1.3s (got {reconnect_elapsed:?})"
+    );
+    assert_eq!(rig.link.iv_index(), Some(0));
+}

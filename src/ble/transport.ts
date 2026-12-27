@@ -10,8 +10,16 @@ import { clearScanCache, discoverUnprovisioned, type UnprovisionedDevice } from 
 export { deadline } from './async.js';
 
 import { decodeProductInfo, type ProductInfo } from './settings.js';
-import type { MeshConfig, SequenceStore } from './storage.js';
+import type { MeshConfig, MeshLight, SequenceStore } from './storage.js';
 import { decodeFan, decodeState, type FanState, type FixtureState, readFanPacket, readStatePacket } from './telink.js';
+
+const SCAN_MS = 5000;
+const SCAN_SETTLE_MS = 300;
+const BEACON_COLD_MS = 8000;
+const BEACON_CACHED_IV_MS = 1000;
+const FILTER_FIRST_MS = 2000;
+const FILTER_RETRY_MS = 4000;
+const FILTER_RETRY_DELAY_MS = 300;
 
 export function initializeUserChannel(bindings: unknown): void {
   if (!bindings || typeof bindings !== 'object' || !('_hci' in bindings))
@@ -99,6 +107,8 @@ export class MeshTransport {
   private nextRetryAt = 0;
   private lastError?: string;
   private resetRequired = false;
+  private cachedLightsRef?: MeshLight[];
+  private lightsByAddress = new Map<number, MeshLight>();
 
   constructor(
     readonly config: MeshConfig,
@@ -106,6 +116,15 @@ export class MeshTransport {
     private readonly debug = false
   ) {
     this.crypto = new MeshCrypto(config.netKey, config.appKey);
+    this.events.setMaxListeners(0);
+  }
+
+  private lightByAddress(address: number): MeshLight | undefined {
+    if (this.cachedLightsRef !== this.config.lights) {
+      this.cachedLightsRef = this.config.lights;
+      this.lightsByAddress = new Map(this.config.lights.map((light) => [light.address, light]));
+    }
+    return this.lightsByAddress.get(address);
   }
 
   get ready(): boolean {
@@ -205,18 +224,45 @@ export class MeshTransport {
     signal.throwIfAborted();
     this.closing = false;
     const candidates = new Map<string, Peripheral>();
+    const lightAddresses = this.config.lights.map((light) => light.address);
+    const targetCount = lightAddresses.length;
+    let settleTimer: ReturnType<typeof setTimeout> | undefined;
+    let maxTimer: ReturnType<typeof setTimeout> | undefined;
+    let resolveScan: (() => void) | undefined;
+    let rejectScan: ((error: unknown) => void) | undefined;
+    let scanFinished = false;
+    const finishScan = () => {
+      if (scanFinished) return;
+      scanFinished = true;
+      if (settleTimer) clearTimeout(settleTimer);
+      if (maxTimer) clearTimeout(maxTimer);
+      resolveScan?.();
+    };
+    const abortScan = () => {
+      if (scanFinished) return;
+      scanFinished = true;
+      if (settleTimer) clearTimeout(settleTimer);
+      if (maxTimer) clearTimeout(maxTimer);
+      const reason: unknown = signal.reason;
+      rejectScan?.(reason instanceof Error ? reason : new Error(String(reason ?? 'Aborted')));
+    };
+    const scanDone = new Promise<void>((resolve, reject) => {
+      resolveScan = resolve;
+      rejectScan = reject;
+    });
     const discover = (peripheral: Peripheral) => {
       if (
         peripheral.advertisement.serviceData?.some(
-          (service) =>
-            service.uuid === '1828' &&
-            this.crypto.matchesAdvertisement(
-              service.data,
-              this.config.lights.map((light) => light.address)
-            )
+          (service) => service.uuid === '1828' && this.crypto.matchesAdvertisement(service.data, lightAddresses)
         )
-      )
+      ) {
         candidates.set(peripheral.id, peripheral);
+        if (targetCount > 0 && candidates.size >= targetCount) {
+          finishScan();
+        } else if (!settleTimer && !scanFinished) {
+          settleTimer = setTimeout(finishScan, SCAN_SETTLE_MS);
+        }
+      }
     };
     let stateListener: ((state: string) => void) | undefined;
     try {
@@ -240,8 +286,16 @@ export class MeshTransport {
       noble.on('discover', discover);
       await deadline(noble.startScanningAsync(['1828'], true), 5000, 'Bluetooth scan start');
       try {
-        await delay(5000, undefined, { signal });
+        if (signal.aborted) abortScan();
+        else if (!scanFinished) {
+          maxTimer = setTimeout(finishScan, SCAN_MS);
+          signal.addEventListener('abort', abortScan, { once: true });
+        }
+        await scanDone;
       } finally {
+        signal.removeEventListener('abort', abortScan);
+        if (settleTimer) clearTimeout(settleTimer);
+        if (maxTimer) clearTimeout(maxTimer);
         await deadline(noble.stopScanningAsync(), 3000, 'Bluetooth scan stop');
       }
     } finally {
@@ -281,7 +335,8 @@ export class MeshTransport {
       this.iv = undefined;
       this.assembler = new ProxyAssembler();
       this.output.on('data', this.notify);
-      const beacon = this.wait<number>('beacon', () => true, 8000).catch((error: Error) => {
+      const beaconTimeoutMs = this.lastIv === undefined ? BEACON_COLD_MS : BEACON_CACHED_IV_MS;
+      const beacon = this.wait<number>('beacon', () => true, beaconTimeoutMs).catch((error: Error) => {
         // Some proxies (the Ray 120c) skip the beacon on a quick reconnect. An IV index authenticated earlier in
         // this run is still valid unless the mesh has since updated it, which then shows up as access timeouts.
         if (!error.message.endsWith('response timed out') || this.lastIv === undefined) throw error;
@@ -290,14 +345,14 @@ export class MeshTransport {
         return this.lastIv;
       });
       await Promise.all([beacon, deadline(this.output.subscribeAsync(), 5000, 'BLE subscribe')]);
-      await delay(500);
-      await this.configureFilter(Buffer.from([0, 0]), 0);
+      signal.throwIfAborted();
+      await this.configureFilter(Buffer.from([0, 0]), 0, signal);
       const addresses = Buffer.alloc(5);
       addresses[0] = 1;
       addresses.writeUInt16BE(this.config.source, 1);
       // Amaran firmware sends menu replies to the original provisioner, not the request source.
       addresses.writeUInt16BE(1, 3);
-      await this.configureFilter(addresses, 2);
+      await this.configureFilter(addresses, 2, signal);
       signal.throwIfAborted();
       this.initialized = true;
       this.events.emit('ready', this.ready);
@@ -309,13 +364,29 @@ export class MeshTransport {
     }
   }
 
-  private async configureFilter(data: Buffer, count: number): Promise<void> {
-    const response = this.wait<Buffer>(
-      'filter',
-      (value) => value.length === 4 && value[0] === 3 && value[1] === 0 && value.readUInt16BE(2) === count,
-      4000
-    );
-    await Promise.all([response, this.sendNetwork(0, data, true, true)]);
+  private async configureFilter(data: Buffer, count: number, signal?: AbortSignal): Promise<void> {
+    const sendOnce = async (timeoutMs: number) => {
+      const response = this.wait<Buffer>(
+        'filter',
+        (value) => value.length === 4 && value[0] === 3 && value[1] === 0 && value.readUInt16BE(2) === count,
+        timeoutMs
+      );
+      await Promise.all([response, this.sendNetwork(0, data, true, true)]);
+    };
+    try {
+      await sendOnce(FILTER_FIRST_MS);
+    } catch (error) {
+      if (
+        signal?.aborted ||
+        !(error instanceof Error) ||
+        !error.message.endsWith('response timed out') ||
+        this.closing
+      ) {
+        throw error;
+      }
+      await delay(FILTER_RETRY_DELAY_MS, undefined, { signal });
+      await sendOnce(FILTER_RETRY_MS);
+    }
   }
 
   private async sendNetwork(
@@ -340,9 +411,10 @@ export class MeshTransport {
     const input = this.input;
     const write = this.writes.then(async () => {
       if (!input || input !== this.input || this.closing) throw new Error('BLE proxy is disconnected');
+      const withoutResponse = input.properties.includes('writeWithoutResponse') || !input.properties.includes('write');
       for (const fragment of proxyFragments(proxy ? 2 : 0, data)) {
         if (input !== this.input || this.closing) throw new Error('BLE proxy is disconnected');
-        await deadline(input.writeAsync(fragment, !input.properties.includes('write')), 3000, 'BLE write');
+        await deadline(input.writeAsync(fragment, withoutResponse), 3000, 'BLE write');
       }
     });
     this.writes = write.catch((error) => {
@@ -400,7 +472,7 @@ export class MeshTransport {
   async configuration(address: number, request: Buffer, accept: (data: Buffer) => boolean): Promise<Buffer> {
     if (!this.ready) await this.connect();
     if (!this.ready || this.iv === undefined) throw new Error('BLE proxy is not ready');
-    const key = this.config.lights.find((light) => light.address === address)?.deviceKey;
+    const key = this.lightByAddress(address)?.deviceKey;
     if (!key) throw new Error('Device Key is unavailable; import matching Desktop keys first');
     const sequence = this.sequences.take();
     const payload = this.crypto.deviceAccess(key, request, sequence, this.config.source, address, this.iv);
@@ -439,12 +511,11 @@ export class MeshTransport {
           `Mesh network RX source=${message.source} destination=${message.destination} control=${message.control} transport=${message.transport.toString('hex')}`
         );
       if (message.control || ![this.config.source, 1].includes(message.destination)) return;
-      if (!this.config.lights.some((light) => light.address === message.source)) return;
+      const sourceLight = this.lightByAddress(message.source);
+      if (!sourceLight) return;
       const lower = message.transport;
       const deviceKey = !(lower[0] & 0x40);
-      const key = deviceKey
-        ? this.config.lights.find((light) => light.address === message.source)?.deviceKey
-        : undefined;
+      const key = deviceKey ? sourceLight.deviceKey : undefined;
       if (deviceKey ? (lower[0] & 63) !== 0 || !key : (lower[0] & 127) !== (0x40 | this.crypto.aid)) return;
       const decode = (data: Buffer, sequence = message.sequence, mic = false) =>
         key

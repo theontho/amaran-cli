@@ -108,6 +108,9 @@ export interface SteadyHistory {
   updateRuntime?(patch: RuntimeUpdate): void;
 }
 
+const MAX_COLLECTION_ENTRIES = 128;
+const CollectionLengthSchema = z.array(z.unknown()).max(MAX_COLLECTION_ENTRIES);
+
 export class LocalLibrary implements SteadyHistory {
   private data: z.infer<typeof Schema> = {
     version: 1,
@@ -127,14 +130,16 @@ export class LocalLibrary implements SteadyHistory {
       if (existsSync(this.filename)) this.data = Schema.parse(JSON.parse(readFileSync(this.filename, 'utf8')));
     }
   }
-  private commit(data: z.infer<typeof Schema>): void {
-    const validated = Schema.parse(data);
-    if (this.filename) atomicJson(this.filename, validated);
-    this.data = validated;
+  private commitStructural(next: z.infer<typeof Schema>): void {
+    if (this.filename) atomicJson(this.filename, next);
+    this.data = next;
   }
   private commitRuntime(next: z.infer<typeof Schema>): void {
     if (this.filename) atomicJson(this.filename, next);
     this.data = next;
+  }
+  private assertLimit(items: readonly unknown[]): void {
+    if (items.length > MAX_COLLECTION_ENTRIES) CollectionLengthSchema.parse(items);
   }
   list(collection: LibraryCollection): LibraryEntry[] {
     return structuredClone(this.data[collection]);
@@ -148,27 +153,27 @@ export class LocalLibrary implements SteadyHistory {
   }
   save(collection: LibraryCollection, name: unknown, states: Record<string, FixtureState>, key?: string): LibraryEntry {
     const normalized = Name.parse(name);
+    const lower = normalized.toLowerCase();
     const existing = key === undefined ? undefined : this.find(collection, key);
-    if (!Object.keys(states).length) throw new Error('Cannot save an empty lighting state');
-    if (collection === 'presets' && Object.keys(states).length !== 1)
+    const stateKeys = Object.keys(states);
+    if (!stateKeys.length) throw new Error('Cannot save an empty lighting state');
+    if (collection === 'presets' && stateKeys.length !== 1)
       throw new Error('A preset stores exactly one fixture state');
-    if (
-      this.data[collection].some(
-        (item) => item.name.toLowerCase() === normalized.toLowerCase() && item.id !== existing?.id
-      )
-    )
-      throw new Error(`Name already exists: ${normalized}`);
+    const items = this.data[collection];
+    for (const item of items) {
+      if (item.name.toLowerCase() === lower && item.id !== existing?.id)
+        throw new Error(`Name already exists: ${normalized}`);
+    }
     const entry = Entry.parse({ id: existing?.id ?? randomUUID(), name: normalized, states });
-    const data = structuredClone(this.data);
-    data[collection] = [...data[collection].filter((item) => item.id !== entry.id), entry];
-    this.commit(data);
-    return entry;
+    const nextItems = [...items.filter((item) => item.id !== entry.id), entry];
+    this.assertLimit(nextItems);
+    this.commitStructural({ ...this.data, [collection]: nextItems });
+    return structuredClone(entry);
   }
   delete(collection: LibraryCollection, key: string): void {
     const entry = this.find(collection, key);
-    const data = structuredClone(this.data);
-    data[collection] = data[collection].filter((item) => item.id !== entry.id);
-    this.commit(data);
+    const nextItems = this.data[collection].filter((item) => item.id !== entry.id);
+    this.commitStructural({ ...this.data, [collection]: nextItems });
   }
   groups(): z.infer<typeof Group>[] {
     return structuredClone(this.data.groups);
@@ -182,64 +187,125 @@ export class LocalLibrary implements SteadyHistory {
     const normalized = Name.parse(name);
     if (this.data.groups.some((item) => item.name.toLowerCase() === normalized.toLowerCase()))
       throw new Error(`Group name already exists: ${normalized}`);
-    const group = { id: `group:${randomUUID()}`, name: normalized, members: [] };
-    this.commit({ ...this.data, groups: [...this.data.groups, group] });
-    return group;
+    const group = Group.parse({ id: `group:${randomUUID()}`, name: normalized, members: [] });
+    const nextGroups = [...this.data.groups, group];
+    this.assertLimit(nextGroups);
+    this.commitStructural({ ...this.data, groups: nextGroups });
+    return structuredClone(group);
   }
   deleteGroup(key: string): void {
     const group = this.group(key);
     if (group.native) throw new Error('Disable native subscriptions before deleting the group');
-    this.commit({ ...this.data, groups: this.data.groups.filter((item) => item.id !== group.id) });
+    this.commitStructural({ ...this.data, groups: this.data.groups.filter((item) => item.id !== group.id) });
   }
   renameGroup(key: string, name: unknown): z.infer<typeof Group> {
     const group = this.group(key);
     const normalized = Name.parse(name);
     if (this.data.groups.some((item) => item.id !== group.id && item.name.toLowerCase() === normalized.toLowerCase()))
       throw new Error(`Group name already exists: ${normalized}`);
-    group.name = normalized;
-    this.commit({ ...this.data, groups: this.data.groups.map((item) => (item.id === group.id ? group : item)) });
-    return group;
+    const updated = Group.parse({ ...group, name: normalized });
+    this.commitStructural({
+      ...this.data,
+      groups: this.data.groups.map((item) => (item.id === updated.id ? updated : item)),
+    });
+    return structuredClone(updated);
   }
   updateGroup(key: string, member: string, remove: boolean): void {
     const group = this.group(key);
     if (group.native?.status === 'ready')
       throw new Error('Native membership changes must be synchronized with the fixtures');
     if (remove && !group.members.includes(member)) throw new Error(`${member} is not in ${group.name}`);
-    group.members = remove ? group.members.filter((item) => item !== member) : [...new Set([...group.members, member])];
-    this.commit({ ...this.data, groups: this.data.groups.map((item) => (item.id === group.id ? group : item)) });
+    const members = remove ? group.members.filter((item) => item !== member) : [...new Set([...group.members, member])];
+    const updated = Group.parse({ ...group, members });
+    this.commitStructural({
+      ...this.data,
+      groups: this.data.groups.map((item) => (item.id === updated.id ? updated : item)),
+    });
   }
   setNativeGroup(key: string, native: LightingGroup['native']): LightingGroup {
     const group = this.group(key);
-    group.native = native;
-    this.commit({ ...this.data, groups: this.data.groups.map((item) => (item.id === group.id ? group : item)) });
-    return group;
+    const updated = Group.parse({ ...group, native });
+    this.commitStructural({
+      ...this.data,
+      groups: this.data.groups.map((item) => (item.id === updated.id ? updated : item)),
+    });
+    return structuredClone(updated);
   }
   importLibrary(plan: LibraryImport, apply: boolean, replace = false) {
-    const next = structuredClone(this.data);
-    let created = 0,
-      updated = 0,
-      unchanged = 0;
-    const merge = <T extends { id: string; name: string }>(items: T[], incoming: T): T[] => {
-      const existing = items.find((item) => item.id === incoming.id);
-      if (items.some((item) => item.id !== incoming.id && item.name.toLowerCase() === incoming.name.toLowerCase()))
-        throw new Error(`Import name conflicts with a local item: ${incoming.name}`);
-      if (existing && JSON.stringify(existing) === JSON.stringify(incoming)) {
-        unchanged++;
-        return items;
+    let created = 0;
+    let updated = 0;
+    let unchanged = 0;
+    const makeMerger = <T extends { id: string; name: string }>(initial: readonly T[]) => {
+      const items = [...initial];
+      const byId = new Map<string, number>();
+      const byName = new Map<string, string>();
+      for (let i = 0; i < items.length; i++) {
+        byId.set(items[i].id, i);
+        byName.set(items[i].name.toLowerCase(), items[i].id);
       }
-      if (existing && !replace) throw new Error(`Import would update ${incoming.name}; explicitly enable replacement`);
-      if (existing) updated++;
-      else created++;
-      return [...items.filter((item) => item.id !== incoming.id), incoming];
+      return {
+        items,
+        byId,
+        merge(incoming: T) {
+          const lower = incoming.name.toLowerCase();
+          const conflictId = byName.get(lower);
+          if (conflictId !== undefined && conflictId !== incoming.id)
+            throw new Error(`Import name conflicts with a local item: ${incoming.name}`);
+          const existingIdx = byId.get(incoming.id);
+          const existing = existingIdx === undefined ? undefined : items[existingIdx];
+          if (existing && JSON.stringify(existing) === JSON.stringify(incoming)) {
+            unchanged++;
+            return;
+          }
+          if (existing && !replace)
+            throw new Error(`Import would update ${incoming.name}; explicitly enable replacement`);
+          if (existingIdx !== undefined && existing) {
+            updated++;
+            byName.delete(existing.name.toLowerCase());
+            items.splice(existingIdx, 1);
+            // Re-index shifted entries only when replacing an existing item.
+            for (let i = existingIdx; i < items.length; i++) byId.set(items[i].id, i);
+          } else {
+            created++;
+          }
+          byId.set(incoming.id, items.length);
+          byName.set(lower, incoming.id);
+          items.push(incoming);
+        },
+      };
     };
+
+    const groupsMerger = makeMerger(this.data.groups);
     for (const incoming of plan.groups) {
-      if (next.groups.find((item) => item.id === incoming.id)?.native)
+      const existingIdx = groupsMerger.byId.get(incoming.id);
+      if (existingIdx !== undefined && groupsMerger.items[existingIdx].native)
         throw new Error(`Disable native subscriptions before replacing imported group ${incoming.name}`);
-      next.groups = merge(next.groups, Group.parse(incoming));
+      groupsMerger.merge(Group.parse(incoming));
     }
-    for (const { collection, entry } of plan.entries) next[collection] = merge(next[collection], Entry.parse(entry));
-    Schema.parse(next);
-    if (apply) this.commit(next);
+
+    const collectionMergers: Record<LibraryCollection, ReturnType<typeof makeMerger<LibraryEntry>>> = {
+      scenes: makeMerger(this.data.scenes),
+      presets: makeMerger(this.data.presets),
+      quickshots: makeMerger(this.data.quickshots),
+    };
+    for (const { collection, entry } of plan.entries) {
+      collectionMergers[collection].merge(Entry.parse(entry));
+    }
+
+    this.assertLimit(groupsMerger.items);
+    this.assertLimit(collectionMergers.scenes.items);
+    this.assertLimit(collectionMergers.presets.items);
+    this.assertLimit(collectionMergers.quickshots.items);
+
+    if (apply) {
+      this.commitStructural({
+        ...this.data,
+        groups: groupsMerger.items,
+        scenes: collectionMergers.scenes.items,
+        presets: collectionMergers.presets.items,
+        quickshots: collectionMergers.quickshots.items,
+      });
+    }
     return { applied: apply, created, updated, unchanged };
   }
   getSteady(key: string): FixtureState | undefined {

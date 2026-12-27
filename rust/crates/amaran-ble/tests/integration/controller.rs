@@ -1898,3 +1898,486 @@ async fn exposes_reachability_order_cooldown_and_recovers_silent_lights() {
     assert!(recovered.contains_key("desk"));
     assert!(!control.was_silent_key("desk"));
 }
+
+#[tokio::test(start_paused = true)]
+async fn skips_prereads_on_self_contained_batch_and_batches_fans_transition_and_automatic_cct() {
+    let mut cfg = amaran_mesh::MeshConfig {
+        net_key: NET_KEY.into(),
+        app_key: APP_KEY.into(),
+        source: 32766,
+        lights: Vec::new(),
+    };
+    for i in 0..8 {
+        cfg.lights.push(light(
+            &format!("light-{i}"),
+            &format!("Light {i}"),
+            10 + i as u16,
+            amaran_mesh::LightModel::Amaran150c,
+        ));
+    }
+    let dir = temp_dir();
+    let library = Arc::new(LocalLibrary::open(dir.path()).unwrap());
+    let link = FakeLink::new(&cfg);
+    for l in &cfg.lights {
+        awake(&link, l.address);
+        link.fixtures.update_fan(l.address, |fan| {
+            fan.supported.silent = true;
+            fan.supported.off = true;
+        });
+    }
+    let control = VerifiedController::new(
+        shared_config(cfg.clone()),
+        link.clone() as Arc<dyn MeshLink>,
+        Some(library.clone()),
+    );
+    let all_keys: Vec<String> = cfg.lights.iter().map(|l| l.key.clone()).collect();
+
+    // 1. Self-contained batch CCT with explicit brightness + gm: 0 pre-reads (only 8 verify reads)!
+    link.state_reads.store(0, Ordering::SeqCst);
+    control
+        .batch(
+            all_keys.clone(),
+            "cct",
+            args(json!({"kelvin": 5000, "brightness": 70, "gm": 0})),
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(link.state_reads.load(Ordering::SeqCst), 8);
+    assert_eq!(library.get_steady("light-0").unwrap().cct, Some(5000));
+
+    // Relative toggle MUST still pre-read (8 pre-reads + 8 verify reads = 16).
+    link.state_reads.store(0, Ordering::SeqCst);
+    control
+        .batch(all_keys.clone(), "toggle", Args::new(), false, None, None)
+        .await
+        .unwrap();
+    assert_eq!(link.state_reads.load(Ordering::SeqCst), 16);
+    // Turn back on
+    control
+        .batch(all_keys.clone(), "on", Args::new(), false, None, None)
+        .await
+        .unwrap();
+
+    // 2. Batched fans() shares ONE 300ms settle sleep across all 8 lights (not 8 * 300ms = 2400ms)!
+    let start_fans = tokio::time::Instant::now();
+    let fan_states = control
+        .fans(all_keys.clone(), Some(json!("silent")), None, None)
+        .await
+        .unwrap();
+    assert_eq!(fan_states.len(), 8);
+    assert!(
+        start_fans.elapsed() < Duration::from_millis(500),
+        "8-light batched fans should share one 300ms settle sleep, took {:?}",
+        start_fans.elapsed()
+    );
+
+    // 3. transition_now() direct verify tail avoids redundant restore_now resend!
+    link.sends.lock().unwrap().clear();
+    let start_trans = tokio::time::Instant::now();
+    let trans = control
+        .transition(
+            all_keys.clone(),
+            "cct",
+            args(json!({"kelvin": 4200, "brightness": 60})),
+            0.5,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(trans.states.len(), 8);
+    assert_eq!(link.sends.lock().unwrap().len(), 8);
+    assert!(
+        start_trans.elapsed() < Duration::from_millis(900),
+        "0.5s transition should take ~700ms (500ms step + 200ms verify), took {:?}",
+        start_trans.elapsed()
+    );
+
+    // 4. automatic_cct_batch shares ONE 200ms settle sleep across all 8 lights!
+    control
+        .override_hold(all_keys.clone(), Some(0.0), None)
+        .await
+        .unwrap();
+    let batch_targets: Vec<(String, Args)> = all_keys
+        .iter()
+        .map(|k| (k.clone(), args(json!({"kelvin": 4800, "brightness": 55}))))
+        .collect();
+    let start_circ = tokio::time::Instant::now();
+    let outcomes = control
+        .automatic_cct_batch(batch_targets, None)
+        .await
+        .unwrap();
+    assert_eq!(outcomes.len(), 8);
+    for key in &all_keys {
+        let res = outcomes[key].as_ref().unwrap();
+        assert!(!res.skipped);
+        assert_eq!(res.strategy, Some(Strategy::Cct));
+    }
+    assert!(
+        start_circ.elapsed() < Duration::from_millis(400),
+        "8-light automatic_cct_batch should share one 200ms settle sleep, took {:?}",
+        start_circ.elapsed()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn simulated_cct_batch_prereads_when_brightness_or_native_gm_omitted() {
+    let dir = temp_dir();
+    let library = Arc::new(LocalLibrary::open(dir.path()).unwrap());
+    let link = FakeLink::new(&config());
+    let mut back = link.fixtures.state(10);
+    back.sleep = false;
+    back.mode = Mode::Cct;
+    back.cct = Some(4000);
+    back.gm = Some(30);
+    back.intensity = 700;
+    link.fixtures.set_state(10, &back);
+    let control = controller(&link, Some(library));
+
+    // Below native CCT range with brightness omitted -> MUST pre-read and preserve 70% (700), NOT 0%!
+    link.state_reads.store(0, Ordering::SeqCst);
+    let res = control
+        .batch(
+            keys(&["back"]),
+            "simulated-cct",
+            args(json!({"kelvin": 2200})),
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.states["back"].mode, Mode::Hsi);
+    assert_eq!(res.states["back"].intensity, 700);
+    assert_eq!(link.state_reads.load(Ordering::SeqCst), 2);
+
+    // Restore CCT mode with gm=30 and verify native-range simulated-cct with omitted gm preserves gm=30.
+    link.fixtures.set_state(10, &back);
+    link.state_reads.store(0, Ordering::SeqCst);
+    let native_res = control
+        .batch(
+            keys(&["back"]),
+            "simulated-cct",
+            args(json!({"kelvin": 4500, "brightness": 80})),
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(native_res.states["back"].mode, Mode::Cct);
+    assert_eq!(native_res.states["back"].intensity, 800);
+    assert_eq!(native_res.states["back"].gm, Some(30));
+    assert_eq!(link.state_reads.load(Ordering::SeqCst), 2);
+
+    // Below native CCT range with explicit brightness skips pre-read (HSI does not use gm -> 1 verify read only).
+    link.state_reads.store(0, Ordering::SeqCst);
+    let explicit_res = control
+        .batch(
+            keys(&["back"]),
+            "simulated-cct",
+            args(json!({"kelvin": 2200, "brightness": 60})),
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(explicit_res.states["back"].mode, Mode::Hsi);
+    assert_eq!(explicit_res.states["back"].intensity, 600);
+    assert_eq!(link.state_reads.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn batch_on_when_ble_disconnected_does_not_persist_manual_override_hold() {
+    let dir = temp_dir();
+    let library = Arc::new(LocalLibrary::open(dir.path()).unwrap());
+    let link = FakeLink::new(&config());
+    link.set_ready(false);
+    link.connect_errors
+        .lock()
+        .unwrap()
+        .push_back(BleError::unavailable("Bluetooth adapter is offline", 5_000));
+    let control = controller(&link, Some(library.clone()));
+
+    fails(
+        control
+            .batch(
+                keys(&["desk", "back"]),
+                "on",
+                Args::new(),
+                false,
+                None,
+                None,
+            )
+            .await,
+        "Bluetooth adapter is offline",
+    );
+    let status = control.override_status(&keys(&["desk", "back"])).unwrap();
+    assert_eq!(status["desk"], 0);
+    assert_eq!(status["back"], 0);
+    assert_eq!(library.get_override("desk"), None);
+    assert_eq!(library.get_override("back"), None);
+    assert!(link.sends.lock().unwrap().is_empty());
+}
+
+type SendHook = Box<dyn Fn(u16, &[u8], &FakeLink) -> amaran_ble::Result<()> + Send + Sync>;
+type ReadFanHook =
+    Box<dyn Fn(u16, &FakeLink) -> amaran_ble::Result<amaran_mesh::FanState> + Send + Sync>;
+
+struct FanScriptLink {
+    inner: Arc<FakeLink>,
+    on_send: SendHook,
+    on_read_fan: ReadFanHook,
+}
+
+#[async_trait::async_trait]
+impl MeshLink for FanScriptLink {
+    fn ready(&self) -> bool {
+        self.inner.ready()
+    }
+    async fn connect(&self) -> amaran_ble::Result<()> {
+        self.inner.connect().await
+    }
+    async fn disconnect(&self) {
+        self.inner.disconnect().await
+    }
+    async fn send(&self, address: u16, payload: &[u8]) -> amaran_ble::Result<()> {
+        (self.on_send)(address, payload, &self.inner)
+    }
+    async fn read_state(&self, address: u16) -> amaran_ble::Result<FixtureState> {
+        self.inner.read_state(address).await
+    }
+    async fn read_fan(&self, address: u16) -> amaran_ble::Result<amaran_mesh::FanState> {
+        (self.on_read_fan)(address, &self.inner)
+    }
+    async fn read_product_info(
+        &self,
+        address: u16,
+    ) -> amaran_ble::Result<amaran_mesh::product::ProductInfo> {
+        self.inner.read_product_info(address).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn fans_propagates_non_target_thermal_and_recovery_errors_and_rejects_unsent_targets() {
+    use std::sync::atomic::AtomicUsize;
+
+    // (1a) L1 recovers while non-target L2 hits Thermal protection during pending recovery -> MUST Err!
+    let mut cfg2 = config();
+    cfg2.lights = vec![
+        light("l1", "Light 1", 10, amaran_mesh::LightModel::Amaran150c),
+        light("l2", "Light 2", 11, amaran_mesh::LightModel::Amaran150c),
+    ];
+    let inner_thermal = FakeLink::new(&cfg2);
+    for l in &cfg2.lights {
+        inner_thermal
+            .fixtures
+            .update_fan(l.address, |f| f.supported.silent = true);
+    }
+    let l1_reads = Arc::new(AtomicUsize::new(0));
+    let l2_reads = Arc::new(AtomicUsize::new(0));
+    let l1_r = l1_reads.clone();
+    let l2_r = l2_reads.clone();
+    let thermal_link = Arc::new(FanScriptLink {
+        inner: inner_thermal,
+        on_send: Box::new(|_, _, _| Ok(())),
+        on_read_fan: Box::new(move |addr, inner| {
+            let mut fan = inner.fixtures.fan(addr);
+            if addr == 10 {
+                let n = l1_r.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    return Ok(fan);
+                }
+                if n <= 3 {
+                    return Err(BleError::msg("transient L1 fan read error"));
+                }
+                fan.mode = FanMode::Silent.code();
+                return Ok(fan);
+            }
+            let n = l2_r.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                return Ok(fan);
+            }
+            if n == 2 {
+                return Ok(fan);
+            }
+            fan.high_temperature = true;
+            Ok(fan)
+        }),
+    });
+    let ctrl_thermal = VerifiedController::new(
+        shared_config(cfg2.clone()),
+        thermal_link as Arc<dyn MeshLink>,
+        None,
+    );
+    let thermal_err = fails(
+        ctrl_thermal
+            .fans(keys(&["l1", "l2"]), Some(json!("silent")), None, None)
+            .await,
+        "Thermal protection",
+    );
+    assert!(
+        thermal_err
+            .to_string()
+            .contains("Fan batch stopped at l2; verified targets: l1."),
+        "unexpected error: {thermal_err}"
+    );
+
+    // (1b) L1 recovers while non-target L2 fails recovery (non-thermal) -> MUST Err!
+    let inner_rec = FakeLink::new(&cfg2);
+    for l in &cfg2.lights {
+        inner_rec
+            .fixtures
+            .update_fan(l.address, |f| f.supported.silent = true);
+    }
+    let r1 = Arc::new(AtomicUsize::new(0));
+    let r2 = Arc::new(AtomicUsize::new(0));
+    let r1_c = r1.clone();
+    let r2_c = r2.clone();
+    let rec_link = Arc::new(FanScriptLink {
+        inner: inner_rec,
+        on_send: Box::new(|_, _, _| Ok(())),
+        on_read_fan: Box::new(move |addr, inner| {
+            let mut fan = inner.fixtures.fan(addr);
+            if addr == 10 {
+                let n = r1_c.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    return Ok(fan);
+                }
+                if n <= 3 {
+                    return Err(BleError::msg("transient L1 fan read error"));
+                }
+                fan.mode = FanMode::Silent.code();
+                return Ok(fan);
+            }
+            let n = r2_c.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                return Ok(fan);
+            }
+            fan.mode = FanMode::Medium.code();
+            Ok(fan)
+        }),
+    });
+    let ctrl_rec =
+        VerifiedController::new(shared_config(cfg2), rec_link as Arc<dyn MeshLink>, None);
+    fails(
+        ctrl_rec
+            .fans(keys(&["l1", "l2"]), Some(json!("silent")), None, None)
+            .await,
+        "Fan batch stopped at l2; verified targets: l1.",
+    );
+
+    // (2) sendFailure at L2 leaving L3 unsent while L2 recovers -> MUST Err instead of returning stale L3!
+    let mut cfg3 = config();
+    cfg3.lights = vec![
+        light("l1", "Light 1", 10, amaran_mesh::LightModel::Amaran150c),
+        light("l2", "Light 2", 11, amaran_mesh::LightModel::Amaran150c),
+        light("l3", "Light 3", 12, amaran_mesh::LightModel::Amaran150c),
+    ];
+    let inner_unsent = FakeLink::new(&cfg3);
+    for l in &cfg3.lights {
+        inner_unsent
+            .fixtures
+            .update_fan(l.address, |f| f.supported.silent = true);
+    }
+    let sent_addrs = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sent_addrs_c = sent_addrs.clone();
+    let unsent_link = Arc::new(FanScriptLink {
+        inner: inner_unsent.clone(),
+        on_send: Box::new(move |addr, payload, inner| {
+            sent_addrs_c.lock().unwrap().push(addr);
+            inner.fixtures.handle(addr, payload)?;
+            if addr == 11 {
+                return Err(BleError::deadline("BLE write"));
+            }
+            Ok(())
+        }),
+        on_read_fan: Box::new(|addr, inner| Ok(inner.fixtures.fan(addr))),
+    });
+    let ctrl_unsent =
+        VerifiedController::new(shared_config(cfg3), unsent_link as Arc<dyn MeshLink>, None);
+    fails(
+        ctrl_unsent
+            .fans(keys(&["l1", "l2", "l3"]), Some(json!("silent")), None, None)
+            .await,
+        "remaining targets were not updated: l3",
+    );
+    assert_eq!(*sent_addrs.lock().unwrap(), vec![10, 11]);
+    assert_eq!(inner_unsent.fixtures.fan(12).mode, FanMode::Smart.code());
+}
+
+struct HangingFanLink {
+    inner: Arc<FakeLink>,
+}
+
+#[async_trait::async_trait]
+impl MeshLink for HangingFanLink {
+    fn ready(&self) -> bool {
+        self.inner.ready()
+    }
+    async fn connect(&self) -> amaran_ble::Result<()> {
+        self.inner.connect().await
+    }
+    async fn disconnect(&self) {
+        self.inner.disconnect().await
+    }
+    async fn send(&self, address: u16, payload: &[u8]) -> amaran_ble::Result<()> {
+        self.inner.send(address, payload).await
+    }
+    async fn read_state(&self, address: u16) -> amaran_ble::Result<FixtureState> {
+        self.inner.read_state(address).await
+    }
+    async fn read_fan(&self, _address: u16) -> amaran_ble::Result<amaran_mesh::FanState> {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        Err(BleError::msg("5s transport timeout"))
+    }
+    async fn read_product_info(
+        &self,
+        address: u16,
+    ) -> amaran_ble::Result<amaran_mesh::product::ProductInfo> {
+        self.inner.read_product_info(address).await
+    }
+}
+
+#[tokio::test]
+async fn automatic_cct_batch_aborts_promptly_when_read_fan_hangs() {
+    let inner = FakeLink::new(&config());
+    awake(&inner, 6);
+    awake(&inner, 10);
+    let link = Arc::new(HangingFanLink { inner });
+    let control = VerifiedController::new(shared_config(config()), link as Arc<dyn MeshLink>, None);
+    let signal = Signal::new();
+    let cancel = signal.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        cancel.abort_with(BleError::Aborted {
+            message: "cancelled".into(),
+        });
+    });
+
+    let start = std::time::Instant::now();
+    let res = control
+        .automatic_cct_batch(
+            vec![
+                (
+                    "desk".into(),
+                    args(json!({"kelvin": 4500, "brightness": 50})),
+                ),
+                (
+                    "back".into(),
+                    args(json!({"kelvin": 4500, "brightness": 50})),
+                ),
+            ],
+            Some(signal),
+        )
+        .await;
+    let elapsed = start.elapsed();
+    assert!(res.is_err(), "expected abort error, got {res:?}");
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "automatic_cct_batch hung on read_fan after abort: took {elapsed:?}"
+    );
+}

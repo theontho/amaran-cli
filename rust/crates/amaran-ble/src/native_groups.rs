@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use futures::stream::{self, StreamExt};
 use serde::Serialize;
 
 use amaran_mesh::MeshConfig;
@@ -130,39 +131,44 @@ pub struct NativeGroups<'a> {
 
 impl NativeGroups<'_> {
     pub async fn inspect(&self) -> Result<Vec<Inspection>> {
-        let mut result = Vec::new();
+        let link = self.link;
+        let mut futs = Vec::with_capacity(self.config.lights.len());
         for light in &self.config.lights {
-            let data = read_composition(self.link, light.address).await?;
-            let model = native_group_model(&data, light.address);
-            let bound = match model {
-                Some(model) => model_bindings(self.link, light.address, model)
-                    .await?
-                    .contains(&0),
-                None => false,
-            };
-            let (Some(model), true) = (model, bound) else {
-                return Err(BleError::msg(format!(
-                    "{}: no supported, bound native group model",
-                    light.name
-                )));
-            };
-            let groups = subscriptions(self.link, light.address, model).await?;
-            let phase = read_configuration(
-                self.link,
-                light.address,
-                &key_refresh_phase_request(),
-                accepts_key_refresh_phase,
-            )
-            .await?;
-            let key_refresh_phase = parse_key_refresh_phase(&light.name, &phase)?;
-            result.push(Inspection {
-                key: light.key.clone(),
-                address: light.address,
-                composition: data,
-                model,
-                groups,
-                key_refresh_phase,
+            futs.push(async move {
+                let data = read_composition(link, light.address).await?;
+                let model = native_group_model(&data, light.address);
+                let bound = match model {
+                    Some(model) => model_bindings(link, light.address, model)
+                        .await?
+                        .contains(&0),
+                    None => false,
+                };
+                let (Some(model), true) = (model, bound) else {
+                    return Err(BleError::msg(format!(
+                        "{}: no supported, bound native group model",
+                        light.name
+                    )));
+                };
+                let phase_req = key_refresh_phase_request();
+                let (groups, phase) = tokio::try_join!(
+                    subscriptions(link, light.address, model),
+                    read_configuration(link, light.address, &phase_req, accepts_key_refresh_phase)
+                )?;
+                let key_refresh_phase = parse_key_refresh_phase(&light.name, &phase)?;
+                Ok(Inspection {
+                    key: light.key.clone(),
+                    address: light.address,
+                    composition: data,
+                    model,
+                    groups,
+                    key_refresh_phase,
+                })
             });
+        }
+        let mut stream = stream::iter(futs).buffered(crate::controller::MESH_PIPELINE_WIDTH);
+        let mut result = Vec::with_capacity(self.config.lights.len());
+        while let Some(item) = stream.next().await {
+            result.push(item?);
         }
         Ok(result)
     }

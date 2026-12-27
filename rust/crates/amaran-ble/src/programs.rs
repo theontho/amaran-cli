@@ -130,6 +130,17 @@ impl Programs {
         }
     }
 
+    pub fn has_active_targets(&self, keys: &[String]) -> bool {
+        if keys.is_empty() {
+            return false;
+        }
+        let registry = self.registry.lock().unwrap();
+        registry.jobs.values().any(|job| {
+            let status = job.status();
+            status.state.active() && status.targets.iter().any(|target| keys.contains(target))
+        })
+    }
+
     pub fn list(&self) -> Vec<ProgramStatus> {
         self.registry
             .lock()

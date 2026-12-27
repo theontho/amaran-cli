@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { DeadlineError, deadline } from './async.js';
+import { DeadlineError, deadline, MESH_PIPELINE_WIDTH, mapBounded } from './async.js';
 import { BleUnavailableError, type ConnectionStatus } from './availability.js';
 import { colorToHSI, kelvinToHSI, SIMULATED_CCT_MAX, SIMULATED_CCT_MIN } from './colors.js';
 import { readComposition } from './configuration.js';
@@ -197,6 +197,10 @@ export interface BatchResult {
 export interface CommandState extends FixtureState {
   triggerRequest?: { sent: true; eventConfirmed: false };
 }
+export type AutomaticCctResult =
+  | { skipped: true; reason: string }
+  | { skipped: false; strategy: 'cct' | 'hsi' | 'off'; state: FixtureState };
+export type AutomaticCctBatchOutcome = { ok: true; result: AutomaticCctResult } | { ok: false; error: Error };
 
 class FanThermalError extends Error {
   constructor(light: MeshLight) {
@@ -220,6 +224,8 @@ export class VerifiedController {
   private defaultManualOverrideMinutes: number | null = DEFAULT_MANUAL_OVERRIDE_MINUTES;
   private readonly automaticOff = new Set<string>();
   private readonly disconnected = new Set<string>();
+  private cachedLightsRef?: MeshLight[];
+  private lightsByKey = new Map<string, MeshLight>();
 
   constructor(
     readonly config: MeshConfig,
@@ -227,6 +233,27 @@ export class VerifiedController {
     private readonly history?: SteadyHistory,
     private readonly options?: { delayMs?: (ms: number, signal?: AbortSignal) => Promise<void> }
   ) {}
+
+  private lightMap(): Map<string, MeshLight> {
+    if (this.cachedLightsRef !== this.config.lights) {
+      this.cachedLightsRef = this.config.lights;
+      this.lightsByKey = new Map(this.config.lights.map((light) => [light.key, light]));
+    }
+    return this.lightsByKey;
+  }
+
+  private async ensureLinkReady(): Promise<void> {
+    if (!this.link.ready) {
+      try {
+        await this.link.connect();
+        this.connected();
+      } catch (error) {
+        throw error instanceof BleUnavailableError
+          ? error
+          : new BleUnavailableError((error as Error).message, 0, { cause: error });
+      }
+    }
+  }
 
   private wait(ms: number, signal?: AbortSignal): Promise<void> {
     if (this.options?.delayMs) return this.options.delayMs(ms, signal);
@@ -279,7 +306,7 @@ export class VerifiedController {
   }
 
   private light(key: string): MeshLight {
-    const light = this.config.lights.find((entry) => entry.key === key);
+    const light = this.lightMap().get(key);
     if (!light) throw new Error(`Unknown fixture: ${key}`);
     return light;
   }
@@ -466,7 +493,84 @@ export class VerifiedController {
       this.hold(keys, minutes);
     }, signal);
   }
-  async automaticCct(key: string, body: Record<string, unknown>, signal?: AbortSignal) {
+  private async applyAutomaticWhiteOff(
+    light: MeshLight,
+    body: Record<string, unknown>,
+    state: FixtureState,
+    signal?: AbortSignal
+  ): Promise<AutomaticCctResult> {
+    const caps = capabilities(light);
+    let latest = state;
+    const needsMinCct = latest.mode !== 'cct' || latest.cct !== caps.cct_min;
+    if (!latest.sleep) {
+      // Park at the minimum CCT before switching off, never raising the output: a protected
+      // fixture skips the thermal and cooling checks on this path. Power-off is attempted
+      // even if that write fails, and the write's error is reported afterwards.
+      let cctError: unknown;
+      if (needsMinCct) {
+        const current = latest.intensity / 10;
+        const brightness = typeof body.brightness === 'number' ? Math.min(current, body.brightness) : current;
+        try {
+          latest = await this.apply(
+            this.prepare(light, 'cct', { ...body, kelvin: caps.cct_min, brightness }, latest),
+            signal
+          );
+        } catch (error) {
+          cctError = error;
+        }
+      }
+      latest = await this.apply(this.prepare(light, 'off', {}, latest), signal);
+      if (cctError !== undefined) {
+        this.setAutomaticOff(light.key, true);
+        throw cctError instanceof Error ? cctError : new Error(String(cctError));
+      }
+    } else if (needsMinCct && (latest.intensity === 0 || body.brightness === 0)) {
+      latest = await this.apply(
+        this.prepare(light, 'cct', { ...body, kelvin: caps.cct_min, brightness: 0 }, latest),
+        signal
+      );
+      latest = await this.apply(this.prepare(light, 'off', {}, latest), signal);
+    }
+    this.setAutomaticOff(light.key, true);
+    return { skipped: false as const, strategy: 'off' as const, state: { ...latest, sleep: true } };
+  }
+
+  private planAutomaticTarget(
+    light: MeshLight,
+    kelvin: number,
+    body: Record<string, unknown>,
+    state: FixtureState
+  ): { strategy: 'cct' | 'hsi'; expected: Partial<FixtureState>; prepared: Prepared } {
+    const caps = capabilities(light);
+    const strategy =
+      caps.hsi_support && (kelvin < caps.cct_min || kelvin > caps.cct_max) ? ('hsi' as const) : ('cct' as const);
+    const targetIntensity =
+      body.brightness === undefined
+        ? state.intensity
+        : Math.round(numberInRange(body.brightness, 'brightness', 0, 100)) * 10;
+    const expected: Partial<FixtureState> = { sleep: false, intensity: targetIntensity };
+    let hsiTarget: { hue: number; saturation: number } | undefined;
+    if (strategy === 'hsi') {
+      hsiTarget = kelvinToHSI(kelvin, light.model);
+      expected.mode = 'hsi';
+      expected.hue = Math.round(numberInRange(hsiTarget.hue, 'hue', 0, 360)) % 360;
+      expected.sat = Math.round(numberInRange(hsiTarget.saturation, 'saturation', 0, 100));
+    } else {
+      expected.mode = 'cct';
+      expected.cct =
+        Math.round(numberInRange(Math.min(kelvin, caps.cct_max), 'CCT', caps.cct_min, caps.cct_max) / 100) * 100;
+      if (caps.gm_support) {
+        expected.gm = Math.round(numberInRange(body.gm ?? state.gm ?? 0, 'G/M', -100, 100) / 10) * 10;
+      }
+    }
+    const prepared =
+      strategy === 'hsi'
+        ? this.preparePacket(light, 'hsi', { ...hsiTarget, brightness: body.brightness }, state)
+        : this.preparePacket(light, 'cct', { ...body, kelvin: Math.min(kelvin, caps.cct_max) }, state);
+    return { strategy, expected, prepared };
+  }
+
+  async automaticCct(key: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<AutomaticCctResult> {
     const light = this.light(key);
     const kelvin = numberInRange(body.kelvin, 'simulated CCT', SIMULATED_CCT_MIN, SIMULATED_CCT_MAX);
     if (body.brightness !== undefined) numberInRange(body.brightness, 'brightness', 0, 100);
@@ -478,78 +582,263 @@ export class VerifiedController {
       if (state.sleep && !wasAutomaticOff) return { skipped: true as const, reason: 'light-off' };
       const caps = capabilities(light);
       if (kelvin < caps.cct_min && !caps.hsi_support) {
-        let latest = state;
-        const needsMinCct = latest.mode !== 'cct' || latest.cct !== caps.cct_min;
-        if (!latest.sleep) {
-          // Park at the minimum CCT before switching off, never raising the output: a protected
-          // fixture skips the thermal and cooling checks on this path. Power-off is attempted
-          // even if that write fails, and the write's error is reported afterwards.
-          let cctError: unknown;
-          if (needsMinCct) {
-            const current = latest.intensity / 10;
-            const brightness = typeof body.brightness === 'number' ? Math.min(current, body.brightness) : current;
-            try {
-              latest = await this.apply(
-                this.prepare(light, 'cct', { ...body, kelvin: caps.cct_min, brightness }, latest),
-                signal
-              );
-            } catch (error) {
-              cctError = error;
-            }
-          }
-          latest = await this.apply(this.prepare(light, 'off', {}, latest), signal);
-          if (cctError !== undefined) {
-            this.setAutomaticOff(key, true);
-            throw cctError instanceof Error ? cctError : new Error(String(cctError));
-          }
-        } else if (needsMinCct && (latest.intensity === 0 || body.brightness === 0)) {
-          latest = await this.apply(
-            this.prepare(light, 'cct', { ...body, kelvin: caps.cct_min, brightness: 0 }, latest),
-            signal
-          );
-          latest = await this.apply(this.prepare(light, 'off', {}, latest), signal);
-        }
-        this.setAutomaticOff(key, true);
-        return { skipped: false as const, strategy: 'off' as const, state: { ...latest, sleep: true } };
+        return this.applyAutomaticWhiteOff(light, body, state, signal);
       }
       const fan = await this.readFanWithReconnect(light.address, signal);
       if (fan.highTemperature) return { skipped: true as const, reason: 'thermal-protection' };
       if (fan.mode === FAN_MODES.off || (fan.mode === FAN_MODES.manual && fan.speed === 0))
         return { skipped: true as const, reason: 'stopped-cooling' };
-      const strategy =
-        caps.hsi_support && (kelvin < caps.cct_min || kelvin > caps.cct_max) ? ('hsi' as const) : ('cct' as const);
-      const targetIntensity =
-        body.brightness === undefined
-          ? state.intensity
-          : Math.round(numberInRange(body.brightness, 'brightness', 0, 100)) * 10;
-      const expected: Partial<FixtureState> = { sleep: false, intensity: targetIntensity };
-      let hsiTarget: { hue: number; saturation: number } | undefined;
-      if (strategy === 'hsi') {
-        hsiTarget = kelvinToHSI(kelvin, light.model);
-        expected.mode = 'hsi';
-        expected.hue = Math.round(numberInRange(hsiTarget.hue, 'hue', 0, 360)) % 360;
-        expected.sat = Math.round(numberInRange(hsiTarget.saturation, 'saturation', 0, 100));
-      } else {
-        expected.mode = 'cct';
-        expected.cct =
-          Math.round(numberInRange(Math.min(kelvin, caps.cct_max), 'CCT', caps.cct_min, caps.cct_max) / 100) * 100;
-        if (caps.gm_support) {
-          expected.gm = Math.round(numberInRange(body.gm ?? state.gm ?? 0, 'G/M', -100, 100) / 10) * 10;
-        }
-      }
+      const { strategy, expected, prepared } = this.planAutomaticTarget(light, kelvin, body, state);
       if (this.matches(state, expected)) {
         this.rememberSteady(light, state);
         this.setAutomaticOff(key, false);
         return { skipped: false as const, strategy, state };
       }
-      const prepared =
-        strategy === 'hsi'
-          ? this.prepare(light, 'hsi', { ...hsiTarget, brightness: body.brightness }, state)
-          : this.prepare(light, 'cct', { ...body, kelvin: Math.min(kelvin, caps.cct_max) }, state);
+      this.rememberSteady(light, state);
       const applied = await this.apply(prepared, signal);
       this.setAutomaticOff(key, false);
       return { skipped: false as const, strategy, state: applied };
     }, signal);
+  }
+
+  /**
+   * Batched circadian automatic-CCT update: pipelines state+fan pre-reads, commits steady-state
+   * history in a single disk write, burst-sends changing fixtures, shares one 200ms settle sleep,
+   * and pipelines verification readbacks while isolating per-fixture errors.
+   */
+  async automaticCctBatch(
+    targets: Array<{ key: string; body: Record<string, unknown> }>,
+    signal?: AbortSignal
+  ): Promise<Record<string, AutomaticCctBatchOutcome>> {
+    if (!targets.length) return {};
+    const outcomes: Record<string, AutomaticCctBatchOutcome> = {};
+    const active: Array<{ light: MeshLight; kelvin: number; body: Record<string, unknown> }> = [];
+    for (const item of targets) {
+      try {
+        const light = this.light(item.key);
+        const kelvin = numberInRange(item.body.kelvin, 'simulated CCT', SIMULATED_CCT_MIN, SIMULATED_CCT_MAX);
+        if (item.body.brightness !== undefined) numberInRange(item.body.brightness, 'brightness', 0, 100);
+        if (this.isDisconnected(light.key)) {
+          outcomes[item.key] = { ok: true, result: { skipped: true, reason: 'disconnected' } };
+          continue;
+        }
+        active.push({ light, kelvin, body: item.body });
+      } catch (error) {
+        outcomes[item.key] = { ok: false, error: error instanceof Error ? error : new Error(String(error)) };
+      }
+    }
+    if (!active.length) return outcomes;
+
+    await this.serialize(async () => {
+      const toProbe: typeof active = [];
+      for (const item of active) {
+        if (this.overrideStatus([item.light.key])[item.light.key] > 0) {
+          outcomes[item.light.key] = { ok: true, result: { skipped: true, reason: 'manual-override' } };
+        } else {
+          toProbe.push(item);
+        }
+      }
+      if (!toProbe.length) return;
+      signal?.throwIfAborted();
+      try {
+        await this.ensureLinkReady();
+      } catch (error) {
+        const err = error instanceof Error ? error : new Error(String(error));
+        outcomes[toProbe[0].light.key] = { ok: false, error: err };
+        for (let i = 1; i < toProbe.length; i++) {
+          outcomes[toProbe[i].light.key] = { ok: true, result: { skipped: true, reason: 'ble-unavailable' } };
+        }
+        return;
+      }
+
+      const readFan = this.link.readFan?.bind(this.link);
+      type PreReadResult =
+        | { ok: true; state: FixtureState; fan?: FanState; fanError?: unknown }
+        | { ok: false; error: Error };
+      const preReads = await mapBounded(
+        toProbe,
+        MESH_PIPELINE_WIDTH,
+        async ({ light, kelvin }): Promise<PreReadResult> => {
+          const caps = capabilities(light);
+          const needsWhiteOff = kelvin < caps.cct_min && !caps.hsi_support;
+          const statePromise = this.readWithReconnect(light.address, signal);
+          const fanPromise =
+            !needsWhiteOff && readFan
+              ? readFan(light.address).then(
+                  (raw) => ({ ok: true as const, fan: describeFan(FanStateSchema.parse(raw)) }),
+                  (error: unknown) => ({ ok: false as const, error })
+                )
+              : Promise.resolve(undefined);
+          try {
+            const [state, fanOutcome] = await Promise.all([statePromise, fanPromise]);
+            if (fanOutcome && !fanOutcome.ok) {
+              return { ok: true, state, fanError: fanOutcome.error };
+            }
+            return { ok: true, state, fan: fanOutcome?.fan };
+          } catch (error) {
+            if (signal?.aborted) throw error;
+            return { ok: false, error: error instanceof Error ? error : new Error(String(error)) };
+          }
+        },
+        signal
+      );
+
+      const steadyBatch: Record<string, FixtureState> = {};
+      const clearAutoOff: Record<string, boolean> = {};
+      const toApply: Array<{ light: MeshLight; strategy: 'cct' | 'hsi'; prepared: Prepared }> = [];
+      const whiteOffItems: Array<{ light: MeshLight; body: Record<string, unknown>; state: FixtureState }> = [];
+
+      for (let i = 0; i < toProbe.length; i++) {
+        const { light, kelvin, body } = toProbe[i];
+        const pre = preReads[i];
+        if (!pre.ok) {
+          outcomes[light.key] = { ok: false, error: pre.error };
+          continue;
+        }
+        const state = pre.state;
+        const wasAutomaticOff = this.isAutomaticOff(light.key);
+        if (state.sleep && !wasAutomaticOff) {
+          outcomes[light.key] = { ok: true, result: { skipped: true, reason: 'light-off' } };
+          continue;
+        }
+        const caps = capabilities(light);
+        if (kelvin < caps.cct_min && !caps.hsi_support) {
+          whiteOffItems.push({ light, body, state });
+          continue;
+        }
+        let fan = pre.fan;
+        if (!fan) {
+          try {
+            fan = await this.readFanWithReconnect(light.address, signal);
+          } catch (error) {
+            if (signal?.aborted) throw error;
+            outcomes[light.key] = { ok: false, error: error instanceof Error ? error : new Error(String(error)) };
+            continue;
+          }
+        }
+        if (fan.highTemperature) {
+          outcomes[light.key] = { ok: true, result: { skipped: true, reason: 'thermal-protection' } };
+          continue;
+        }
+        if (fan.mode === FAN_MODES.off || (fan.mode === FAN_MODES.manual && fan.speed === 0)) {
+          outcomes[light.key] = { ok: true, result: { skipped: true, reason: 'stopped-cooling' } };
+          continue;
+        }
+        let planned: ReturnType<VerifiedController['planAutomaticTarget']>;
+        try {
+          planned = this.planAutomaticTarget(light, kelvin, body, state);
+        } catch (error) {
+          outcomes[light.key] = { ok: false, error: error instanceof Error ? error : new Error(String(error)) };
+          continue;
+        }
+        const { strategy, expected, prepared } = planned;
+        if (state.mode !== 'effect') steadyBatch[light.key] = state;
+        if (this.matches(state, expected)) {
+          if (wasAutomaticOff) clearAutoOff[light.key] = false;
+          outcomes[light.key] = { ok: true, result: { skipped: false, strategy, state } };
+          continue;
+        }
+        toApply.push({ light, strategy, prepared });
+      }
+
+      // Single batched runtime commit for steady states + already-matching automaticOff clears.
+      if (Object.keys(steadyBatch).length || Object.keys(clearAutoOff).length) {
+        if (this.history?.updateRuntime) {
+          this.history.updateRuntime({
+            ...(Object.keys(steadyBatch).length ? { steady: steadyBatch } : {}),
+            ...(Object.keys(clearAutoOff).length ? { automaticOff: clearAutoOff } : {}),
+          });
+        } else {
+          this.persistSteadyBatch(steadyBatch);
+          for (const key of Object.keys(clearAutoOff)) this.history?.setAutomaticOff?.(key, false);
+        }
+        for (const [key, state] of Object.entries(steadyBatch)) this.steadyStates.set(key, state);
+        for (const key of Object.keys(clearAutoOff)) this.automaticOff.delete(key);
+      }
+
+      if (toApply.length) {
+        const sent = new Set<string>();
+        try {
+          await this.ensureLinkReady();
+          for (const item of toApply) {
+            signal?.throwIfAborted();
+            await this.link.send(item.light.address, item.prepared.payload);
+            sent.add(item.light.key);
+          }
+        } catch (error) {
+          if (signal?.aborted) throw error;
+        }
+        if (sent.size > 0) await this.wait(200, signal);
+
+        const verifyPass = await mapBounded(
+          toApply,
+          MESH_PIPELINE_WIDTH,
+          async (item) => {
+            if (!sent.has(item.light.key) || !this.link.ready) return { verified: false as const };
+            try {
+              const observed = await this.link.readState(item.light.address);
+              if (this.matches(observed, item.prepared.expected)) {
+                this.heard(item.light.address);
+                return { verified: true as const, state: observed };
+              }
+              return { verified: false as const };
+            } catch (error) {
+              if (signal?.aborted) throw error;
+              return { verified: false as const };
+            }
+          },
+          signal
+        );
+
+        const postClearAutoOff: Record<string, boolean> = {};
+        for (let i = 0; i < toApply.length; i++) {
+          const item = toApply[i];
+          const verified = verifyPass[i];
+          if (verified.verified) {
+            if (this.isAutomaticOff(item.light.key)) postClearAutoOff[item.light.key] = false;
+            outcomes[item.light.key] = {
+              ok: true,
+              result: { skipped: false, strategy: item.strategy, state: verified.state },
+            };
+          } else {
+            try {
+              const applied = await this.apply(item.prepared, signal);
+              if (this.isAutomaticOff(item.light.key)) postClearAutoOff[item.light.key] = false;
+              outcomes[item.light.key] = {
+                ok: true,
+                result: { skipped: false, strategy: item.strategy, state: applied },
+              };
+            } catch (error) {
+              if (signal?.aborted) throw error;
+              outcomes[item.light.key] = {
+                ok: false,
+                error: error instanceof Error ? error : new Error(String(error)),
+              };
+            }
+          }
+        }
+        if (Object.keys(postClearAutoOff).length) {
+          if (this.history?.updateRuntime) {
+            this.history.updateRuntime({ automaticOff: postClearAutoOff });
+          } else {
+            for (const key of Object.keys(postClearAutoOff)) this.history?.setAutomaticOff?.(key, false);
+          }
+          for (const key of Object.keys(postClearAutoOff)) this.automaticOff.delete(key);
+        }
+      }
+
+      for (const item of whiteOffItems) {
+        try {
+          const result = await this.applyAutomaticWhiteOff(item.light, item.body, item.state, signal);
+          outcomes[item.light.key] = { ok: true, result };
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          outcomes[item.light.key] = { ok: false, error: error instanceof Error ? error : new Error(String(error)) };
+        }
+      }
+    }, signal);
+
+    return outcomes;
   }
   async productInfo(key: string): Promise<ProductInfo> {
     const light = this.light(key);
@@ -638,6 +927,19 @@ export class VerifiedController {
     }, signal);
   }
 
+  private needsPreRead(light: MeshLight, action: string, body: Record<string, unknown>): boolean {
+    if (action === 'on' || action === 'off' || action === 'brightness') return false;
+    if (action === 'hsi' || action === 'color') return body.brightness === undefined;
+    const caps = capabilities(light);
+    if (action === 'cct') return body.brightness === undefined || (caps.gm_support && body.gm === undefined);
+    if (action === 'simulated-cct') {
+      if (body.brightness === undefined) return true;
+      const kelvin = Number(body.kelvin);
+      return caps.gm_support && body.gm === undefined && kelvin >= caps.cct_min && kelvin <= caps.cct_max;
+    }
+    return true;
+  }
+
   async batch(
     keys: string[],
     action: string,
@@ -659,50 +961,132 @@ export class VerifiedController {
     if (broadcast && lights.length !== this.connectedLightKeys().length)
       throw new Error('Broadcast addresses the whole mesh, not a subset group');
     return this.serialize(async () => {
-      const prepared: Prepared[] = [];
-      const steadyBatch: Record<string, FixtureState> = {};
+      const dummyPrevious: FixtureState = { sleep: false, intensity: 0, mode: 'cct', observedAt: '' };
+      const preReadLights: MeshLight[] = [];
+      const skippedKeys = new Set<string>();
       for (const light of lights) {
-        const previous = await this.readWithReconnect(light.address, signal);
-        if (previous.mode !== 'effect') steadyBatch[light.key] = previous;
-        prepared.push(this.preparePacket(light, action, body, previous));
+        if (this.needsPreRead(light, action, body)) preReadLights.push(light);
+        else skippedKeys.add(light.key);
       }
+      const previousByKey = new Map<string, FixtureState>();
+      const steadyBatch: Record<string, FixtureState> = {};
+      if (preReadLights.length) {
+        await this.ensureLinkReady();
+        const preStates = await mapBounded(
+          preReadLights,
+          MESH_PIPELINE_WIDTH,
+          (light) => this.readWithReconnect(light.address, signal),
+          signal
+        );
+        for (let i = 0; i < preReadLights.length; i++) {
+          const light = preReadLights[i];
+          const previous = preStates[i];
+          previousByKey.set(light.key, previous);
+          if (previous.mode !== 'effect') steadyBatch[light.key] = previous;
+        }
+      }
+      const prepared: Prepared[] = lights.map((light) =>
+        this.preparePacket(light, action, body, previousByKey.get(light.key) ?? dummyPrevious)
+      );
       if (broadcast && !prepared.every((item) => item.payload.equals(prepared[0].payload))) {
         throw new Error(
           'Broadcast needs identical applied settings; specify brightness and compatible parameters explicitly'
         );
       }
       signal?.throwIfAborted();
-      this.hold(keys, this.defaultManualOverrideMinutes, false, true, steadyBatch);
       const native = groupAddress !== undefined && prepared.every((item) => item.payload.equals(prepared[0].payload));
       if (
         groupAddress !== undefined &&
         (!Number.isInteger(groupAddress) || groupAddress < 0xc000 || groupAddress > 0xfeff)
       )
         throw new Error('Invalid native group address');
-      try {
-        if (broadcast) await this.link.send(0xffff, prepared[0].payload);
-        else if (native) await this.link.send(groupAddress, prepared[0].payload);
-        else
-          for (const item of prepared) {
-            signal?.throwIfAborted();
-            await this.link.send(item.light.address, item.payload);
-          }
-      } catch (error) {
-        throw new Error(`Batch delivery interrupted; some lights may have changed: ${(error as Error).message}`, {
-          cause: error,
-        });
+
+      await this.ensureLinkReady();
+      signal?.throwIfAborted();
+
+      const deferHold = skippedKeys.size > 0;
+      if (!deferHold) {
+        this.hold(keys, this.defaultManualOverrideMinutes, false, true, steadyBatch);
       }
-      await this.wait(200, signal);
+
       const states: Record<string, FixtureState> = {};
       const failures: string[] = [];
-      for (const item of prepared) {
+      let attemptedSend = false;
+      let failed = false;
+      try {
         try {
-          const observed = await this.readWithReconnect(item.light.address, signal);
-          if (action === 'effect-trigger' && !this.matches(observed, item.expected))
-            throw new Error('Trigger settings mismatch; event not retried');
-          states[item.light.key] = this.matches(observed, item.expected) ? observed : await this.apply(item, signal);
+          if (broadcast) {
+            attemptedSend = true;
+            await this.link.send(0xffff, prepared[0].payload);
+          } else if (native) {
+            attemptedSend = true;
+            await this.link.send(groupAddress, prepared[0].payload);
+          } else {
+            for (const item of prepared) {
+              signal?.throwIfAborted();
+              attemptedSend = true;
+              await this.link.send(item.light.address, item.payload);
+            }
+          }
         } catch (error) {
-          failures.push(`${item.light.name}: ${(error as Error).message}`);
+          throw new Error(`Batch delivery interrupted; some lights may have changed: ${(error as Error).message}`, {
+            cause: error,
+          });
+        }
+        await this.wait(200, signal);
+        const fastReadbacks = await mapBounded(
+          prepared,
+          MESH_PIPELINE_WIDTH,
+          async (item) => {
+            if (!this.link.ready) return { ok: false as const };
+            try {
+              const observed = await this.link.readState(item.light.address);
+              this.heard(item.light.address);
+              return { ok: true as const, observed };
+            } catch (error) {
+              if (signal?.aborted) throw error;
+              return { ok: false as const };
+            }
+          },
+          signal
+        );
+        for (let i = 0; i < prepared.length; i++) {
+          const item = prepared[i];
+          const fast = fastReadbacks[i];
+          try {
+            let finalState: FixtureState;
+            if (fast.ok && this.matches(fast.observed, item.expected)) {
+              finalState = fast.observed;
+            } else if (action === 'effect-trigger') {
+              const observed = fast.ok ? fast.observed : await this.readWithReconnect(item.light.address, signal);
+              if (!this.matches(observed, item.expected))
+                throw new Error('Trigger settings mismatch; event not retried');
+              finalState = observed;
+            } else {
+              finalState = await this.apply(item, signal);
+            }
+            states[item.light.key] = finalState;
+            if (skippedKeys.has(item.light.key) && finalState.mode !== 'effect') {
+              steadyBatch[item.light.key] = finalState;
+            }
+          } catch (error) {
+            failures.push(`${item.light.name}: ${(error as Error).message}`);
+          }
+        }
+      } catch (error) {
+        failed = true;
+        throw error;
+      } finally {
+        if (deferHold && attemptedSend) {
+          if (failed) {
+            try {
+              this.hold(keys, this.defaultManualOverrideMinutes, false, true, steadyBatch);
+            } catch {
+              // Never mask a thrown BLE batch error with a secondary hold persistence error.
+            }
+          } else {
+            this.hold(keys, this.defaultManualOverrideMinutes, false, true, steadyBatch);
+          }
         }
       }
       if (failures.length)
@@ -726,18 +1110,31 @@ export class VerifiedController {
       throw new Error('Snapshot requires unique, nonempty targets');
     const lights = this.connectedLights(keys);
     return this.serialize(async () => {
+      await this.ensureLinkReady();
+      const ordered = this.byReach(lights);
+      const entries = await mapBounded(
+        ordered,
+        MESH_PIPELINE_WIDTH,
+        async (light) => {
+          const [state, fan] = includeFans
+            ? await Promise.all([
+                this.readWithReconnect(light.address, signal),
+                this.readFanWithReconnect(light.address, signal),
+              ])
+            : [await this.readWithReconnect(light.address, signal), undefined];
+          if (!capabilities(light).gm_support) state.gm = undefined;
+          if (fan) {
+            const mode = parseFanMode(fan.mode);
+            if (mode === 'manual')
+              throw new Error(`${light.name}: cannot infer a manual fan setpoint from current RPM`);
+            state.fan = { mode };
+          }
+          return [light.key, state] as const;
+        },
+        signal
+      );
       const result: Record<string, FixtureState> = {};
-      for (const light of this.byReach(lights)) {
-        const state = await this.readWithReconnect(light.address, signal);
-        if (!capabilities(light).gm_support) state.gm = undefined;
-        if (includeFans) {
-          const fan = await this.readFanWithReconnect(light.address, signal);
-          const mode = parseFanMode(fan.mode);
-          if (mode === 'manual') throw new Error(`${light.name}: cannot infer a manual fan setpoint from current RPM`);
-          state.fan = { mode };
-        }
-        result[light.key] = state;
-      }
+      for (const [key, state] of entries) result[key] = state;
       return inOrder(lights, result);
     }, signal);
   }
@@ -807,12 +1204,22 @@ export class VerifiedController {
       return { light, action, body, state };
     });
     const result: Record<string, FixtureState> = {};
-    for (const { light, state } of actions) {
-      if (!state.fan) continue;
-      const fan = await this.readFanWithReconnect(light.address, signal);
-      if (fan.highTemperature) throw new FanThermalError(light);
-      if (!fan.supported[state.fan.mode])
-        throw new Error(`${light.name} does not advertise ${state.fan.mode} fan mode`);
+    const fanChecks = actions.filter((item) => item.state.fan);
+    if (fanChecks.length) {
+      await this.ensureLinkReady();
+      const observedFans = await mapBounded(
+        fanChecks,
+        MESH_PIPELINE_WIDTH,
+        ({ light }) => this.readFanWithReconnect(light.address, signal),
+        signal
+      );
+      for (let i = 0; i < fanChecks.length; i++) {
+        const { light, state } = fanChecks[i];
+        const fan = observedFans[i];
+        if (fan.highTemperature) throw new FanThermalError(light);
+        if (state.fan && !fan.supported[state.fan.mode])
+          throw new Error(`${light.name} does not advertise ${state.fan.mode} fan mode`);
+      }
     }
     this.hold(entries.map(([key]) => key));
     for (const { light, state } of actions) {
@@ -822,12 +1229,23 @@ export class VerifiedController {
     const phase1: Prepared[] = [];
     const steadyBatch: Record<string, FixtureState> = {};
     try {
-      for (const { light, action, body, state } of actions) {
-        const before = await this.readWithReconnect(light.address, signal);
-        if (before.mode !== 'effect') {
-          this.steadyStates.set(light.key, before);
-          steadyBatch[light.key] = before;
-        }
+      await this.ensureLinkReady();
+      const befores = await mapBounded(
+        actions,
+        MESH_PIPELINE_WIDTH,
+        async ({ light }) => {
+          const before = await this.readWithReconnect(light.address, signal);
+          if (before.mode !== 'effect') {
+            this.steadyStates.set(light.key, before);
+            steadyBatch[light.key] = before;
+          }
+          return before;
+        },
+        signal
+      );
+      for (let i = 0; i < actions.length; i++) {
+        const { light, action, body, state } = actions[i];
+        const before = befores[i];
         phase1.push(this.preparePacket(light, action, state.sleep ? { ...body, brightness: 0 } : body, before));
       }
     } finally {
@@ -890,17 +1308,32 @@ export class VerifiedController {
       if (signal?.aborted) throw error;
     }
     if (sentKeys.size > 0) await this.wait(200, signal);
-    const states: Record<string, FixtureState> = {};
-    for (const item of items) {
-      signal?.throwIfAborted();
-      if (sentKeys.has(item.light.key)) {
+    const fastVerify = await mapBounded(
+      items,
+      MESH_PIPELINE_WIDTH,
+      async (item) => {
+        if (!sentKeys.has(item.light.key) || !this.link.ready) return { ok: false as const };
         try {
-          const observed = await this.readWithReconnect(item.light.address, signal);
-          states[item.light.key] = this.matches(observed, item.expected) ? observed : await this.apply(item, signal);
+          const observed = await this.link.readState(item.light.address);
+          if (this.matches(observed, item.expected)) {
+            this.heard(item.light.address);
+            return { ok: true as const, state: observed };
+          }
+          return { ok: false as const };
         } catch (error) {
           if (signal?.aborted) throw error;
-          states[item.light.key] = await this.apply(item, signal);
+          return { ok: false as const };
         }
+      },
+      signal
+    );
+    const states: Record<string, FixtureState> = {};
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      signal?.throwIfAborted();
+      const verified = fastVerify[i];
+      if (verified.ok) {
+        states[item.light.key] = verified.state;
       } else {
         states[item.light.key] = await this.apply(item, signal);
       }
@@ -914,12 +1347,18 @@ export class VerifiedController {
     if (!keys.length || new Set(keys).size !== keys.length) throw new Error('Fade requires unique, nonempty targets');
     const lights = this.connectedLights(keys);
     return this.serialize(async () => {
-      const starts = [];
-      for (const light of lights) {
-        const state = await this.readWithReconnect(light.address, signal);
+      await this.ensureLinkReady();
+      const readStates = await mapBounded(
+        lights,
+        MESH_PIPELINE_WIDTH,
+        (light) => this.readWithReconnect(light.address, signal),
+        signal
+      );
+      const starts = lights.map((light, index) => {
+        const state = readStates[index];
         if (state.mode === 'effect') throw new Error('Stop native effects before starting a brightness fade');
-        starts.push({ light, state });
-      }
+        return { light, state };
+      });
       const steps = Math.ceil(duration / 500);
       this.hold(keys);
       const start = Date.now();
@@ -933,12 +1372,32 @@ export class VerifiedController {
             await this.link.send(light.address, brightnessPacket(intensity));
           }
         }
-        for (const { light, state } of starts) {
-          const expected = { intensity: target, sleep: state.sleep };
-          const observed = await this.readWithReconnect(light.address, signal);
-          states[light.key] = this.matches(observed, expected)
-            ? observed
-            : await this.apply({ light, payload: brightnessPacket(target), expected }, signal);
+        const fastVerify = await mapBounded(
+          starts,
+          MESH_PIPELINE_WIDTH,
+          async ({ light, state }) => {
+            const expected = { intensity: target, sleep: state.sleep };
+            if (!this.link.ready) return { ok: false as const, expected };
+            try {
+              const observed = await this.link.readState(light.address);
+              if (this.matches(observed, expected)) {
+                this.heard(light.address);
+                return { ok: true as const, observed, expected };
+              }
+              return { ok: false as const, expected };
+            } catch (error) {
+              if (signal?.aborted) throw error;
+              return { ok: false as const, expected };
+            }
+          },
+          signal
+        );
+        for (let i = 0; i < starts.length; i++) {
+          const { light } = starts[i];
+          const v = fastVerify[i];
+          states[light.key] = v.ok
+            ? v.observed
+            : await this.apply({ light, payload: brightnessPacket(target), expected: v.expected }, signal);
         }
       } catch (error) {
         throw new Error(`Fade interrupted; lights may be at intermediate brightness: ${(error as Error).message}`, {
@@ -961,10 +1420,18 @@ export class VerifiedController {
     const lights = this.connectedLights(keys);
     for (const light of lights) validateAction(light, action, body);
     return this.serialize(async () => {
+      await this.ensureLinkReady();
+      const readStates = await mapBounded(
+        lights,
+        MESH_PIPELINE_WIDTH,
+        (light) => this.readWithReconnect(light.address, signal),
+        signal
+      );
       const starts: Record<string, FixtureState> = {};
       const targets: Record<string, FixtureState> = {};
-      for (const light of lights) {
-        const state = await this.readWithReconnect(light.address, signal);
+      for (let i = 0; i < lights.length; i++) {
+        const light = lights[i];
+        const state = readStates[i];
         starts[light.key] = state;
         targets[light.key] = {
           ...state,
@@ -985,8 +1452,15 @@ export class VerifiedController {
     const lights = this.connectedLights(Object.keys(targets));
     if (!lights.length) throw new Error('Scene transition requires targets');
     return this.serialize(async () => {
+      await this.ensureLinkReady();
+      const readStates = await mapBounded(
+        lights,
+        MESH_PIPELINE_WIDTH,
+        (light) => this.readWithReconnect(light.address, signal),
+        signal
+      );
       const starts: Record<string, FixtureState> = {};
-      for (const light of lights) starts[light.key] = await this.readWithReconnect(light.address, signal);
+      for (let i = 0; i < lights.length; i++) starts[lights[i].key] = readStates[i];
       return this.transitionNow(starts, targets, seconds, signal);
     }, signal);
   }
@@ -1019,14 +1493,28 @@ export class VerifiedController {
         throw new Error('Cross-mode transitions require at least one second');
       if (!capabilities(light).gm_support && to.gm !== undefined && to.gm !== 0)
         throw new Error('Target fixture does not support G/M');
-      const fan = await this.readFanWithReconnect(light.address, signal);
-      if (fan.highTemperature) throw new FanThermalError(light);
       if (to.fan) {
         FanSettingSchema.parse(to.fan);
-        if (!fan.supported[to.fan.mode]) throw new Error(`${light.name} does not advertise ${to.fan.mode} fan mode`);
+        validateFanRpm(to.fan.mode, to.fan.rpm);
         if ((to.fan.mode === 'off' || (to.fan.mode === 'manual' && to.fan.rpm === 0)) && !to.sleep && to.intensity > 0)
           throw new Error('Stopped fan cannot accompany an emitting scene');
       }
+    }
+    await this.ensureLinkReady();
+    const observedFans = await mapBounded(
+      lights,
+      MESH_PIPELINE_WIDTH,
+      (light) => this.readFanWithReconnect(light.address, signal),
+      signal
+    );
+    for (let i = 0; i < lights.length; i++) {
+      const light = lights[i];
+      const from = starts[light.key],
+        to = targets[light.key];
+      const fan = observedFans[i];
+      if (fan.highTemperature) throw new FanThermalError(light);
+      if (to.fan && !fan.supported[to.fan.mode])
+        throw new Error(`${light.name} does not advertise ${to.fan.mode} fan mode`);
       if (
         (fan.mode === FAN_MODES.off || (fan.mode === FAN_MODES.manual && fan.speed === 0)) &&
         ((!from.sleep && from.intensity > 0) || (!to.sleep && to.intensity > 0)) &&
@@ -1055,21 +1543,89 @@ export class VerifiedController {
     const steps = Math.ceil(duration / 500),
       start = Date.now();
     try {
+      const finalPrepared: Prepared[] = lights.map((light) => {
+        const to = targets[light.key];
+        const body = this.steadyBody(light, to);
+        return this.preparePacket(light, to.mode, to.sleep ? { ...body, brightness: 0 } : body, starts[light.key]);
+      });
       for (let step = 1; step <= steps; step++) {
         await this.wait(Math.max(0, start + (duration * step) / steps - Date.now()), signal);
-        for (const light of lights) {
+        for (let i = 0; i < lights.length; i++) {
           signal?.throwIfAborted();
-          const frame = interpolateState(starts[light.key], targets[light.key], step / steps);
-          const payload = this.preparePacket(
-            light,
-            frame.mode,
-            this.steadyBody(light, frame),
-            starts[light.key]
-          ).payload;
+          const light = lights[i];
+          const payload =
+            step === steps
+              ? finalPrepared[i].payload
+              : this.preparePacket(
+                  light,
+                  interpolateState(starts[light.key], targets[light.key], step / steps).mode,
+                  this.steadyBody(light, interpolateState(starts[light.key], targets[light.key], step / steps)),
+                  starts[light.key]
+                ).payload;
           await this.link.send(light.address, payload);
         }
       }
-      return { delivery: 'batched-unicast', states: await this.restoreNow(targets, signal) };
+      // Direct verify tail: final step already sent the target steady frame, so wait once and verify directly.
+      await this.wait(200, signal);
+      const fastVerify = await mapBounded(
+        finalPrepared,
+        MESH_PIPELINE_WIDTH,
+        async (item) => {
+          if (!this.link.ready) return { ok: false as const };
+          try {
+            const observed = await this.link.readState(item.light.address);
+            if (this.matches(observed, item.expected)) {
+              this.heard(item.light.address);
+              return { ok: true as const, state: observed };
+            }
+            return { ok: false as const };
+          } catch (error) {
+            if (signal?.aborted) throw error;
+            return { ok: false as const };
+          }
+        },
+        signal
+      );
+      const result: Record<string, FixtureState> = {};
+      for (let i = 0; i < finalPrepared.length; i++) {
+        const item = finalPrepared[i];
+        const verified = fastVerify[i];
+        result[item.light.key] = verified.ok ? verified.state : await this.apply(item, signal);
+      }
+
+      const powerItems: Prepared[] = [];
+      for (const light of lights) {
+        const to = targets[light.key];
+        if (result[light.key].sleep !== to.sleep) {
+          powerItems.push({
+            light,
+            payload: powerPacket(!to.sleep),
+            expected: { sleep: to.sleep },
+          });
+        }
+      }
+      if (powerItems.length) Object.assign(result, await this.applyBatch(powerItems, signal));
+
+      const sleepBrightnessItems: Prepared[] = [];
+      for (const light of lights) {
+        const to = targets[light.key];
+        if (to.sleep && to.intensity !== 0) {
+          sleepBrightnessItems.push({
+            light,
+            payload: brightnessPacket(to.intensity),
+            expected: { sleep: true, intensity: to.intensity },
+          });
+        }
+      }
+      if (sleepBrightnessItems.length) Object.assign(result, await this.applyBatch(sleepBrightnessItems, signal));
+
+      for (const light of lights) {
+        const fan = targets[light.key].fan;
+        const stoppedFan = fan?.mode === 'off' || (fan?.mode === 'manual' && fan.rpm === 0);
+        if (fan && stoppedFan) await this.applyFan(light, fan.mode, fan.rpm, signal);
+        if (fan) result[light.key].fan = fan;
+      }
+      return { delivery: 'batched-unicast', states: inOrder(lights, result) };
     } catch (error) {
       throw new Error(`Transition interrupted; fixtures may be at intermediate settings: ${(error as Error).message}`, {
         cause: error,
@@ -1090,28 +1646,245 @@ export class VerifiedController {
     if (desired === undefined && rpm !== undefined) throw new Error('RPM requires manual fan mode');
     const speed = desired === undefined ? undefined : validateFanRpm(desired, rpm);
     return this.serialize(async () => {
+      await this.ensureLinkReady();
+      const ordered = desired === undefined ? this.byReach(lights) : lights;
+      const needsStopCheck = desired === 'off' || (desired === 'manual' && speed === 0);
+      const preReads = await mapBounded(
+        ordered,
+        MESH_PIPELINE_WIDTH,
+        async (light) => {
+          const [fan, lighting] = needsStopCheck
+            ? await Promise.all([
+                this.readFanWithReconnect(light.address, signal),
+                this.readWithReconnect(light.address, signal),
+              ])
+            : [await this.readFanWithReconnect(light.address, signal), undefined];
+          return { light, fan, lighting };
+        },
+        signal
+      );
+
       const states: Record<string, FanState> = {};
-      for (const light of desired === undefined ? this.byReach(lights) : lights) {
-        states[light.key] = await this.readFanWithReconnect(light.address, signal);
-        if (desired !== undefined) await this.validateFan(light, desired, states[light.key], speed, signal);
+      for (const { light, fan, lighting } of preReads) {
+        states[light.key] = fan;
+        if (desired !== undefined) {
+          if (fan.highTemperature) throw new FanThermalError(light);
+          if (!fan.supported[desired]) throw new Error(`${light.name} does not advertise ${desired} fan mode`);
+          if (needsStopCheck && lighting && !lighting.sleep && lighting.intensity > 0) {
+            throw new Error(
+              `${light.name}: switch the LEDs off or set brightness to zero before requesting stopped cooling`
+            );
+          }
+        }
       }
       if (desired === undefined) return inOrder(lights, states);
-      const applied: string[] = [];
-      for (const light of lights) {
+
+      const toChange = lights.filter(
+        (light) => desired === 'manual' || !this.fanMatches(states[light.key], desired, speed)
+      );
+      if (!toChange.length) return inOrder(lights, states);
+
+      const packetBytes = fanPacket(desired, speed);
+      const verified = new Set<string>(lights.filter((l) => !toChange.includes(l)).map((l) => l.key));
+      const wrapFanError = (light: MeshLight, error: unknown): never => {
+        if (lights.length === 1) throw error;
+        const done = lights.filter((l) => verified.has(l.key)).map((l) => l.key);
+        throw new Error(
+          `Fan batch stopped at ${light.key}; verified targets: ${done.join(', ') || 'none'}. Some profiles may have changed. ${(error as Error).message}`,
+          { cause: error }
+        );
+      };
+
+      const sent: MeshLight[] = [];
+      let sendFailure: { light: MeshLight; error: unknown; aborted: boolean } | undefined;
+      for (const light of toChange) {
+        if (signal?.aborted) {
+          const reason: unknown = signal.reason;
+          sendFailure = {
+            light: sent[sent.length - 1] ?? light,
+            error: reason instanceof Error ? reason : new Error(String(reason ?? 'Aborted')),
+            aborted: true,
+          };
+          break;
+        }
         try {
-          signal?.throwIfAborted();
-          states[light.key] = await this.applyFan(light, desired, speed, signal);
-          applied.push(light.key);
+          await this.link.send(light.address, packetBytes);
+          sent.push(light);
         } catch (error) {
-          if (lights.length === 1) throw error;
-          throw new Error(
-            `Fan batch stopped at ${light.key}; verified targets: ${applied.join(', ') || 'none'}. Some profiles may have changed. ${(error as Error).message}`,
-            { cause: error }
+          sendFailure = { light, error, aborted: Boolean(signal?.aborted) };
+          break;
+        }
+      }
+
+      if (sendFailure?.aborted) {
+        // Recover every in-flight light that already received a fan write, without touching unsent targets.
+        let firstRecoveredErr: { light: MeshLight; error: unknown } | undefined;
+        for (const light of sent) {
+          try {
+            states[light.key] = await this.recoverFanAfterFailure(light, desired, speed, sendFailure.error, signal);
+            verified.add(light.key);
+          } catch (recoveredError) {
+            if (recoveredError instanceof FanThermalError) wrapFanError(light, recoveredError);
+            firstRecoveredErr ??= { light, error: recoveredError };
+          }
+        }
+        if (firstRecoveredErr) wrapFanError(firstRecoveredErr.light, firstRecoveredErr.error);
+        wrapFanError(sendFailure.light, sendFailure.error);
+      }
+
+      const sentCount = sent.length;
+      let pending = [...sent];
+      let firstFailure: { light: MeshLight; error: unknown } | undefined;
+      for (let attempt = 0; attempt < 5 && pending.length > 0; attempt++) {
+        try {
+          await this.wait(300, signal);
+        } catch (error) {
+          firstFailure = { light: pending[0], error };
+          break;
+        }
+        const readbacks = await mapBounded(
+          pending,
+          MESH_PIPELINE_WIDTH,
+          async (light) => {
+            try {
+              const observed = await this.readFanWithReconnect(light.address, signal);
+              return { ok: true as const, light, observed };
+            } catch (error) {
+              return { ok: false as const, light, error };
+            }
+          },
+          signal
+        );
+        const nextPending: MeshLight[] = [];
+        for (const item of readbacks) {
+          if (!item.ok) {
+            firstFailure ??= { light: item.light, error: item.error };
+            nextPending.push(item.light);
+            continue;
+          }
+          if (item.observed.highTemperature) {
+            wrapFanError(item.light, new FanThermalError(item.light));
+          }
+          if (this.fanMatches(item.observed, desired, speed)) {
+            states[item.light.key] = item.observed;
+            verified.add(item.light.key);
+          } else {
+            nextPending.push(item.light);
+          }
+        }
+        pending = nextPending;
+        if (firstFailure) break;
+      }
+
+      if (sendFailure) {
+        let firstPendingErr: { light: MeshLight; error: unknown } | undefined;
+        for (const light of pending) {
+          const err =
+            firstFailure?.light === light
+              ? firstFailure.error
+              : new Error(`${light.name} fan ${desired === 'manual' ? 'mode/RPM' : 'mode'} did not verify`);
+          try {
+            states[light.key] = await this.recoverFanAfterFailure(light, desired, speed, err, signal);
+            verified.add(light.key);
+          } catch (recoveredError) {
+            if (recoveredError instanceof FanThermalError) wrapFanError(light, recoveredError);
+            firstPendingErr ??= { light, error: recoveredError };
+          }
+        }
+        pending = [];
+        try {
+          states[sendFailure.light.key] = await this.recoverFanAfterFailure(
+            sendFailure.light,
+            desired,
+            speed,
+            sendFailure.error,
+            signal
+          );
+          verified.add(sendFailure.light.key);
+        } catch (recoveredError) {
+          wrapFanError(sendFailure.light, recoveredError);
+        }
+        if (firstPendingErr) {
+          wrapFanError(firstPendingErr.light, firstPendingErr.error);
+        }
+        const unsentKeys = toChange.slice(sentCount + 1).map((l) => l.key);
+        if (unsentKeys.length > 0) {
+          wrapFanError(
+            sendFailure.light,
+            new Error(
+              `${(sendFailure.error as Error).message}; remaining targets were not updated: ${unsentKeys.join(', ')}`,
+              { cause: sendFailure.error }
+            )
           );
         }
       }
-      return states;
+
+      if (pending.length > 0) {
+        const target = firstFailure?.light ?? pending[0];
+        const cause =
+          firstFailure?.error ??
+          new Error(`${target.name} fan ${desired === 'manual' ? 'mode/RPM' : 'mode'} did not verify`);
+        let targetErr: { error: unknown } | undefined;
+        let firstOtherErr: { light: MeshLight; error: unknown } | undefined;
+        for (const light of pending) {
+          const err =
+            light === target
+              ? cause
+              : new Error(`${light.name} fan ${desired === 'manual' ? 'mode/RPM' : 'mode'} did not verify`);
+          try {
+            states[light.key] = await this.recoverFanAfterFailure(light, desired, speed, err, signal);
+            verified.add(light.key);
+          } catch (recoveredError) {
+            if (recoveredError instanceof FanThermalError) wrapFanError(light, recoveredError);
+            if (light === target) targetErr = { error: recoveredError };
+            else firstOtherErr ??= { light, error: recoveredError };
+          }
+        }
+        if (targetErr) wrapFanError(target, targetErr.error);
+        if (firstOtherErr) wrapFanError(firstOtherErr.light, firstOtherErr.error);
+        const unverified = pending.find((light) => !verified.has(light.key));
+        if (unverified) {
+          wrapFanError(
+            unverified,
+            unverified === target
+              ? cause
+              : new Error(`${unverified.name} fan ${desired === 'manual' ? 'mode/RPM' : 'mode'} did not verify`)
+          );
+        }
+      }
+      return inOrder(lights, states);
     }, signal);
+  }
+
+  private async recoverFanAfterFailure(
+    light: MeshLight,
+    desired: FanMode,
+    rpm: number | undefined,
+    error: unknown,
+    signal?: AbortSignal
+  ): Promise<FanState> {
+    if (error instanceof FanThermalError) throw error;
+    let recovery: FanState;
+    try {
+      recovery = await this.readFanWithReconnect(light.address);
+      if (recovery.highTemperature) throw new FanThermalError(light);
+      if (this.fanMatches(recovery, desired, rpm) && !signal?.aborted) return recovery;
+      if (!recovery.supported.smart) throw new Error('Smart recovery is not advertised');
+      if (recovery.mode !== FAN_MODES.smart) {
+        await this.link.send(light.address, fanPacket('smart'));
+        await this.wait(300);
+        recovery = await this.readFanWithReconnect(light.address);
+        if (recovery.highTemperature) throw new FanThermalError(light);
+        if (recovery.mode !== FAN_MODES.smart) throw new Error('Smart cooling readback mismatch');
+      }
+    } catch (failure) {
+      if (failure instanceof FanThermalError) throw failure;
+      throw new AggregateError(
+        [error, failure],
+        `${light.name}: fan change and recovery could not be verified; inspect the fixture`
+      );
+    }
+    throw new Error(`${(error as Error).message}; Smart automatic cooling is confirmed`, { cause: error });
   }
 
   private async validateFan(
@@ -1380,7 +2153,7 @@ export class VerifiedController {
 
   /** Orders fixture keys by reachability: reachable first, cooling-down silent fixtures last. */
   orderKeys(keys: string[]): string[] {
-    const byKey = new Map(this.config.lights.map((light) => [light.key, light]));
+    const byKey = this.lightMap();
     const known: MeshLight[] = [];
     const unknown: string[] = [];
     for (const key of keys) {
@@ -1393,13 +2166,13 @@ export class VerifiedController {
 
   /** Whether a fixture is currently in silent-fixture cooldown after earlier misses. */
   isCooling(key: string): boolean {
-    const light = this.config.lights.find((entry) => entry.key === key);
+    const light = this.lightMap().get(key);
     return light ? this.isCoolingAddress(light.address) : false;
   }
 
   /** Whether a fixture previously went silent and has not answered since. */
   wasSilent(key: string): boolean {
-    const light = this.config.lights.find((entry) => entry.key === key);
+    const light = this.lightMap().get(key);
     return light ? this.silent.has(light.address) : false;
   }
 
@@ -1408,26 +2181,19 @@ export class VerifiedController {
     timeoutMs: number,
     signal: AbortSignal | undefined,
     read: () => Promise<T>,
-    recordMiss = true
+    recordReach = true
   ): Promise<T> {
     signal?.throwIfAborted();
     if (!this.link.ready) {
-      try {
-        await this.link.connect();
-        this.connected();
-      } catch (error) {
-        throw error instanceof BleUnavailableError
-          ? error
-          : new BleUnavailableError((error as Error).message, 0, { cause: error });
-      }
+      await this.ensureLinkReady();
     }
     signal?.throwIfAborted();
     try {
       const value = await deadline(read(), timeoutMs, 'Fixture readback');
-      this.heard(address);
+      if (recordReach) this.heard(address);
       return value;
     } catch (error) {
-      if (recordMiss && !signal?.aborted && !(error instanceof BleUnavailableError) && !isProxyWriteTimeout(error)) {
+      if (recordReach && !signal?.aborted && !(error instanceof BleUnavailableError) && !isProxyWriteTimeout(error)) {
         this.missed(address);
       }
       throw error;
@@ -1435,9 +2201,10 @@ export class VerifiedController {
   }
 
   /**
-   * Best-effort readback for the live dashboard: reads reachable fixtures first, yields the BLE queue
-   * between fixtures so user commands are not blocked, skips silent fixtures that are cooling down once
-   * at least one fixture answered, and succeeds as long as at least one fixture responds.
+   * Best-effort readback for the live dashboard: reads reachable fixtures first in bounded
+   * pipelined chunks (yielding the BLE queue between chunks so user commands preempt promptly),
+   * skips silent fixtures that are cooling down once at least one fixture answered, and succeeds
+   * as long as at least one fixture responds.
    */
   async dashboardSnapshot(
     keys = this.connectedLightKeys(),
@@ -1449,66 +2216,122 @@ export class VerifiedController {
     const lighting: Record<string, FixtureState> = {};
     const fans: Record<string, FanState> = {};
     let lastError: unknown;
-    let reprobedSilent = false;
     const ordered = this.byReach(lights);
     const canReconnectBefore = ordered.some((light) => this.mayReconnectFor(light.address));
+
+    const nonSilent: MeshLight[] = [];
+    const expiredSilent: MeshLight[] = [];
+    const coolingSilent: MeshLight[] = [];
     for (const light of ordered) {
+      if (!this.silent.has(light.address)) nonSilent.push(light);
+      else if (this.isCoolingAddress(light.address)) coolingSilent.push(light);
+      else expiredSilent.push(light);
+    }
+
+    const runChunk = async (chunk: MeshLight[], timeoutMs: number, parallelFan: boolean): Promise<boolean> => {
+      if (!chunk.length) return true;
       signal?.throwIfAborted();
-      const wasSilent = this.silent.has(light.address);
-      if (Object.keys(lighting).length > 0) {
-        if (this.isCoolingAddress(light.address)) continue;
-        if (wasSilent) {
-          if (reprobedSilent) continue;
-          reprobedSilent = true;
-        }
-      }
-      const timeoutMs = Object.keys(lighting).length > 0 && wasSilent ? 1200 : 2500;
       try {
-        const outcome = await this.serialize(async () => {
-          try {
-            const state = await this.probeOnce(light.address, timeoutMs, signal, () =>
-              this.link.readState(light.address)
-            );
-            if (!capabilities(light).gm_support) state.gm = undefined;
-            let fan: FanState | undefined;
-            if (this.link.readFan) {
-              const readFan = this.link.readFan.bind(this.link);
+        const outcomes = await this.serialize(async () => {
+          await this.ensureLinkReady();
+          const readFan = this.link.readFan?.bind(this.link);
+          const results = await Promise.all(
+            chunk.map(async (light) => {
+              const fanPromise =
+                parallelFan && readFan
+                  ? this.probeOnce(
+                      light.address,
+                      timeoutMs,
+                      signal,
+                      async () => describeFan(FanStateSchema.parse(await readFan(light.address))),
+                      false
+                    ).catch(() => undefined)
+                  : undefined;
               try {
-                fan = await this.probeOnce(
+                const state = await this.probeOnce(
                   light.address,
-                  2500,
+                  timeoutMs,
                   signal,
-                  async () => describeFan(FanStateSchema.parse(await readFan(light.address))),
-                  false
+                  () => this.link.readState(light.address),
+                  true
                 );
-              } catch {
-                // Keep lighting telemetry even when fan readback fails.
+                if (!capabilities(light).gm_support) state.gm = undefined;
+                let fan: FanState | undefined;
+                if (fanPromise) {
+                  fan = await fanPromise;
+                } else if (readFan) {
+                  fan = await this.probeOnce(
+                    light.address,
+                    2500,
+                    signal,
+                    async () => describeFan(FanStateSchema.parse(await readFan(light.address))),
+                    false
+                  ).catch(() => undefined);
+                }
+                return { kind: 'ok' as const, light, state, fan };
+              } catch (error) {
+                if (isProxyWriteTimeout(error)) {
+                  return { kind: 'write-timeout' as const, light, error };
+                }
+                if (signal?.aborted || error instanceof BleUnavailableError || !this.link.ready) {
+                  return { kind: 'fatal' as const, light, error };
+                }
+                return { kind: 'miss' as const, light, error };
               }
-            }
-            return { ok: true as const, state, fan };
-          } catch (error) {
-            if (isProxyWriteTimeout(error)) {
-              await this.link.disconnect();
-              throw error;
-            }
-            if (signal?.aborted || error instanceof BleUnavailableError || !this.link.ready) {
-              throw error;
-            }
-            return { ok: false as const, error };
+            })
+          );
+          const writeTimeout = results.find((r) => r.kind === 'write-timeout');
+          if (writeTimeout) {
+            await this.link.disconnect();
+            throw writeTimeout.error;
           }
+          const okCount = results.filter((r) => r.kind === 'ok').length;
+          const fatal = results.find((r) => r.kind === 'fatal');
+          if (fatal && okCount === 0) throw fatal.error;
+          return results;
         }, signal);
-        if (outcome.ok) {
-          lighting[light.key] = outcome.state;
-          if (outcome.fan) fans[light.key] = outcome.fan;
-        } else {
-          lastError = outcome.error;
+        let sawFatal = false;
+        for (const outcome of outcomes) {
+          if (outcome.kind === 'ok') {
+            lighting[outcome.light.key] = outcome.state;
+            if (outcome.fan) fans[outcome.light.key] = outcome.fan;
+          } else {
+            lastError = outcome.error;
+            if (outcome.kind === 'fatal') sawFatal = true;
+          }
         }
+        return !sawFatal;
       } catch (error) {
         lastError = error;
-        if (Object.keys(lighting).length > 0) break;
+        if (Object.keys(lighting).length > 0) return false;
         throw error;
       }
+    };
+
+    let keepGoing = true;
+    for (let i = 0; i < nonSilent.length && keepGoing; i += MESH_PIPELINE_WIDTH) {
+      keepGoing = await runChunk(nonSilent.slice(i, i + MESH_PIPELINE_WIDTH), 2500, true);
     }
+
+    if (keepGoing && expiredSilent.length) {
+      if (Object.keys(lighting).length > 0) {
+        // Re-probe at most one expired-silent fixture once reachable fixtures answered.
+        await runChunk([expiredSilent[0]], 1200, false);
+      } else {
+        for (let i = 0; i < expiredSilent.length && keepGoing; i += MESH_PIPELINE_WIDTH) {
+          keepGoing = await runChunk(expiredSilent.slice(i, i + MESH_PIPELINE_WIDTH), 2500, false);
+          if (Object.keys(lighting).length > 0) break;
+        }
+      }
+    }
+
+    if (keepGoing && Object.keys(lighting).length === 0 && coolingSilent.length) {
+      for (let i = 0; i < coolingSilent.length && keepGoing; i += MESH_PIPELINE_WIDTH) {
+        keepGoing = await runChunk(coolingSilent.slice(i, i + MESH_PIPELINE_WIDTH), 2500, false);
+        if (Object.keys(lighting).length > 0) break;
+      }
+    }
+
     if (Object.keys(lighting).length === 0) {
       const canForceGap = () => this.forcedAt === undefined || performance.now() - this.forcedAt >= FORCED_GAP_MS;
       if (this.link.ready && canReconnectBefore && canForceGap()) {

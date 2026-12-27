@@ -43,6 +43,8 @@ async function bodyOf(request: IncomingMessage, maximum = 4096): Promise<Record<
 const SESSION_COOKIE = 'amaran_session';
 const SSE_KEEPALIVE_MS = 25_000;
 const GZIP_MIN_BYTES = 1024;
+const MAX_SSE_BUFFER_BYTES = 262_144;
+const DASHBOARD_ACTIVITY_WINDOW_MS = 60_000;
 const CSP_HEADER =
   "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
 
@@ -170,19 +172,22 @@ export function createBleServer(
   const notifyReadyListeners = () => {
     for (const listener of [...readyListeners]) listener();
   };
+  let onLinkDisconnected: (() => void) | undefined;
+  const unsubscribeLinkReady = controller.link.subscribeReady?.((ready) => {
+    notifyReadyListeners();
+    if (!ready) onLinkDisconnected?.();
+  });
   const waitForReady = async (waitMs: number, signal?: AbortSignal): Promise<void> => {
     if (waitMs <= 0 || controller.link.ready || signal?.aborted) return;
     await new Promise<void>((resolve) => {
       let settled = false;
       let fallback: ReturnType<typeof setInterval> | undefined;
-      let unsubscribeLink: (() => void) | undefined;
       const finish = () => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
         if (fallback) clearInterval(fallback);
         readyListeners.delete(check);
-        unsubscribeLink?.();
         signal?.removeEventListener('abort', finish);
         resolve();
       };
@@ -191,8 +196,7 @@ export function createBleServer(
       };
       const timer = setTimeout(finish, waitMs);
       readyListeners.add(check);
-      unsubscribeLink = controller.link.subscribeReady?.(check);
-      if (!unsubscribeLink) {
+      if (!unsubscribeLinkReady) {
         // Fallback for mock MeshLink implementations without subscribeReady notifications.
         fallback = setInterval(check, 25);
       }
@@ -201,15 +205,22 @@ export function createBleServer(
     });
   };
   const sseClients = new Set<ServerResponse>();
+  const sseBufferedBytes = (client: ServerResponse) => client.writableLength + (client.socket?.writableLength ?? 0);
+  const evictStalledSse = (client: ServerResponse): boolean => {
+    if (client.destroyed || client.writableEnded || sseBufferedBytes(client) > MAX_SSE_BUFFER_BYTES) {
+      sseClients.delete(client);
+      if (!client.destroyed) client.destroy();
+      return true;
+    }
+    return false;
+  };
   const broadcastEvent = (event: string, data: unknown) => {
     if (!sseClients.size) return;
     const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
     for (const client of [...sseClients]) {
-      if (client.destroyed || client.writableEnded) {
-        sseClients.delete(client);
-        continue;
-      }
+      if (evictStalledSse(client)) continue;
       client.write(frame);
+      evictStalledSse(client);
     }
   };
   const configuredApiKey = options.apiKey?.trim() ? options.apiKey : undefined;
@@ -252,6 +263,13 @@ export function createBleServer(
   };
   let statusRefresh: Promise<ReturnType<DashboardStore['saveStatus']>> | undefined;
   let lastLiveStatusAt = 0;
+  let hasInitialStatus = false;
+  let lastDashboardReadAt = 0;
+  let wakeMonitorNow: ((immediate?: boolean) => void) | undefined;
+  const noteDashboardRead = () => {
+    lastDashboardReadAt = Date.now();
+    wakeMonitorNow?.(false);
+  };
   const DASHBOARD_FRESH_STATUS_MS = 15_000;
   const invalidateLiveStatus = () => {
     lastLiveStatusAt = 0;
@@ -294,6 +312,7 @@ export function createBleServer(
         ),
       });
       lastLiveStatusAt = Date.now();
+      hasInitialStatus = true;
       broadcastEvent('status', saved);
       notifyReadyListeners();
       return saved;
@@ -326,6 +345,7 @@ export function createBleServer(
     const selected = parseFanMode(mode);
     validateFanRpm(selected, rpm);
     if (selected !== 'off' && !(selected === 'manual' && rpm === 0)) return;
+    if (!programs.hasActiveTargets(keys)) return;
     const states = await controller.fans(keys);
     for (const [key, state] of Object.entries(states)) {
       if (!state.supported[selected]) throw new Error(`${key} does not advertise ${selected} fan mode`);
@@ -488,8 +508,14 @@ export function createBleServer(
         const cached = dashboard.getStatus();
         response.write(cached ? `event: status\ndata: ${JSON.stringify(cached)}\n\n` : ': connected\n\n');
         sseClients.add(response);
+        wakeMonitorNow?.(true);
         const keepalive = setInterval(() => {
-          if (!response.destroyed && !response.writableEnded) response.write(': keepalive\n\n');
+          if (evictStalledSse(response)) {
+            clearInterval(keepalive);
+            return;
+          }
+          response.write(': keepalive\n\n');
+          if (evictStalledSse(response)) clearInterval(keepalive);
         }, SSE_KEEPALIVE_MS);
         keepalive.unref();
         response.on('close', () => {
@@ -502,6 +528,7 @@ export function createBleServer(
         request.method === 'GET' &&
         (route === '/dashboard' || (route === '/' && request.headers.accept?.includes('text/html')))
       ) {
+        noteDashboardRead();
         sendStatic('text/html; charset=utf-8', readDashboardAssetEntry('dashboard.html', options.dashboardDir));
         return;
       }
@@ -556,6 +583,7 @@ export function createBleServer(
         }
       }
       if (route === '/dashboard/status-cache' && request.method === 'GET') {
+        noteDashboardRead();
         const cached = dashboard.getStatus();
         if (!cached) throw new Error('No dashboard status has been observed yet');
         reply(200, { ok: true, result: cached });
@@ -586,6 +614,7 @@ export function createBleServer(
         return;
       }
       if (route === '/dashboard/status' && request.method === 'GET') {
+        noteDashboardRead();
         try {
           const result = await deadline(
             refreshStatus(),
@@ -1085,23 +1114,62 @@ export function createBleServer(
   server.headersTimeout = 10_000;
   server.keepAliveTimeout = 65_000;
   let monitoring = false;
+  let monitorInFlight = false;
   let monitorTimer: NodeJS.Timeout | undefined;
+  const shouldPollMonitor = () =>
+    !hasInitialStatus ||
+    !controller.link.ready ||
+    sseClients.size > 0 ||
+    (lastDashboardReadAt > 0 && Date.now() - lastDashboardReadAt <= DASHBOARD_ACTIVITY_WINDOW_MS);
+  const scheduleMonitor = () => {
+    clearTimeout(monitorTimer);
+    monitorTimer = undefined;
+    if (!monitoring || monitorInFlight || !shouldPollMonitor()) return;
+    monitorTimer = setTimeout(
+      () => void monitor(),
+      Math.max(10_000, (controller.link.connectionStatus?.nextRetryAt ?? 0) - Date.now())
+    );
+  };
   const monitor = async () => {
+    if (!monitoring || monitorInFlight) return;
+    if (!shouldPollMonitor()) {
+      clearTimeout(monitorTimer);
+      monitorTimer = undefined;
+      return;
+    }
+    monitorInFlight = true;
+    clearTimeout(monitorTimer);
+    monitorTimer = undefined;
     try {
       await refreshStatus();
     } catch (error) {
       console.error(`BLE background readback unavailable: ${(error as Error).message}`);
     } finally {
-      if (monitoring)
-        monitorTimer = setTimeout(
-          monitor,
-          Math.max(10_000, (controller.link.connectionStatus?.nextRetryAt ?? 0) - Date.now())
-        );
+      monitorInFlight = false;
+      scheduleMonitor();
+    }
+  };
+  wakeMonitorNow = (immediate = false) => {
+    if (!monitoring) return;
+    if (immediate) {
+      if (!monitorInFlight && !monitorTimer) {
+        void monitor();
+      } else if (!monitorInFlight && Date.now() - lastLiveStatusAt >= 10_000) {
+        void monitor();
+      }
+    } else if (!monitorInFlight && !monitorTimer) {
+      scheduleMonitor();
+    }
+  };
+  onLinkDisconnected = () => {
+    if (monitoring && !monitorInFlight && !monitorTimer) {
+      scheduleMonitor();
     }
   };
   const stopMonitoring = () => {
     monitoring = false;
     clearTimeout(monitorTimer);
+    monitorTimer = undefined;
   };
   server.on('listening', () => {
     if (options.monitor) {
@@ -1111,6 +1179,7 @@ export function createBleServer(
   });
   server.on('close', () => {
     stopMonitoring();
+    unsubscribeLinkReady?.();
     for (const client of [...sseClients]) {
       if (!client.destroyed && !client.writableEnded) client.end();
     }
