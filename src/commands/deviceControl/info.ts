@@ -10,6 +10,22 @@ export function registerInfo(program: Command, deps: CommandDeps) {
   addStandardOptions(info).action(asyncCommand(handleDeviceInfo(deps)));
 }
 
+function fetchCapabilities(
+  controller: Parameters<Parameters<typeof runDeviceAction>[1]>[1],
+  nodeId: string
+): Promise<{ success: boolean; message: string; data: unknown }> {
+  return new Promise((resolve) => {
+    const callback = (success: boolean, message: string, data?: unknown) => {
+      resolve({ success, message, data });
+    };
+    if (controller.getDeviceCapabilities) {
+      controller.getDeviceCapabilities(nodeId, callback);
+    } else {
+      controller.getNodeConfig(nodeId, callback);
+    }
+  });
+}
+
 function handleDeviceInfo(deps: CommandDeps) {
   return async (deviceQuery: string | undefined, options: CommandOptions) => {
     return runDeviceAction(
@@ -19,25 +35,20 @@ function handleDeviceInfo(deps: CommandDeps) {
         deviceQuery,
         actionName: 'get device capabilities',
       },
-      (device: Device, controller) => {
-        return new Promise((resolve) => {
-          const nodeId = device.node_id as string;
-
-          controller.getNodeConfig(nodeId, (success, message, data: unknown) => {
-            if (success) {
-              if (options.json) {
-                console.log(JSON.stringify({ device, capabilities: data }, null, 2));
-              } else {
-                displayConfig(device, data, options);
-              }
-            } else {
-              console.error(
-                chalk.red(`✗ Failed to get device capabilities for ${device.name || device.node_id}: ${message}`)
-              );
-            }
-            resolve();
-          });
-        });
+      async (device: Device, controller) => {
+        const nodeId = device.node_id as string;
+        const { success, message, data } = await fetchCapabilities(controller, nodeId);
+        if (success) {
+          if (options.json) {
+            console.log(JSON.stringify({ device, capabilities: data }, null, 2));
+          } else {
+            displayConfig(device, data, options);
+          }
+        } else {
+          console.error(
+            chalk.red(`✗ Failed to get device capabilities for ${device.name || device.node_id}: ${message}`)
+          );
+        }
       },
       async (controller) => {
         const devices = controller.getDevices();
@@ -46,27 +57,27 @@ function handleDeviceInfo(deps: CommandDeps) {
           else console.log(chalk.yellow('No devices found.'));
           return;
         }
+        const results = await Promise.all(
+          devices.map(async (device) => ({
+            device,
+            ...(await fetchCapabilities(controller, device.node_id as string)),
+          }))
+        );
         const jsonEntries: Array<{ device: Device; capabilities: unknown }> = [];
 
-        for (const device of devices) {
-          await new Promise<void>((resolve) => {
-            const nodeId = device.node_id as string;
-            controller.getNodeConfig(nodeId, (success, message, data: unknown) => {
-              if (success) {
-                if (options.json) {
-                  jsonEntries.push({ device, capabilities: data });
-                } else {
-                  displayConfig(device, data, options);
-                  console.log(''); // Add a newline between devices
-                }
-              } else {
-                console.error(
-                  chalk.red(`✗ Failed to get device capabilities for ${device.name || device.node_id}: ${message}`)
-                );
-              }
-              resolve();
-            });
-          });
+        for (const { device, success, message, data } of results) {
+          if (success) {
+            if (options.json) {
+              jsonEntries.push({ device, capabilities: data });
+            } else {
+              displayConfig(device, data, options);
+              console.log(''); // Add a newline between devices
+            }
+          } else {
+            console.error(
+              chalk.red(`✗ Failed to get device capabilities for ${device.name || device.node_id}: ${message}`)
+            );
+          }
         }
         if (options.json) {
           console.log(JSON.stringify(jsonEntries, null, 2));

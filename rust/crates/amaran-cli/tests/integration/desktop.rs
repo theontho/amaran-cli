@@ -122,9 +122,9 @@ fn sends_the_typescript_command_envelope() {
         server.writes()[0].to_string(),
         r#"{"version":1,"client_id":"test-cli","type":"set_intensity","action":"set_intensity","node_id":"400J5-F2C008","args":{"intensity":500},"request":{"type":"set_intensity"}}"#
     );
-    // The initialisation chain of `LightController`: device list (twice), scene list, configs.
+    // Connect sends a single get_device_list with no unsolicited scene or node-config storm.
     let kinds: Vec<&str> = commands.iter().filter_map(|c| c["type"].as_str()).collect();
-    assert_eq!(&kinds[..2], ["get_device_list", "get_device_list"]);
+    assert_eq!(kinds, ["get_device_list", "set_intensity"]);
 
     assert_ok(&desktop.run(&server, &["toggle", LIGHT_2]));
     let toggle = server.writes().pop().unwrap();

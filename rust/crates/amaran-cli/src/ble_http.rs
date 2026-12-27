@@ -2,8 +2,10 @@
 //! HTTP API. Every TypeScript callback `(success, message, data)` becomes a
 //! [`CmdResult`]: `Ok(data)` or `Err(message)`, where `None` data means `undefined`.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
+use futures_util::future::try_join_all;
 use reqwest::Method;
 use serde_json::{Map, Value, json};
 
@@ -90,6 +92,7 @@ pub struct BleHttp {
     client: reqwest::Client,
     devices: Vec<Device>,
     features: Map<String, Value>,
+    initial_health: Option<Value>,
 }
 
 impl BleHttp {
@@ -109,6 +112,7 @@ impl BleHttp {
             client,
             devices: Vec::new(),
             features: Map::new(),
+            initial_health: None,
         }
     }
 
@@ -120,6 +124,10 @@ impl BleHttp {
 
     pub fn devices(&self) -> &[Device] {
         &self.devices
+    }
+
+    pub fn initial_health(&self) -> Option<&Value> {
+        self.initial_health.as_ref()
     }
 
     fn has(&self, feature: &str) -> bool {
@@ -275,6 +283,7 @@ impl BleHttp {
         }
         self.features = features;
         self.devices = devices;
+        self.initial_health = Some(response);
         Ok(())
     }
 
@@ -691,6 +700,83 @@ impl BleHttp {
     pub async fn set_color_for_all_lights(&self, color: &str, intensity: Option<f64>) -> CmdResult {
         let body = with_brightness(json!({ "color": color }), intensity)?;
         self.post_each_light_command("color", body).await
+    }
+
+    pub fn get_device_capabilities(&self, node_id: &str) -> CmdResult {
+        let Some(device) = self.devices.iter().find(|d| {
+            d.get("node_id").and_then(Value::as_str) == Some(node_id)
+                || d.get("id").and_then(Value::as_str) == Some(node_id)
+        }) else {
+            return Err(format!("Device \"{node_id}\" not found"));
+        };
+        let mut merged = device.clone();
+        if let Some(Value::Object(caps)) = device.get("capabilities") {
+            for (k, v) in caps {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        Ok(Some(json!({ "data": merged })))
+    }
+
+    pub async fn get_bulk_node_configs(
+        &self,
+        devices: &[Device],
+    ) -> Result<Option<HashMap<String, Map<String, Value>>>, String> {
+        if !self.has("state") || !self.has("dashboardStatus") {
+            return Ok(None);
+        }
+        let status = self.get_dashboard_status().await?;
+        let lighting = status
+            .as_ref()
+            .and_then(|value| field(value, "lighting"))
+            .and_then(Value::as_object);
+        let mut configs = HashMap::new();
+        let mut missing = Vec::new();
+
+        for device in devices {
+            if device.get("disconnected") == Some(&Value::Bool(true)) {
+                continue;
+            }
+            let Some(node_id) = device
+                .get("node_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            else {
+                continue;
+            };
+            if let Some(raw_state) = lighting.and_then(|map| map.get(node_id)) {
+                let mut merged = device.clone();
+                if let Some(Value::Object(caps)) = device.get("capabilities") {
+                    for (k, v) in caps {
+                        merged.insert(k.clone(), v.clone());
+                    }
+                }
+                for (k, v) in state_record(Some(raw_state))? {
+                    merged.insert(k, v);
+                }
+                configs.insert(node_id.to_string(), merged);
+            } else {
+                missing.push(node_id.to_string());
+            }
+        }
+
+        if !missing.is_empty() {
+            let fetched = try_join_all(missing.iter().map(|id| async move {
+                let data = self.get_node_config(id).await?;
+                let inner = data
+                    .as_ref()
+                    .and_then(|v| field(v, "data"))
+                    .cloned()
+                    .or(data);
+                Ok::<_, String>((id.clone(), obj(inner.unwrap_or(Value::Null))))
+            }))
+            .await?;
+            for (id, map) in fetched {
+                configs.insert(id, map);
+            }
+        }
+
+        Ok(Some(configs))
     }
 
     pub async fn get_node_config(&self, node_id: &str) -> CmdResult {

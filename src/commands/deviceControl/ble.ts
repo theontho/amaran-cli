@@ -17,9 +17,10 @@ export default function registerBle(program: Command, deps: CommandDeps): void {
     asyncCommand(async (options: CommandOptions) => {
       const controller = await deps.createController(options.url, options.clientId, options.debug, 'ble');
       try {
-        console.log(
-          JSON.stringify(await commandCallbackResult((cb) => requireBleController(controller).getHealth(cb)), null, 2)
-        );
+        const bleController = requireBleController(controller);
+        const initial = bleController.getInitialHealth();
+        const result = initial ? { data: initial } : await commandCallbackResult((cb) => bleController.getHealth(cb));
+        console.log(JSON.stringify(result, null, 2));
       } finally {
         await controller.disconnect();
       }
@@ -37,9 +38,14 @@ export default function registerBle(program: Command, deps: CommandDeps): void {
         throw new Error('Timeout must be between 0 and 60 seconds');
       const controller = await deps.createController(options.url, options.clientId, options.debug, 'ble');
       try {
-        const result = (await commandCallbackResult((cb) =>
-          requireBleController(controller).waitReady(Math.round(seconds * 1000), cb)
-        )) as { data?: { connected?: boolean; connection?: { lastError?: string } } };
+        const bleController = requireBleController(controller);
+        const initial = bleController.getInitialHealth();
+        const waitMs = Math.round(seconds * 1000);
+        const result = (
+          initial && (initial.connected === true || waitMs === 0)
+            ? { data: initial }
+            : await commandCallbackResult((cb) => bleController.waitReady(waitMs, cb))
+        ) as { data?: { connected?: boolean; connection?: { lastError?: string } } };
         if (result.data?.connected !== true) {
           const reason = result.data?.connection?.lastError;
           throw new Error(`BLE daemon is not connected after waiting ${seconds}s${reason ? `: ${reason}` : ''}`);
@@ -136,7 +142,10 @@ export default function registerBle(program: Command, deps: CommandDeps): void {
     asyncCommand(async (options: CommandOptions) => {
       const controller = await deps.createController(options.url, options.clientId, options.debug, 'ble');
       try {
-        await commandCallbackResult((cb) => requireBleController(controller).getHealth(cb));
+        const bleController = requireBleController(controller);
+        if (!bleController.getInitialHealth()) {
+          await commandCallbackResult((cb) => bleController.getHealth(cb));
+        }
       } finally {
         await controller.disconnect();
       }
