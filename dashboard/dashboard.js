@@ -382,12 +382,14 @@ async function applyCircadianBatch(keys) {
     await mapBounded(keys, FLEET_ACTION_CONCURRENCY, (key) => applyCircadianNow(key));
     return;
   }
-  const groups = new Map(),
-    total = connectedOrder().length;
+  const batchTargets = [],
+    seen = new Set();
   for (const key of keys) {
+    if (seen.has(key)) continue;
     const light = lightByKey(key),
       target = circadianTargetForLight(light);
     if (!target) continue;
+    seen.add(key);
     for (const channel of ['brightness', 'kelvin']) {
       const ch = sliderChannels.get(key + ':' + channel);
       if (ch) {
@@ -395,30 +397,27 @@ async function applyCircadianBatch(keys) {
         ch.pending = null;
       }
     }
-    const id = target.kelvin + ':' + target.brightness;
-    if (!groups.has(id)) groups.set(id, { target, keys: [] });
-    groups.get(id).keys.push(key);
+    batchTargets.push({ key, kelvin: target.kelvin, brightness: target.brightness });
   }
-  await mapBounded([...groups.values()], FLEET_ACTION_CONCURRENCY, async (group) => {
-    const auto = await api('/auto-cct', {
-      method: 'POST',
-      body: JSON.stringify({
-        targets: group.keys.length === total ? 'all' : group.keys,
-        kelvin: group.target.kelvin,
-        brightness: group.target.brightness,
-      }),
-    });
-    log('Apply circadian batch', auto);
-    const states = auto?.results || auto?.states;
-    if (states && typeof states === 'object') {
-      for (const key of group.keys) {
-        const entry = states[key];
-        const nextState = entry?.state ?? (entry?.intensity !== undefined ? entry : undefined);
-        if (nextState && !entry?.skipped)
-          applyVerifiedLightState(key, nextState, entry?.strategy === 'hsi' ? group.target.kelvin : undefined);
-      }
-    }
+  if (!batchTargets.length) return;
+  const auto = await api('/auto-cct', {
+    method: 'POST',
+    body: JSON.stringify({ targets: batchTargets }),
   });
+  log('Apply circadian batch', auto);
+  const results = auto?.results;
+  if (results && typeof results === 'object') {
+    for (const item of batchTargets) {
+      const entry = results[item.key];
+      if (!entry || typeof entry !== 'object') continue;
+      if (entry.error) {
+        log('ERROR: Apply circadian to ' + fixtureName(item.key), { error: entry.error });
+        continue;
+      }
+      if (!entry.skipped && entry.state)
+        applyVerifiedLightState(item.key, entry.state, entry.strategy === 'hsi' ? item.kelvin : undefined);
+    }
+  }
 }
 async function refreshOverrides() {
   if (!health?.lights?.length) return;
@@ -1825,6 +1824,7 @@ async function refreshStatus(withOverrides = true) {
 }
 async function refreshCircadian() {
   if (circadianRefreshing) return;
+  circadianDirty = false;
   circadianRefreshing = true;
   try {
     circadian = await api('/dashboard/circadian', { timeoutMs: 8000 });
@@ -2180,10 +2180,7 @@ function handleVisibilityChange() {
   refreshMetadata().catch((error) => log('Metadata refresh failed', { error: error.message }));
   if (!hasActiveSliders()) void refreshStatus(false);
   void refreshOverrides();
-  if (isCircadianView() || circadianDirty) {
-    circadianDirty = false;
-    void refreshCircadian();
-  }
+  if (isCircadianView() || circadianDirty) void refreshCircadian();
 }
 function closeEventStream() {
   if (eventStream) {
@@ -2463,14 +2460,16 @@ $('automatic-cct').onclick = () =>
     const kelvin = +$('kelvin').value,
       brightness = +$('automatic-brightness').value;
     if (health?.features?.automaticCctBatch) {
-      const anyGm = keys.some((key) => lightByKey(key)?.capabilities?.gm_support);
+      const gmValue = +$('gm').value;
       return api('/auto-cct', {
         method: 'POST',
         body: JSON.stringify({
-          targets: selected() === 'all' ? 'all' : keys,
-          kelvin,
-          brightness,
-          ...(anyGm ? { gm: +$('gm').value } : {}),
+          targets: keys.map((key) => ({
+            key,
+            kelvin,
+            brightness,
+            ...(lightByKey(key)?.capabilities?.gm_support ? { gm: gmValue } : {}),
+          })),
         }),
       });
     }
@@ -2824,10 +2823,7 @@ function initUi() {
     } catch {}
     if (location.hash !== '#' + name) history.replaceState(null, '', '#' + name);
     if (name === 'circadian' && !authRequired) {
-      if (settings && !circadianRefreshing) {
-        circadianDirty = false;
-        void refreshCircadian();
-      }
+      if (settings) void refreshCircadian();
       if (!circadianTable && !circadianTableLoading) {
         void refreshCircadianTable();
       }

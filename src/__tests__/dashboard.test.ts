@@ -1110,7 +1110,11 @@ describe('DashboardStore', () => {
       return node;
     };
 
-    const makeHarness = (lightCount: number, features: Record<string, boolean> = {}) => {
+    const makeHarness = (
+      lightCount: number,
+      features: Record<string, boolean> = {},
+      options: { circadianMaxByLight?: Record<string, number> } = {}
+    ) => {
       const elements = new Map<string, MiniNode>();
       const getElement = (id: string) => {
         let el = elements.get(id);
@@ -1172,18 +1176,18 @@ describe('DashboardStore', () => {
       const lights = Array.from({ length: lightCount }, (_, i) => ({
         key: `l${i + 1}`,
         name: `Light ${i + 1}`,
-        model: 'ray-120c',
+        model: i % 2 === 0 ? 'ray-120c' : '200x-s',
         capabilities: {
-          cct_min: 2300,
-          cct_max: 10000,
+          cct_min: i % 2 === 0 ? 2300 : 2700,
+          cct_max: i % 2 === 0 ? 10000 : 6500,
           cct_step: 100,
-          hsi_support: true,
-          gm_support: true,
+          hsi_support: i % 2 === 0,
+          gm_support: i % 2 === 0,
           effects: ['fire'],
         },
         luxCalibration: { 2300: 4770, 5600: 6520 },
       }));
-      const lighting = Object.fromEntries(
+      const lighting: Record<string, Record<string, unknown>> = Object.fromEntries(
         lights.map((l) => [
           l.key,
           { sleep: false, intensity: 400, mode: 'cct', cct: 4000, gm: 0, observedAt: '2026-12-27T12:00:00.000Z' },
@@ -1206,7 +1210,7 @@ describe('DashboardStore', () => {
           intensityMin: 5,
           intensityMax: 25,
           manualOverrideMinutes: 30,
-          circadianMaxByLight: {},
+          circadianMaxByLight: options.circadianMaxByLight ?? {},
         },
         schedule: { intensityLimit: 25, points: [] },
       };
@@ -1277,13 +1281,16 @@ describe('DashboardStore', () => {
       };
 
       const routes: string[] = [];
+      const requests: Array<{ route: string; method?: string; body?: unknown }> = [];
       let inFlight = 0;
       let peakInFlight = 0;
       let deferred: Array<() => void> | null = null;
 
-      const fetch = vi.fn(async (route: string) => {
+      const fetch = vi.fn(async (route: string, init?: { method?: string; body?: string }) => {
         const base = route.split('?')[0];
+        const parsedBody = init?.body ? (JSON.parse(init.body) as unknown) : undefined;
         routes.push(base);
+        requests.push({ route: base, method: init?.method, body: parsedBody });
         inFlight++;
         if (inFlight > peakInFlight) peakInFlight = inFlight;
         const finish = () => {
@@ -1318,8 +1325,44 @@ describe('DashboardStore', () => {
             };
           else if (base === '/dashboard/circadian') body = { ok: true, result: circadianPayload };
           else if (base === '/overrides') body = { ok: true, result: overrides };
-          else if (base === '/auto-cct') body = { ok: true, verified: true, result: { results: {} } };
-          else if (base.endsWith('/auto-cct'))
+          else if (base === '/auto-cct') {
+            const targetList =
+              (parsedBody as { targets?: Array<{ key: string; kelvin: number; brightness?: number }> } | undefined)
+                ?.targets ?? [];
+            const results: Record<string, unknown> = {};
+            for (const target of targetList) {
+              if (target.key === 'l2') {
+                results[target.key] = { error: 'Fixture timeout' };
+              } else if (target.key === 'l3') {
+                results[target.key] = { skipped: true, reason: 'manual-override' };
+              } else {
+                const isHsi = target.key === 'l1';
+                const nextState = isHsi
+                  ? {
+                      sleep: false,
+                      intensity: Math.round((target.brightness ?? 25) * 10),
+                      mode: 'hsi',
+                      hue: 20,
+                      sat: 90,
+                      observedAt: '2026-12-27T12:01:00.000Z',
+                    }
+                  : {
+                      sleep: false,
+                      intensity: Math.round((target.brightness ?? 25) * 10),
+                      mode: 'cct',
+                      cct: target.kelvin,
+                      observedAt: '2026-12-27T12:01:00.000Z',
+                    };
+                lighting[target.key] = nextState;
+                results[target.key] = {
+                  skipped: false,
+                  strategy: isHsi ? 'hsi' : 'cct',
+                  state: nextState,
+                };
+              }
+            }
+            body = { ok: true, verified: true, result: { results } };
+          } else if (base.endsWith('/auto-cct'))
             body = {
               ok: true,
               verified: true,
@@ -1423,12 +1466,14 @@ describe('DashboardStore', () => {
         doc,
         sseInstances,
         routes,
+        requests,
         getElement,
         advance,
         flush,
         setHidden,
         resetMetrics: () => {
           routes.length = 0;
+          requests.length = 0;
           inFlight = 0;
           peakInFlight = 0;
         },
@@ -1436,6 +1481,7 @@ describe('DashboardStore', () => {
         setDeferred: (arr: Array<() => void> | null) => {
           deferred = arr;
         },
+        run: <T = unknown>(code: string): T => new Script(code).runInContext(context) as T,
       };
     };
 
@@ -1506,7 +1552,7 @@ describe('DashboardStore', () => {
       }
       await done;
       harness.setDeferred(null);
-      return { peak: harness.getPeakInFlight(), routes: [...harness.routes] };
+      return { peak: harness.getPeakInFlight(), routes: [...harness.routes], requests: [...harness.requests] };
     };
 
     const legacyFleet = makeHarness(20, {});
@@ -1522,16 +1568,53 @@ describe('DashboardStore', () => {
     expect(resumeLegacy.routes.filter((r) => r.endsWith('/auto-cct'))).toHaveLength(20);
 
     // 6. Batch-capable daemon (features.automaticCctBatch = true): #automatic-cct and #resume send 1 POST /auto-cct
-    const batchFleet = makeHarness(20, { automaticCctBatch: true });
+    // matching PR 12's strict `{ targets: [{ key, kelvin, brightness, gm? }] }` schema for mixed GM + non-GM
+    // and heterogeneous circadianMaxByLight fleets.
+    const batchFleet = makeHarness(
+      20,
+      { automaticCctBatch: true },
+      { circadianMaxByLight: { l1: 10, l2: 15, l4: 20 } }
+    );
     await batchFleet.boot();
     const autoCctBatch = await runBounded(batchFleet, 'automatic-cct');
     expect(autoCctBatch.peak).toBe(1);
     expect(autoCctBatch.routes.filter((r) => r === '/auto-cct')).toHaveLength(1);
     expect(autoCctBatch.routes.filter((r) => r.startsWith('/lights/') && r.endsWith('/auto-cct'))).toHaveLength(0);
+    const autoCctReq = autoCctBatch.requests.find((r) => r.route === '/auto-cct');
+    expect(autoCctReq?.body).toEqual({
+      targets: Array.from({ length: 20 }, (_, i) => ({
+        key: `l${i + 1}`,
+        kelvin: 4000,
+        brightness: 50,
+        ...(i % 2 === 0 ? { gm: 0 } : {}),
+      })),
+    });
+    const autoTargets = (autoCctReq?.body as { targets: Array<Record<string, unknown>> }).targets;
+    expect('gm' in autoTargets[0]).toBe(true);
+    expect('gm' in autoTargets[1]).toBe(false);
+
     const resumeBatch = await runBounded(batchFleet, 'resume');
     expect(resumeBatch.peak).toBe(1);
     expect(resumeBatch.routes.filter((r) => r === '/auto-cct')).toHaveLength(1);
     expect(resumeBatch.routes.filter((r) => r.startsWith('/lights/') && r.endsWith('/auto-cct'))).toHaveLength(0);
+    const resumeReq = resumeBatch.requests.find((r) => r.route === '/auto-cct');
+    expect(resumeReq?.body).toEqual({
+      targets: Array.from({ length: 20 }, (_, i) => {
+        const key = `l${i + 1}`;
+        const cap = key === 'l1' ? 10 : key === 'l2' ? 15 : key === 'l4' ? 20 : 25;
+        return { key, kelvin: 5000, brightness: cap };
+      }),
+    });
+    // Per-target results: l1 updated to 10% with simulated 5000K, l2 error logged, l3 skipped (unchanged at 40%).
+    expect(batchFleet.getElement('fixture-cards').children[0].querySelector('[data-card-brightness]')?.value).toBe(
+      '10'
+    );
+    expect(batchFleet.run<number | undefined>('simulatedKelvin.l1')).toBe(5000);
+    expect(batchFleet.getElement('fixture-cards').children[2].querySelector('[data-card-brightness]')?.value).toBe(
+      '40'
+    );
+    expect(batchFleet.getElement('log').textContent).toContain('ERROR: Apply circadian to Light 2');
+    expect(batchFleet.getElement('log').textContent).toContain('Fixture timeout');
   });
 });
 
