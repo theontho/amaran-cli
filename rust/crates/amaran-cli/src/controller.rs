@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
-use crate::ble_http::{BleHttp, CmdResult, Data, Device};
+use crate::ble_http::{
+    AutomaticBatchEntry, AutomaticBatchTarget, BleHttp, CmdResult, Data, Device,
+};
 use crate::desktop::{AllCallback, AllLights, Desktop, REQUIRES_BLE};
 
 pub enum Controller {
@@ -141,6 +143,16 @@ impl Controller {
         match self {
             Self::Ble(c) => c.set_automatic_cct(node_id, cct, intensity).await,
             Self::Desktop(c) => c.set_cct_with_message(node_id, cct, intensity).await,
+        }
+    }
+
+    pub async fn apply_automatic_cct_batch(
+        &self,
+        targets: &[AutomaticBatchTarget],
+    ) -> Result<Option<HashMap<String, AutomaticBatchEntry>>, String> {
+        match self {
+            Self::Ble(c) => c.apply_automatic_cct_batch(targets).await,
+            Self::Desktop(_) => Ok(None),
         }
     }
 

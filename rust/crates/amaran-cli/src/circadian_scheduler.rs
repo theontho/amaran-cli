@@ -174,7 +174,9 @@ impl AutomaticCct for VerifiedController {
             })
             .collect();
         let outcomes =
-            match VerifiedController::automatic_cct_batch(self, requests, Some(signal)).await {
+            match VerifiedController::automatic_cct_scheduled_batch(self, requests, Some(signal))
+                .await
+            {
                 Ok(outcomes) => outcomes,
                 Err(error) => return Some(Err(error)),
             };

@@ -16,7 +16,7 @@ use amaran_mesh::configuration::{
     subscription_change_request, subscriptions_request,
 };
 
-use crate::clock::sleep;
+use crate::clock::{MESH_PIPELINE_WIDTH, sleep, try_map_bounded};
 use crate::error::{BleError, Result};
 use crate::library::{LightingGroup, LocalLibrary, NativeGroup, NativeStatus};
 use crate::link::{Accept, MeshLink};
@@ -131,44 +131,122 @@ pub struct NativeGroups<'a> {
 
 impl NativeGroups<'_> {
     pub async fn inspect(&self) -> Result<Vec<Inspection>> {
-        let link = self.link;
-        let mut futs = Vec::with_capacity(self.config.lights.len());
-        for light in &self.config.lights {
-            futs.push(async move {
-                let data = read_composition(link, light.address).await?;
-                let model = native_group_model(&data, light.address);
-                let bound = match model {
-                    Some(model) => model_bindings(link, light.address, model)
-                        .await?
-                        .contains(&0),
-                    None => false,
-                };
-                let (Some(model), true) = (model, bound) else {
-                    return Err(BleError::msg(format!(
-                        "{}: no supported, bound native group model",
-                        light.name
-                    )));
-                };
-                let phase_req = key_refresh_phase_request();
-                let (groups, phase) = tokio::try_join!(
-                    subscriptions(link, light.address, model),
-                    read_configuration(link, light.address, &phase_req, accepts_key_refresh_phase)
-                )?;
-                let key_refresh_phase = parse_key_refresh_phase(&light.name, &phase)?;
-                Ok(Inspection {
-                    key: light.key.clone(),
-                    address: light.address,
-                    composition: data,
-                    model,
-                    groups,
-                    key_refresh_phase,
-                })
-            });
+        let lights = &self.config.lights;
+        if lights.is_empty() {
+            return Ok(Vec::new());
         }
-        let mut stream = stream::iter(futs).buffered(crate::controller::MESH_PIPELINE_WIDTH);
-        let mut result = Vec::with_capacity(self.config.lights.len());
-        while let Some(item) = stream.next().await {
-            result.push(item?);
+
+        enum Round1Task {
+            Composition(usize, u16),
+            Phase(usize, u16),
+        }
+        enum Round1Value {
+            Composition(usize, Composition),
+            Phase(usize, Vec<u8>),
+        }
+        let mut r1_tasks = Vec::with_capacity(lights.len() * 2);
+        for (index, light) in lights.iter().enumerate() {
+            r1_tasks.push(Round1Task::Composition(index, light.address));
+            r1_tasks.push(Round1Task::Phase(index, light.address));
+        }
+        let link = self.link;
+        let r1_values = try_map_bounded(r1_tasks, MESH_PIPELINE_WIDTH, move |task| async move {
+            match task {
+                Round1Task::Composition(index, address) => Ok(Round1Value::Composition(
+                    index,
+                    read_composition(link, address).await?,
+                )),
+                Round1Task::Phase(index, address) => Ok(Round1Value::Phase(
+                    index,
+                    read_configuration(
+                        link,
+                        address,
+                        &key_refresh_phase_request(),
+                        accepts_key_refresh_phase,
+                    )
+                    .await?,
+                )),
+            }
+        })
+        .await?;
+
+        let mut compositions: Vec<Option<Composition>> = vec![None; lights.len()];
+        let mut phases: Vec<Option<Vec<u8>>> = vec![None; lights.len()];
+        for value in r1_values {
+            match value {
+                Round1Value::Composition(index, data) => compositions[index] = Some(data),
+                Round1Value::Phase(index, phase) => phases[index] = Some(phase),
+            }
+        }
+
+        let mut models = Vec::with_capacity(lights.len());
+        for (index, light) in lights.iter().enumerate() {
+            let data = compositions[index].as_ref().unwrap();
+            let model = native_group_model(data, light.address).ok_or_else(|| {
+                BleError::msg(format!(
+                    "{}: no supported, bound native group model",
+                    light.name
+                ))
+            })?;
+            models.push(model);
+        }
+
+        enum Round2Task {
+            Bindings(usize, u16, MeshModel),
+            Subscriptions(usize, u16, MeshModel),
+        }
+        enum Round2Value {
+            Bindings(usize, Vec<u16>),
+            Subscriptions(usize, Vec<u16>),
+        }
+        let mut r2_tasks = Vec::with_capacity(lights.len() * 2);
+        for (index, light) in lights.iter().enumerate() {
+            let model = models[index];
+            r2_tasks.push(Round2Task::Bindings(index, light.address, model));
+            r2_tasks.push(Round2Task::Subscriptions(index, light.address, model));
+        }
+        let r2_values = try_map_bounded(r2_tasks, MESH_PIPELINE_WIDTH, move |task| async move {
+            match task {
+                Round2Task::Bindings(index, address, model) => Ok(Round2Value::Bindings(
+                    index,
+                    model_bindings(link, address, model).await?,
+                )),
+                Round2Task::Subscriptions(index, address, model) => Ok(Round2Value::Subscriptions(
+                    index,
+                    subscriptions(link, address, model).await?,
+                )),
+            }
+        })
+        .await?;
+
+        let mut bindings_list: Vec<Option<Vec<u16>>> = vec![None; lights.len()];
+        let mut groups_list: Vec<Option<Vec<u16>>> = vec![None; lights.len()];
+        for value in r2_values {
+            match value {
+                Round2Value::Bindings(index, bindings) => bindings_list[index] = Some(bindings),
+                Round2Value::Subscriptions(index, groups) => groups_list[index] = Some(groups),
+            }
+        }
+
+        let mut result = Vec::with_capacity(lights.len());
+        for (index, light) in lights.iter().enumerate() {
+            let bindings = bindings_list[index].as_ref().unwrap();
+            if !bindings.contains(&0) {
+                return Err(BleError::msg(format!(
+                    "{}: no supported, bound native group model",
+                    light.name
+                )));
+            }
+            let phase = phases[index].as_ref().unwrap();
+            let key_refresh_phase = parse_key_refresh_phase(&light.name, phase)?;
+            result.push(Inspection {
+                key: light.key.clone(),
+                address: light.address,
+                composition: compositions[index].take().unwrap(),
+                model: models[index],
+                groups: groups_list[index].take().unwrap(),
+                key_refresh_phase,
+            });
         }
         Ok(result)
     }
@@ -266,22 +344,28 @@ impl NativeGroups<'_> {
                 status: NativeStatus::Pending,
             }),
         )?;
-        for item in observations
+        let changes: Vec<(u16, MeshModel, bool)> = observations
             .iter()
             .filter(|item| managed.contains(&item.key))
-        {
-            let desired = group.members.contains(&item.key);
-            if item.groups.contains(&native.address) != desired {
-                change_subscription(
-                    self.link,
+            .filter_map(|item| {
+                let desired = group.members.contains(&item.key);
+                (item.groups.contains(&native.address) != desired).then_some((
                     item.address,
                     item.model,
-                    native.address,
                     !desired,
-                )
-                .await?;
-            }
-        }
+                ))
+            })
+            .collect();
+        let link = self.link;
+        let group_addr = native.address;
+        try_map_bounded(
+            changes,
+            MESH_PIPELINE_WIDTH,
+            move |(address, model, remove)| async move {
+                change_subscription(link, address, model, group_addr, remove).await
+            },
+        )
+        .await?;
         self.library.set_native_group(
             &group.id,
             Some(NativeGroup {
@@ -329,6 +413,7 @@ impl NativeGroups<'_> {
                 "Cannot configure groups during mesh key refresh",
             ));
         }
+        let mut to_remove: Vec<(u16, MeshModel)> = Vec::new();
         for member in &native.managed {
             let item = observations
                 .iter()
@@ -339,10 +424,19 @@ impl NativeGroups<'_> {
                     ))
                 })?;
             if item.groups.contains(&native.address) {
-                change_subscription(self.link, item.address, item.model, native.address, true)
-                    .await?;
+                to_remove.push((item.address, item.model));
             }
         }
+        let link = self.link;
+        let group_addr = native.address;
+        try_map_bounded(
+            to_remove,
+            MESH_PIPELINE_WIDTH,
+            move |(address, model)| async move {
+                change_subscription(link, address, model, group_addr, true).await
+            },
+        )
+        .await?;
         self.library.set_native_group(&group.id, None)
     }
 }

@@ -128,6 +128,14 @@ class LightController extends LightControllerCommands {
 
       if (parsedData.code !== 0) {
         console.error('Error from server:', parsedData.message);
+        if (!callback && action && !nodeId) {
+          const prefix = `${action}_`;
+          const matchingKeys = [...this.commandCallbacks.keys()].filter((key) => key.startsWith(prefix));
+          if (matchingKeys.length === 1) {
+            usedKey = matchingKeys[0];
+            callback = this.commandCallbacks.get(usedKey)?.[0];
+          }
+        }
         if (callback && usedKey) {
           this.popCommandCallback(usedKey)?.(false, parsedData.message);
         }
@@ -280,6 +288,30 @@ class LightController extends LightControllerCommands {
     for (const p of pending) {
       this.sendCommand(p.nodeId, p.type, p.args, p.callback);
     }
+  }
+
+  public cancelCommandCallback(callback: CommandCallback): boolean {
+    let removed = false;
+    for (const [key, callbacks] of this.commandCallbacks) {
+      const index = callbacks.indexOf(callback);
+      if (index !== -1) {
+        callbacks.splice(index, 1);
+        if (callbacks.length === 0) {
+          this.commandCallbacks.delete(key);
+        }
+        removed = true;
+      }
+    }
+    for (let i = this.pendingQueue.length - 1; i >= 0; i--) {
+      if (this.pendingQueue[i].callback === callback) {
+        this.pendingQueue.splice(i, 1);
+        removed = true;
+      }
+    }
+    if (removed) {
+      this.notifyIfNoPending();
+    }
+    return removed;
   }
 
   private popCommandCallback(key: string): CommandCallback | undefined {

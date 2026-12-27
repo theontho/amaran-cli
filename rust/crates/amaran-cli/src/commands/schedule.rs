@@ -279,7 +279,8 @@ async fn simulate(args: SimulateArgs) -> Result<()> {
     .await;
 
     let controller = create_controller(&args.std, None).await?;
-    let devices: Vec<Device> = if args.device.to_lowercase() == "all" {
+    let is_all = args.device.eq_ignore_ascii_case("all");
+    let mut devices: Vec<Device> = if is_all {
         light_devices(controller.devices())
     } else {
         find_device(controller.devices(), &args.device)
@@ -289,6 +290,13 @@ async fn simulate(args: SimulateArgs) -> Result<()> {
     let not_found = format!("Device \"{}\" not found", args.device);
     if devices.is_empty() || devices.iter().any(|d| !crate::js::truthy(d.get("node_id"))) {
         exit_with(&not_found);
+    }
+    let is_ble_all = is_all && controller.is_ble();
+    if is_ble_all {
+        devices.retain(|d| d.get("disconnected") != Some(&serde_json::Value::Bool(true)));
+        if devices.is_empty() {
+            exit_with("No connected BLE lights available");
+        }
     }
     let label = if devices.len() == 1 {
         display_name(&devices[0])
@@ -331,12 +339,20 @@ async fn simulate(args: SimulateArgs) -> Result<()> {
 
     println!("{}", yellow(&format!("Turning on {label}...")));
     let ids: Vec<String> = devices.iter().map(nid).collect();
-    try_join_all(ids.iter().map(|id| controller.turn_light_on(id)))
-        .await
-        .map_err(|message| anyhow!(message))?;
+    if is_ble_all {
+        controller
+            .ble()?
+            .turn_on_all_lights()
+            .await
+            .map_err(|message| anyhow!(message))?;
+    } else {
+        try_join_all(ids.iter().map(|id| controller.turn_light_on(id)))
+            .await
+            .map_err(|message| anyhow!(message))?;
+    }
 
     tokio::select! {
-        result = run_simulation(&controller, &schedule, &ids, &label) => result?,
+        result = run_simulation(&controller, &schedule, &ids, &label, is_ble_all) => result?,
         _ = tokio::signal::ctrl_c() => {
             println!("{}", yellow("\n\nSimulation stopped by user"));
             std::process::exit(0);
@@ -351,6 +367,7 @@ async fn run_simulation(
     schedule: &Schedule,
     ids: &[String],
     label: &str,
+    is_ble_all: bool,
 ) -> Result<()> {
     let tz = local_tz();
     let curve = schedule.curves[0];
@@ -372,12 +389,20 @@ async fn run_simulation(
             ))
         );
         let _ = std::io::stdout().flush();
-        try_join_all(
-            ids.iter()
-                .map(|id| controller.set_cct(id, value.cct, Some(value.intensity))),
-        )
-        .await
-        .map_err(|message| anyhow!(message))?;
+        if is_ble_all {
+            controller
+                .ble()?
+                .set_cct_and_intensity_for_all_lights(value.cct, Some(value.intensity))
+                .await
+                .map_err(|message| anyhow!(message))?;
+        } else {
+            try_join_all(
+                ids.iter()
+                    .map(|id| controller.set_cct(id, value.cct, Some(value.intensity))),
+            )
+            .await
+            .map_err(|message| anyhow!(message))?;
+        }
         if index + 1 < count {
             tokio::time::sleep(Duration::from_millis(UPDATE_INTERVAL_MS)).await;
         }

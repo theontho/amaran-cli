@@ -177,8 +177,24 @@ export interface CommandOptions {
   [key: string]: unknown;
 }
 
+export interface AutomaticCctBatchRequestItem {
+  key: string;
+  cct: number;
+  intensity: number;
+}
+
+export interface AutomaticCctBatchEntry {
+  ok: boolean;
+  message: string;
+  data?: unknown;
+}
+
 export interface LightController {
   setAutomaticCCT?(nodeId: string, cct: number, intensity: number, callback?: CommandCallback): void | Promise<void>;
+  applyAutomaticCctBatch?(
+    targets: AutomaticCctBatchRequestItem[]
+  ): Promise<Record<string, AutomaticCctBatchEntry> | null>;
+  cancelCommandCallback?(callback: CommandCallback): boolean;
   disconnect(): Promise<void>;
   getDevices(): Device[];
   getWebSocket?: () => unknown;

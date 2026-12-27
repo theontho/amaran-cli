@@ -1889,3 +1889,63 @@ async fn precomputed_session_cookie_authenticates_repeated_requests_and_rejects_
         .unwrap();
     assert_eq!(bearer.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn auto_cct_batch_endpoint_and_group_all_info_routes() {
+    let api = api();
+    for addr in [6u16, 10u16] {
+        let mut s = api.link.fixtures.state(addr);
+        s.sleep = false;
+        api.link.fixtures.set_state(addr, &s);
+    }
+
+    let health = api.get("/health").await.json();
+    assert_eq!(health["features"]["automaticCctBatch"], true);
+
+    let batch = api
+        .post(
+            "/auto-cct",
+            json!({
+                "targets": [
+                    { "key": "desk", "kelvin": 5000, "brightness": 50 },
+                    { "key": "back", "kelvin": 2000, "brightness": 20 }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(batch.status, StatusCode::OK);
+    let body = batch.json();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["verified"], true);
+    assert_eq!(body["result"]["results"]["desk"]["strategy"], "cct");
+    assert_eq!(body["result"]["results"]["back"]["strategy"], "hsi");
+
+    let all_info = api.get("/lights/all/info").await;
+    assert_eq!(all_info.status, StatusCode::OK);
+    let all_body = all_info.json();
+    assert_eq!(all_body["ok"], true);
+    assert_eq!(all_body["verified"], true);
+    assert!(all_body["result"].get("desk").is_some());
+    assert!(all_body["result"].get("back").is_some());
+
+    let group = api
+        .post("/groups", json!({ "name": "Studio" }))
+        .await
+        .json();
+    let group_id = group["result"]["id"].as_str().unwrap().to_owned();
+    api.post(
+        &format!("/groups/{group_id}/members"),
+        json!({ "member": "desk" }),
+    )
+    .await;
+    api.post(
+        &format!("/groups/{group_id}/members"),
+        json!({ "member": "back" }),
+    )
+    .await;
+    let group_info = api.get(&format!("/lights/{group_id}/info")).await;
+    assert_eq!(group_info.status, StatusCode::OK);
+    let group_body = group_info.json();
+    assert!(group_body["result"].get("desk").is_some());
+    assert!(group_body["result"].get("back").is_some());
+}

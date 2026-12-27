@@ -3,7 +3,13 @@ import type https from 'node:https';
 import { z } from 'zod';
 import { FanStateSchema, FanStatesSchema } from '../ble/fan.js';
 import { parseFanMode, validateFanRpm } from '../ble/telink.js';
-import type { CommandArgs, CommandCallback, Device } from './types.js';
+import type {
+  AutomaticCctBatchEntry,
+  AutomaticCctBatchRequestItem,
+  CommandArgs,
+  CommandCallback,
+  Device,
+} from './types.js';
 
 const DEFAULT_GLOBAL_FETCH = globalThis.fetch;
 
@@ -303,6 +309,72 @@ export default class BleHttpController {
       callback?.(false, (error as Error).message);
     }
   }
+  public async applyAutomaticCctBatch(
+    targets: AutomaticCctBatchRequestItem[]
+  ): Promise<Record<string, AutomaticCctBatchEntry> | null> {
+    if (!this.features.automaticCctBatch || targets.length === 0) {
+      return null;
+    }
+    const payload = {
+      targets: targets.map((target) => ({
+        key: target.key,
+        ...this.cctBody(target.cct, target.intensity),
+      })),
+    };
+    const response = await this.request<BleCommandResponse>('/auto-cct', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    if (response.ok !== true) throw new Error(response.error || 'Automatic CCT batch failed');
+    const itemSchema = z.union([
+      z.object({
+        skipped: z.literal(true),
+        reason: z.enum(['disconnected', 'manual-override', 'light-off', 'thermal-protection', 'stopped-cooling']),
+      }),
+      z.object({ skipped: z.literal(false), strategy: z.enum(['cct', 'hsi', 'off']), state: z.unknown() }),
+      z.object({ error: z.string() }),
+    ]);
+    const parsed = z.object({ results: z.record(itemSchema) }).parse(response.result);
+    const hasApplied = Object.values(parsed.results).some((entry) => !('error' in entry) && !entry.skipped);
+    if (hasApplied && response.verified !== true) throw new Error('Automatic CCT was not verified');
+    const out: Record<string, AutomaticCctBatchEntry> = {};
+    for (const target of targets) {
+      const entry = parsed.results[target.key];
+      if (!entry) {
+        out[target.key] = { ok: false, message: `Missing automatic CCT result for ${target.key}` };
+        continue;
+      }
+      if ('error' in entry) {
+        out[target.key] = { ok: false, message: entry.error };
+        continue;
+      }
+      if (entry.skipped) {
+        out[target.key] = { ok: true, message: `Skipped: ${entry.reason}`, data: entry };
+        continue;
+      }
+      const state = this.stateRecord(entry.state);
+      if (
+        (entry.strategy === 'cct' && (state.mode !== 'cct' || typeof state.cct !== 'number')) ||
+        (entry.strategy === 'hsi' &&
+          (state.mode !== 'hsi' || typeof state.hue !== 'number' || typeof state.sat !== 'number')) ||
+        (entry.strategy === 'off' && state.sleep !== true)
+      ) {
+        throw new Error('Automatic color-temperature control returned invalid state');
+      }
+      out[target.key] = {
+        ok: true,
+        message:
+          entry.strategy === 'hsi'
+            ? 'OK: simulated with HSI'
+            : entry.strategy === 'off'
+              ? 'OK: turned off below native CCT range'
+              : 'OK',
+        data: entry,
+      };
+    }
+    return out;
+  }
+
   public overrides(
     targets: 'all' | string[],
     minutes: number | 'never' | null | undefined,

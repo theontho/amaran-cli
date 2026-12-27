@@ -210,6 +210,7 @@ function handleAutoCct(deps: CommandDeps) {
 
     const waitMs = commandThrottleDelayMs();
     const offDevices: LightDevice[] = [];
+    const disconnectedDevices: LightDevice[] = [];
     const activeDevices: LightDevice[] = [];
 
     const hasSleep = (o: unknown): o is { sleep: unknown } =>
@@ -218,14 +219,7 @@ function handleAutoCct(deps: CommandDeps) {
     const getSleepStatus = async (nodeId: string): Promise<boolean | undefined> => {
       return new Promise((resolve) => {
         let settled = false;
-        const timeout = setTimeout(() => {
-          if (!settled) {
-            settled = true;
-            resolve(undefined);
-          }
-        }, 3000);
-
-        controller.getLightSleepStatus?.(nodeId, (success: boolean, _message: string, data?: unknown) => {
+        const onReply = (success: boolean, _message: string, data?: unknown) => {
           if (settled) return;
           settled = true;
           clearTimeout(timeout);
@@ -283,21 +277,33 @@ function handleAutoCct(deps: CommandDeps) {
             }
           }
           resolve(undefined);
-        });
+        };
+        const timeout = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            controller.cancelCommandCallback?.(onReply);
+            resolve(undefined);
+          }
+        }, 3000);
+
+        controller.getLightSleepStatus?.(nodeId, onReply);
       });
     };
 
     const sleepChecks = await Promise.all(
       lightDevices.map(async (device) => {
         if (device.backend === 'ble') {
-          return { device, active: true };
+          const isDisconnected = device.disconnected === true;
+          return { device, active: !isDisconnected, disconnected: isDisconnected };
         }
         const sleep = await getSleepStatus(device.node_id as string);
-        return { device, active: sleep === false };
+        return { device, active: sleep === false, disconnected: false };
       })
     );
-    for (const { device, active } of sleepChecks) {
-      if (active) {
+    for (const { device, active, disconnected } of sleepChecks) {
+      if (disconnected) {
+        disconnectedDevices.push(device);
+      } else if (active) {
         activeDevices.push(device);
       } else {
         offDevices.push(device);
@@ -305,24 +311,31 @@ function handleAutoCct(deps: CommandDeps) {
     }
 
     if (activeDevices.length === 0) {
-      console.log(chalk.yellow('All discovered lights are off; nothing to update.'));
+      if (disconnectedDevices.length > 0 && offDevices.length === 0) {
+        console.log(chalk.yellow('All discovered lights are disconnected; nothing to update.'));
+      } else {
+        console.log(chalk.yellow('All discovered lights are off; nothing to update.'));
+      }
       if (offDevices.length > 0) {
         console.log(chalk.gray(`  Skipped ${offDevices.length} light(s) to avoid turning them on.`));
+      }
+      if (disconnectedDevices.length > 0) {
+        console.log(chalk.gray(`  Skipped ${disconnectedDevices.length} disconnected light(s).`));
       }
       await controller.disconnect();
       return;
     }
 
+    const skippedParts: string[] = [];
+    if (offDevices.length) skippedParts.push(`skipped ${offDevices.length} off light(s)`);
+    if (disconnectedDevices.length) skippedParts.push(`skipped ${disconnectedDevices.length} disconnected light(s)`);
     console.log(
       chalk.gray(
-        `  Updating ${activeDevices.length} light(s)${
-          offDevices.length ? `, skipped ${offDevices.length} off light(s)` : ''
-        }`
+        `  Updating ${activeDevices.length} light(s)${skippedParts.length ? `, ${skippedParts.join(', ')}` : ''}`
       )
     );
 
-    for (let i = 0; i < activeDevices.length; i++) {
-      const device = activeDevices[i];
+    const planned = activeDevices.map((device) => {
       const displayName =
         typeof device.device_name === 'string'
           ? device.device_name
@@ -345,6 +358,39 @@ function handleAutoCct(deps: CommandDeps) {
           : undefined;
       const deviceCct = automaticCctForDevice(result.cct, device.backend, minimumCct, maximumCct, config);
       const devicePercent = Math.min(percent, config.circadianMaxByLight?.[device.node_id] ?? 100);
+      return { device, displayName, deviceCct, devicePercent };
+    });
+
+    const allBle = planned.every((entry) => entry.device.backend === 'ble');
+    const batchResults =
+      allBle && planned.length > 1 && controller.applyAutomaticCctBatch
+        ? await controller.applyAutomaticCctBatch(
+            planned.map((entry) => ({
+              key: entry.device.node_id,
+              cct: entry.deviceCct,
+              intensity: entry.devicePercent * 10,
+            }))
+          )
+        : null;
+
+    if (batchResults) {
+      for (const { device, displayName, deviceCct, devicePercent } of planned) {
+        console.log(`  Setting ${displayName} (${device.node_id}) to ${deviceCct}K at ${devicePercent}%`);
+        const entry = batchResults[device.node_id];
+        if (!entry || !entry.ok) {
+          await controller.disconnect();
+          throw new Error(entry?.message || `Automatic CCT failed for ${displayName}`);
+        }
+        if (entry.data && typeof entry.data === 'object' && 'skipped' in entry.data && entry.data.skipped === true) {
+          console.log(chalk.gray(`  ${displayName}: ${entry.message}`));
+        }
+      }
+      await controller.disconnect();
+      return;
+    }
+
+    for (let i = 0; i < planned.length; i++) {
+      const { device, displayName, deviceCct, devicePercent } = planned[i];
 
       console.log(`  Setting ${displayName} (${device.node_id}) to ${deviceCct}K at ${devicePercent}%`);
       const set = controller.setAutomaticCCT?.bind(controller) ?? controller.setCCT.bind(controller);
@@ -355,7 +401,7 @@ function handleAutoCct(deps: CommandDeps) {
           callback(ok, message, data);
         })
       );
-      if (i < activeDevices.length - 1 && device.backend !== 'ble' && waitMs > 0) {
+      if (i < planned.length - 1 && device.backend !== 'ble' && waitMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, waitMs));
       }
     }

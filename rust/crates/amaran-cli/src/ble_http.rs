@@ -14,6 +14,20 @@ pub type Device = Map<String, Value>;
 pub type Data = Option<Value>;
 pub type CmdResult = Result<Data, String>;
 
+#[derive(Debug, Clone)]
+pub struct AutomaticBatchTarget {
+    pub key: String,
+    pub cct: f64,
+    pub intensity: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AutomaticBatchEntry {
+    pub ok: bool,
+    pub message: String,
+    pub data: Data,
+}
+
 /// Result of attempting to open the daemon's `/events` SSE stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SseConnectError {
@@ -672,6 +686,92 @@ impl BleHttp {
             }
         }
         Ok((message, result.cloned()))
+    }
+
+    /// Batched circadian write via `POST /auto-cct` when the daemon advertises
+    /// `features.automaticCctBatch`. Returns `Ok(None)` on older daemons so
+    /// callers can fall back to per-light `/lights/:id/auto-cct`.
+    pub async fn apply_automatic_cct_batch(
+        &self,
+        targets: &[AutomaticBatchTarget],
+    ) -> Result<Option<HashMap<String, AutomaticBatchEntry>>, String> {
+        if !self.has("automaticCctBatch") || targets.is_empty() {
+            return Ok(None);
+        }
+        let mut payload_targets = Vec::with_capacity(targets.len());
+        for target in targets {
+            let mut item = obj(cct_body(target.cct, Some(target.intensity))?);
+            item.insert("key".into(), json!(target.key));
+            payload_targets.push(Value::Object(item));
+        }
+        let body = json!({ "targets": payload_targets });
+        let response = self.request("/auto-cct", Method::POST, Some(&body)).await?;
+        if !ok_true(&response) {
+            return Err(error_or(&response, "Automatic CCT batch failed"));
+        }
+        let results_map = field(&response, "result")
+            .and_then(|r| field(r, "results"))
+            .and_then(Value::as_object)
+            .ok_or_else(|| zod_type_error("object", field(&response, "result"), &[]))?;
+
+        let has_applied = results_map.values().any(|entry| {
+            entry.get("error").is_none() && entry.get("skipped") == Some(&Value::Bool(false))
+        });
+        if has_applied && field(&response, "verified") != Some(&Value::Bool(true)) {
+            return Err("Automatic CCT was not verified".into());
+        }
+
+        let mut out = HashMap::with_capacity(targets.len());
+        for target in targets {
+            let Some(entry) = results_map.get(&target.key) else {
+                out.insert(
+                    target.key.clone(),
+                    AutomaticBatchEntry {
+                        ok: false,
+                        message: format!("Missing automatic CCT result for {}", target.key),
+                        data: None,
+                    },
+                );
+                continue;
+            };
+            if let Some(error) = entry.get("error").and_then(Value::as_str) {
+                out.insert(
+                    target.key.clone(),
+                    AutomaticBatchEntry {
+                        ok: false,
+                        message: error.to_string(),
+                        data: None,
+                    },
+                );
+                continue;
+            }
+            let message = parse_automatic_result(Some(entry))?;
+            let skipped = entry.get("skipped") == Some(&Value::Bool(true));
+            if !skipped {
+                let state = state_record(entry.get("state"))?;
+                let strategy = entry.get("strategy").and_then(Value::as_str);
+                let mode = state.get("mode").and_then(Value::as_str);
+                let is_num = |k: &str| state.get(k).is_some_and(Value::is_number);
+                let invalid = match strategy {
+                    Some("cct") => mode != Some("cct") || !is_num("cct"),
+                    Some("hsi") => mode != Some("hsi") || !is_num("hue") || !is_num("sat"),
+                    Some("off") => state.get("sleep") != Some(&Value::Bool(true)),
+                    _ => false,
+                };
+                if invalid {
+                    return Err("Automatic color-temperature control returned invalid state".into());
+                }
+            }
+            out.insert(
+                target.key.clone(),
+                AutomaticBatchEntry {
+                    ok: true,
+                    message,
+                    data: Some(entry.clone()),
+                },
+            );
+        }
+        Ok(Some(out))
     }
 
     pub async fn set_cct_and_intensity_for_all_lights(

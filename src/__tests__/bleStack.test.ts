@@ -2286,4 +2286,559 @@ describe('LocalLibrary runtime dirty-checking and batched persistence', () => {
     expect(link.states.get(10)?.intensity).toBe(400);
     await programs.close();
   });
+
+  it('skips disk rewrites in LocalLibrary.setNativeGroup when native configuration is unchanged', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'amaran-lib-native-noop-'));
+    dirs.push(dir);
+    const lib = new LocalLibrary(dir);
+    const file = path.join(dir, 'library.json');
+    const group = lib.createGroup('Studio');
+    lib.updateGroup(group.id, 'desk', false);
+    lib.setNativeGroup(group.id, { address: 0xc100, status: 'pending', managed: ['desk'] });
+
+    const sentinel = new Date('2000-01-01T00:00:00.000Z');
+    utimesSync(file, sentinel, sentinel);
+    lib.setNativeGroup(group.id, { address: 0xc100, status: 'pending', managed: ['desk'] });
+    expect(statSync(file).mtimeMs).toBe(sentinel.getTime());
+
+    lib.setNativeGroup(group.id, { address: 0xc100, status: 'ready', managed: ['desk'] });
+    expect(statSync(file).mtimeMs).toBeGreaterThan(sentinel.getTime());
+  });
+});
+
+describe('PR 12 batched auto-cct, scene fan batching, and pipelined productInfoBatch', () => {
+  it('serves POST /auto-cct with single disk commit, safety skips, and partial offline isolation', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'amaran-autocct-batch-'));
+    dirs.push(dir);
+    const fourConfig: MeshConfig = {
+      ...config,
+      lights: [
+        { key: 'l1', name: 'Light 1', mac: '', address: 6, model: '200x-s' },
+        { key: 'l2', name: 'Light 2', mac: '', address: 10, model: '150c' },
+        { key: 'l3', name: 'Light 3', mac: '', address: 14, model: '200x-s' },
+        { key: 'l4', name: 'Light 4', mac: '', address: 18, model: '150c' },
+        { key: 'l5', name: 'Light 5', mac: '', address: 22, model: '200x-s' },
+      ],
+    };
+    const states = new Map<number, FixtureState>(
+      fourConfig.lights.map((light) => [
+        light.address,
+        {
+          sleep: false,
+          intensity: 400,
+          mode: 'cct',
+          cct: 3200,
+          gm: light.model === '150c' ? 0 : undefined,
+          observedAt: new Date().toISOString(),
+        },
+      ])
+    );
+    const fans = new Map<number, FanState>(
+      fourConfig.lights.map((light) => [
+        light.address,
+        {
+          mode: light.key === 'l3' ? FAN_MODES.off : FAN_MODES.smart,
+          speed: light.key === 'l3' ? 0 : 1200,
+          temperature: light.key === 'l4' ? 90 : 38,
+          highTemperature: light.key === 'l4',
+          supported: {
+            silent: true,
+            low: true,
+            medium: true,
+            high: true,
+            off: true,
+            max: true,
+            smart: true,
+            manual: true,
+          },
+        },
+      ])
+    );
+    const link: MeshLink = {
+      ready: true,
+      connect: vi.fn(async () => undefined),
+      disconnect: vi.fn(async () => undefined),
+      readState: vi.fn(async (address: number) => {
+        if (address === 22) throw new Error('BLE access response timed out');
+        const s = states.get(address);
+        if (!s) throw new Error('Missing');
+        return { ...s, observedAt: new Date().toISOString() };
+      }),
+      readFan: vi.fn(async (address: number) => {
+        const f = fans.get(address);
+        if (!f) throw new Error('Missing');
+        return structuredClone(f);
+      }),
+      send: vi.fn(async (address: number, payload: Buffer) => {
+        const s = states.get(address);
+        if (!s) return;
+        if (payload[9] === 0x82 || payload[9] === 0x81) {
+          const reply = Buffer.from(payload);
+          reply[9] &= 127;
+          reply[1] |= 1;
+          reply[0] = reply.subarray(1).reduce((sum, byte) => sum + byte, 0) & 255;
+          const decoded = decodeState(reply);
+          if (decoded) states.set(address, decoded);
+        }
+      }),
+    };
+    const lib = new LocalLibrary(dir);
+    const updateSpy = vi.spyOn(lib, 'updateRuntime');
+    const ctrl = fastController(fourConfig, link, lib);
+    const server = createBleServer(ctrl, lib);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') throw new Error('Missing server address');
+    const base = `http://127.0.0.1:${addr.port}`;
+    try {
+      const health = (await (await fetch(`${base}/health`)).json()) as {
+        features: Record<string, boolean>;
+      };
+      expect(health.features.automaticCctBatch).toBe(true);
+
+      const resp = await fetch(`${base}/auto-cct`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          targets: [
+            { key: 'l1', kelvin: 5000, brightness: 60 },
+            { key: 'l2', kelvin: 2000, brightness: 20 },
+            { key: 'l3', kelvin: 5000, brightness: 60 },
+            { key: 'l4', kelvin: 5000, brightness: 60 },
+            { key: 'l5', kelvin: 5000, brightness: 60 },
+          ],
+        }),
+      });
+      expect(resp.status).toBe(200);
+      const body = (await resp.json()) as {
+        ok: boolean;
+        verified: boolean;
+        result: { results: Record<string, Record<string, unknown>> };
+      };
+      expect(body.ok).toBe(true);
+      expect(body.verified).toBe(true);
+      expect(Object.keys(body.result.results)).toEqual(['l1', 'l2', 'l3', 'l4', 'l5']);
+      expect(body.result.results.l1).toMatchObject({ skipped: false, strategy: 'cct', state: { cct: 5000 } });
+      expect(body.result.results.l2).toMatchObject({ skipped: false, strategy: 'hsi' });
+      expect(body.result.results.l3).toEqual({ skipped: true, reason: 'stopped-cooling' });
+      expect(body.result.results.l4).toEqual({ skipped: true, reason: 'thermal-protection' });
+      expect(body.result.results.l5).toMatchObject({ error: expect.stringContaining('timed out') });
+      expect(updateSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      await ctrl.stop();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('batches scene fan restore, skips non-effect pre-reads, and enforces thermal protection + Smart recovery', async () => {
+    const fourConfig: MeshConfig = {
+      ...config,
+      lights: [
+        { key: 'l1', name: 'Light 1', mac: '', address: 6, model: '200x-s' },
+        { key: 'l2', name: 'Light 2', mac: '', address: 10, model: '150c' },
+        { key: 'l3', name: 'Light 3', mac: '', address: 14, model: '200x-s' },
+        { key: 'l4', name: 'Light 4', mac: '', address: 18, model: '150c' },
+      ],
+    };
+    const states = new Map<number, FixtureState>(
+      fourConfig.lights.map((light) => [
+        light.address,
+        {
+          sleep: false,
+          intensity: 400,
+          mode: 'cct',
+          cct: 3200,
+          gm: light.model === '150c' ? 0 : undefined,
+          observedAt: new Date().toISOString(),
+        },
+      ])
+    );
+    const fans = new Map<number, FanState>(
+      fourConfig.lights.map((light) => [
+        light.address,
+        {
+          mode: FAN_MODES.smart,
+          speed: 1200,
+          temperature: 38,
+          highTemperature: false,
+          supported: {
+            silent: true,
+            low: true,
+            medium: true,
+            high: true,
+            off: true,
+            max: true,
+            smart: true,
+            manual: true,
+          },
+        },
+      ])
+    );
+    const delays: number[] = [];
+    let rejectFanAddress: number | undefined;
+    const link: MeshLink = {
+      ready: true,
+      connect: vi.fn(async () => undefined),
+      disconnect: vi.fn(async () => undefined),
+      readState: vi.fn(async (address: number) => {
+        const s = states.get(address);
+        if (!s) throw new Error('Missing');
+        return { ...s, observedAt: new Date().toISOString() };
+      }),
+      readFan: vi.fn(async (address: number) => {
+        const f = fans.get(address);
+        if (!f) throw new Error('Missing');
+        return structuredClone(f);
+      }),
+      send: vi.fn(async (address: number, payload: Buffer) => {
+        const s = states.get(address);
+        if (!s) return;
+        if (payload[9] === 0x89) {
+          const f = fans.get(address);
+          if (f && address !== rejectFanAddress && !f.highTemperature) {
+            f.mode = payload[8];
+            f.speed = payload[8] === FAN_MODES.off ? 0 : 1200;
+          }
+          return;
+        }
+        if (payload[9] === 0x8c) s.sleep = !payload[8];
+        else if (payload[9] === 0x82) {
+          const reply = Buffer.from(payload);
+          reply[9] &= 127;
+          reply[1] |= 1;
+          reply[0] = reply.subarray(1).reduce((sum, byte) => sum + byte, 0) & 255;
+          const decoded = decodeState(reply);
+          if (decoded) states.set(address, decoded);
+        }
+      }),
+    };
+    const lib = new LocalLibrary();
+    const ctrl = new VerifiedController(fourConfig, link, lib, {
+      delayMs: (ms) => {
+        delays.push(ms);
+        return Promise.resolve();
+      },
+    });
+
+    // smart -> silent: 1 shared 300ms fan settle + 1 shared 200ms lighting settle, 0 pre-read readState calls!
+    const scene = Object.fromEntries(
+      fourConfig.lights.map((light) => [
+        light.key,
+        {
+          sleep: false,
+          intensity: 600,
+          mode: 'cct' as const,
+          cct: 4500,
+          gm: light.model === '150c' ? 0 : undefined,
+          observedAt: new Date().toISOString(),
+          fan: { mode: 'silent' as const },
+        },
+      ])
+    );
+    await ctrl.restore(scene);
+    expect(delays).toEqual([300, 200]);
+    expect(vi.mocked(link.readState)).toHaveBeenCalledTimes(4); // verify only, zero pre-reads!
+    expect(lib.getSteady('l1')?.cct).toBe(4500);
+
+    // silent -> silent (no-op fan): 0 fan writes and 0 300ms sleeps!
+    delays.length = 0;
+    vi.mocked(link.send).mockClear();
+    await ctrl.restore(scene);
+    expect(delays).toEqual([200]);
+    expect(vi.mocked(link.send).mock.calls.filter(([, p]) => (p as Buffer)[9] === 0x89)).toHaveLength(0);
+
+    // Thermal protection refuses batched fan restore without attempting Smart recovery.
+    const hotFan = fans.get(10);
+    if (hotFan) hotFan.highTemperature = true;
+    await expect(ctrl.restore(scene)).rejects.toThrow('Thermal protection');
+    if (hotFan) hotFan.highTemperature = false;
+
+    // Unverified fan change triggers Smart automatic cooling recovery.
+    rejectFanAddress = 14;
+    const highScene = Object.fromEntries(
+      fourConfig.lights.map((light) => [light.key, { ...scene[light.key], fan: { mode: 'high' as const } }])
+    );
+    const l3Fan = fans.get(14);
+    if (l3Fan) l3Fan.mode = FAN_MODES.smart;
+    await expect(ctrl.restore(highScene)).rejects.toThrow('Smart automatic cooling is confirmed');
+  });
+
+  it('serves GET /lights/group:.../info and GET /lights/all/info via productInfoBatch', async () => {
+    const link = fakeLink();
+    Object.assign(link, {
+      readProductInfo: vi.fn(async () => ({
+        driverSoftware: 0,
+        driverHardware: 12,
+        controllerSoftware: 11,
+        controllerHardware: 13,
+        cctMin: 2700,
+        cctMax: 6500,
+        protocolVersion: 39,
+        effects: { manual: true, music: true, picker: true, program: true, touchbar: true },
+      })),
+    });
+    const ctrl = fastController(config, link);
+    const lib = new LocalLibrary();
+    const group = lib.createGroup('Studio');
+    lib.updateGroup(group.id, 'desk', false);
+    lib.updateGroup(group.id, 'back', false);
+    const server = createBleServer(ctrl, lib);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') throw new Error('Missing server address');
+    const base = `http://127.0.0.1:${addr.port}`;
+    try {
+      const groupResp = (await (await fetch(`${base}/lights/${encodeURIComponent(group.id)}/info`)).json()) as {
+        ok: boolean;
+        verified: boolean;
+        result: Record<string, unknown>;
+      };
+      expect(groupResp.ok).toBe(true);
+      expect(groupResp.verified).toBe(true);
+      expect(Object.keys(groupResp.result)).toEqual(['desk', 'back']);
+
+      const allResp = (await (await fetch(`${base}/lights/all/info`)).json()) as {
+        ok: boolean;
+        verified: boolean;
+        result: Record<string, unknown>;
+      };
+      expect(allResp.ok).toBe(true);
+      expect(allResp.verified).toBe(true);
+      expect(Object.keys(allResp.result)).toEqual(['desk', 'back']);
+    } finally {
+      await ctrl.stop();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('rejects stopped-cooling restore when LEDs are emitting (off and manual 0 RPM) without sending fan packets', async () => {
+    const link = fakeLink();
+    for (const light of config.lights) {
+      const fan = link.fans.get(light.address);
+      if (fan) {
+        fan.supported.off = true;
+        fan.supported.manual = true;
+      }
+      const state = link.states.get(light.address);
+      if (state) {
+        state.sleep = false;
+        state.intensity = 800;
+      }
+    }
+    const ctrl = fastController(config, link);
+
+    await expect(
+      ctrl.restore({
+        desk: {
+          sleep: false,
+          intensity: 800,
+          mode: 'cct',
+          cct: 4500,
+          observedAt: new Date().toISOString(),
+          fan: { mode: 'off' },
+        },
+      })
+    ).rejects.toThrow('stopped cooling');
+    expect(link.send.mock.calls.filter(([, p]) => p[9] === 0x89)).toHaveLength(0);
+
+    await expect(
+      ctrl.restore({
+        desk: {
+          sleep: false,
+          intensity: 800,
+          mode: 'cct',
+          cct: 4500,
+          observedAt: new Date().toISOString(),
+          fan: { mode: 'manual', rpm: 0 },
+        },
+      })
+    ).rejects.toThrow('stopped cooling');
+    expect(link.send.mock.calls.filter(([, p]) => p[9] === 0x89)).toHaveLength(0);
+
+    // Sleeping scene with stopped cooling succeeds with zero extra readState calls beyond lighting verification.
+    link.readState.mockClear();
+    link.send.mockClear();
+    await ctrl.restore({
+      desk: {
+        sleep: true,
+        intensity: 800,
+        mode: 'cct',
+        cct: 4500,
+        observedAt: new Date().toISOString(),
+        fan: { mode: 'off' },
+      },
+    });
+    expect(link.fans.get(6)?.mode).toBe(FAN_MODES.off);
+    // 3 lighting verify reads (phase1 cct@0, power off, sleep brightness=800), zero extra stopped-fan lighting reads.
+    expect(link.readState).toHaveBeenCalledTimes(3);
+  });
+
+  it('recovers sibling fixtures to Smart on multi-light verification failure, thermal error, and mid-settle abort', async () => {
+    const makePairLink = () => {
+      const link = fakeLink();
+      for (const light of config.lights) {
+        const state = link.states.get(light.address);
+        if (state) state.sleep = false;
+        const fan = link.fans.get(light.address);
+        if (fan) {
+          fan.supported.high = true;
+          fan.supported.silent = true;
+          fan.supported.medium = true;
+          fan.supported.smart = true;
+        }
+      }
+      return link;
+    };
+    const sceneWithFan = (mode: 'high' | 'silent') =>
+      Object.fromEntries(
+        config.lights.map((light) => [
+          light.key,
+          {
+            sleep: false,
+            intensity: 500,
+            mode: 'cct' as const,
+            cct: 4500,
+            gm: light.model === '150c' ? 0 : undefined,
+            observedAt: new Date().toISOString(),
+            fan: { mode },
+          },
+        ])
+      );
+
+    // (a) Light A and Light B both fail verification: BOTH must receive Smart recovery.
+    {
+      const link = makePairLink();
+      for (const light of config.lights) {
+        const fan = link.fans.get(light.address);
+        if (fan) fan.mode = FAN_MODES.medium;
+      }
+      const origSend = link.send.getMockImplementation();
+      if (!origSend) throw new Error('Missing send');
+      link.send.mockImplementation(async (address: number, payload: Buffer) => {
+        if (payload[9] === 0x89 && payload[8] === FAN_MODES.high) return;
+        await origSend(address, payload);
+      });
+      const ctrl = fastController(config, link);
+      await expect(ctrl.restore(sceneWithFan('high'))).rejects.toThrow('Smart automatic cooling is confirmed');
+      const smartSends = link.send.mock.calls
+        .filter(([, p]) => p[9] === 0x89 && p[8] === FAN_MODES.smart)
+        .map(([address]) => address);
+      expect(smartSends).toEqual([6, 10]);
+      expect(link.fans.get(6)?.mode).toBe(FAN_MODES.smart);
+      expect(link.fans.get(10)?.mode).toBe(FAN_MODES.smart);
+    }
+
+    // (b) Light A hits highTemperature thermal error while Light B fails verification:
+    // Light B still receives Smart recovery, Light A is untouched, and FanThermalError is thrown.
+    {
+      const link = makePairLink();
+      for (const light of config.lights) {
+        const fan = link.fans.get(light.address);
+        if (fan) fan.mode = FAN_MODES.medium;
+      }
+      const origSend = link.send.getMockImplementation();
+      if (!origSend) throw new Error('Missing send');
+      link.send.mockImplementation(async (address: number, payload: Buffer) => {
+        if (payload[9] === 0x89 && payload[8] === FAN_MODES.high) {
+          if (address === 6) {
+            const fan = link.fans.get(6);
+            if (fan) fan.highTemperature = true;
+          }
+          return;
+        }
+        await origSend(address, payload);
+      });
+      const ctrl = fastController(config, link);
+      await expect(ctrl.restore(sceneWithFan('high'))).rejects.toThrow('Thermal protection');
+      const smartSends = link.send.mock.calls
+        .filter(([, p]) => p[9] === 0x89 && p[8] === FAN_MODES.smart)
+        .map(([address]) => address);
+      expect(smartSends).toEqual([10]);
+      expect(link.fans.get(10)?.mode).toBe(FAN_MODES.smart);
+    }
+
+    // (c) Signal aborts during the 300ms settle after sending to 2 lights:
+    // BOTH lights receive Smart recovery before abort error is returned.
+    {
+      const link = makePairLink();
+      const abort = new AbortController();
+      const ctrl = new VerifiedController(config, link, undefined, {
+        delayMs: (ms: number, sig?: AbortSignal) => {
+          if (ms === 300 && sig) {
+            abort.abort(new Error('aborted during settle'));
+            sig.throwIfAborted();
+          }
+          return Promise.resolve();
+        },
+      });
+      await expect(ctrl.restore(sceneWithFan('silent'), abort.signal)).rejects.toThrow(
+        /aborted during settle.*Smart automatic cooling is confirmed/
+      );
+      const smartSends = link.send.mock.calls
+        .filter(([, p]) => p[9] === 0x89 && p[8] === FAN_MODES.smart)
+        .map(([address]) => address);
+      expect(smartSends).toEqual([6, 10]);
+      expect(link.fans.get(6)?.mode).toBe(FAN_MODES.smart);
+      expect(link.fans.get(10)?.mode).toBe(FAN_MODES.smart);
+    }
+  });
+
+  it('commits pending automaticOff and steady updates to library.json on early abort or BleUnavailableError', async () => {
+    const twoWhiteConfig: MeshConfig = {
+      ...config,
+      lights: [
+        { key: 'l1', name: 'White 1', address: 6, mac: '', model: '200x-s' },
+        { key: 'l2', name: 'White 2', address: 10, mac: '', model: '200x-s' },
+      ],
+    };
+
+    for (const mode of ['abort', 'unavailable'] as const) {
+      const dir = mkdtempSync(path.join(tmpdir(), `amaran-autocct-commit-${mode}-`));
+      dirs.push(dir);
+      const lib = new LocalLibrary(dir);
+      const link = fakeLink();
+      for (const light of twoWhiteConfig.lights) {
+        const state = link.states.get(light.address);
+        if (state) {
+          state.sleep = false;
+          state.cct = 4000;
+          state.intensity = 500;
+        }
+      }
+      const abort = new AbortController();
+      const origSend = link.send.getMockImplementation();
+      if (!origSend) throw new Error('Missing send');
+      link.send.mockImplementation(async (address: number, payload: Buffer) => {
+        if (address === 10) {
+          if (mode === 'abort') {
+            abort.abort(new Error('cancelled on light 2'));
+            throw abort.signal.reason;
+          }
+          throw new BleUnavailableError('Bluetooth adapter offline', 1000);
+        }
+        await origSend(address, payload);
+      });
+
+      const ctrl = fastController(twoWhiteConfig, link, lib);
+      const call = ctrl.automaticCctBatch(
+        [
+          { key: 'l1', kelvin: 2000, brightness: 50 },
+          { key: 'l2', kelvin: 2000, brightness: 50 },
+        ],
+        abort.signal
+      );
+      if (mode === 'abort') {
+        await expect(call).rejects.toThrow('cancelled on light 2');
+      } else {
+        await expect(call).rejects.toBeInstanceOf(BleUnavailableError);
+      }
+
+      const persisted = JSON.parse(readFileSync(path.join(dir, 'library.json'), 'utf8')) as {
+        automaticOff?: Record<string, boolean>;
+      };
+      expect(persisted.automaticOff?.l1).toBe(true);
+      const reloaded = new LocalLibrary(dir);
+      expect(reloaded.getAutomaticOff('l1')).toBe(true);
+    }
+  });
 });

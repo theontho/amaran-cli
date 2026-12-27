@@ -695,7 +695,7 @@ describe('PR 9 BLE pipeline, crypto reuse, library saves, and server safety', ()
     const ctrl = new VerifiedController(cfg, link, new LocalLibrary(), { delayMs: async () => undefined });
 
     // light-1 has invalid gm (throws inside planAutomaticTarget); light-2 is valid and must still succeed!
-    const outcomes = await ctrl.automaticCctBatch([
+    const outcomes = await ctrl.automaticCctScheduledBatch([
       { key: 'light-1', body: { kelvin: 4400, brightness: 60, gm: 999 } },
       { key: 'light-2', body: { kelvin: 4400, brightness: 60 } },
     ]);

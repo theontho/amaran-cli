@@ -21,7 +21,7 @@ type AutomaticResult = { skipped: true; reason: string } | { skipped: false; str
 export interface CircadianSchedulerDeps {
   controller: {
     automaticCct(key: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<AutomaticResult>;
-    automaticCctBatch?(
+    automaticCctScheduledBatch?(
       targets: Array<{ key: string; body: Record<string, unknown> }>,
       signal?: AbortSignal
     ): Promise<Record<string, AutomaticCctBatchOutcome>>;
@@ -164,10 +164,10 @@ export class CircadianScheduler {
       };
 
       const remainingSequential: MeshLight[] = [];
-      if (this.deps.controller.automaticCctBatch && nonSilent.length > 0) {
+      if (this.deps.controller.automaticCctScheduledBatch && nonSilent.length > 0) {
         abort.signal.throwIfAborted();
         const planned = nonSilent.map((light) => ({ light, ...targetFor(light) }));
-        const batchOutcomes = await this.deps.controller.automaticCctBatch(
+        const batchOutcomes = await this.deps.controller.automaticCctScheduledBatch(
           planned.map(({ light, kelvin, brightness }) => ({ key: light.key, body: { kelvin, brightness } })),
           abort.signal
         );
