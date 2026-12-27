@@ -40,6 +40,7 @@ export default class BleHttpController {
   private readonly apiKey?: string;
   private devices: Device[] = [];
   private features: NonNullable<BleLightsResponse['features']> = {};
+  private initialHealth?: BleLightsResponse;
 
   constructor(baseUrl = DEFAULT_BLE_URL, apiKey?: string) {
     this.baseUrl = trimTrailingSlashes(baseUrl);
@@ -58,6 +59,54 @@ export default class BleHttpController {
 
   public getDevices(): Device[] {
     return this.devices;
+  }
+
+  public getInitialHealth(): BleLightsResponse | undefined {
+    return this.initialHealth;
+  }
+
+  public getDeviceCapabilities(nodeId: string, callback?: CommandCallback): void {
+    const device = this.devices.find((entry) => entry.node_id === nodeId || entry.id === nodeId);
+    if (!device) {
+      callback?.(false, `Device "${nodeId}" not found`);
+      return;
+    }
+    const capabilities = typeof device.capabilities === 'object' && device.capabilities ? device.capabilities : {};
+    callback?.(true, 'OK', { data: { ...device, ...capabilities } });
+  }
+
+  public async getBulkNodeConfigs(devices: Device[]): Promise<Map<string, Record<string, unknown>> | null> {
+    const activeCount = devices.filter((device) => Boolean(device.node_id) && device.disconnected !== true).length;
+    if (!this.features.state || !this.features.dashboardStatus || activeCount <= 1) {
+      return null;
+    }
+    let response: BleCommandResponse;
+    try {
+      response = await this.request<BleCommandResponse>('/dashboard/status', { method: 'GET' });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (message.startsWith('Unable to reach BLE backend') || message.startsWith('BLE backend request timed out')) {
+        throw error;
+      }
+      return null;
+    }
+    if (response.ok !== true) {
+      return null;
+    }
+    const result = z.object({ lighting: z.record(z.unknown()).optional() }).parse(response.result ?? {});
+    const lighting = result.lighting ?? {};
+    const configs = new Map<string, Record<string, unknown>>();
+
+    for (const device of devices) {
+      const nodeId = device.node_id;
+      if (!nodeId || device.disconnected === true) continue;
+      if (Object.hasOwn(lighting, nodeId) && lighting[nodeId] !== undefined && lighting[nodeId] !== null) {
+        const capabilities = typeof device.capabilities === 'object' && device.capabilities ? device.capabilities : {};
+        configs.set(nodeId, { ...device, ...capabilities, ...this.stateRecord(lighting[nodeId]) });
+      }
+    }
+
+    return configs;
   }
 
   public getFixtureList(callback?: CommandCallback) {
@@ -738,6 +787,7 @@ export default class BleHttpController {
     if (response.ok !== true) {
       throw new Error(response.error || 'BLE backend returned an error');
     }
+    this.initialHealth = response;
     const lights = z
       .array(
         z
@@ -799,9 +849,30 @@ export default class BleHttpController {
       this.unsupported(callback);
       return;
     }
-    if (this.features.batch && command !== 'toggle') {
-      await this.batch('all', command, body, false, callback);
-      return;
+    if (this.features.batch) {
+      if (command !== 'toggle') {
+        await this.batch('all', command, body, false, callback);
+        return;
+      }
+      const batchResult = await this.executeCommand('/batch', {
+        targets: 'all',
+        action: command,
+        args: body,
+        broadcast: false,
+      });
+      if (batchResult.success) {
+        callback?.(true, batchResult.message, batchResult.data);
+        return;
+      }
+      if (
+        batchResult.message.includes('delivery interrupted') ||
+        batchResult.message.includes('Partial batch failure') ||
+        batchResult.message.startsWith('Unable to reach BLE backend') ||
+        batchResult.message.startsWith('BLE backend request timed out')
+      ) {
+        callback?.(false, batchResult.message, batchResult.data);
+        return;
+      }
     }
     const targets = this.devices.flatMap((device) => {
       if (device.device_type === 'ble-group' || device.disconnected === true) return [];

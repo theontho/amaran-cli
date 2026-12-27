@@ -565,3 +565,175 @@ fn programs_poll_until_completion_or_return_in_background() {
         "Error: Use jobs list, jobs status ID, or jobs stop ID\n"
     );
 }
+
+#[test]
+fn ble_status_skips_hsi_double_read_and_uses_bulk_dashboard_status() {
+    // 1. Without dashboardStatus: 1 GET /lights/:id/state per light, even for HSI (no fallback getCCT double-read).
+    let daemon = state_daemon();
+    let cli = Cli::new();
+    let run = cli.run(&["status", "-u", &daemon.url]);
+    assert_eq!(run.status, 0, "{}", run.output());
+    let urls: Vec<String> = daemon.requests().into_iter().map(|r| r.url).collect();
+    assert_eq!(urls.len(), 3, "expected 1 health + 2 state reads: {urls:?}");
+    assert_eq!(urls[0], "/");
+    assert!(urls.contains(&"/lights/key/state".to_string()));
+    assert!(urls.contains(&"/lights/back/state".to_string()));
+
+    // 2. With dashboardStatus: 1 GET / + 1 GET /dashboard/status total (0 per-light state reads).
+    let bulk_daemon = FakeDaemon::start(|req| {
+        let mut base = health(json!({ "state": true, "dashboardStatus": true }));
+        base["lights"][0]["capabilities"] =
+            json!({ "cct_support": true, "cct_min": 2500, "cct_max": 7500, "gm_support": true });
+        let key = json!({ "sleep": false, "intensity": 455, "mode": "cct", "cct": 5600, "gm": 10, "observedAt": "t" });
+        let back = json!({ "sleep": true, "intensity": 200, "mode": "hsi", "hue": 120, "sat": 80, "observedAt": "t" });
+        match req.url.as_str() {
+            "/" => Response::json(base),
+            "/dashboard/status" => Response::json(json!({
+                "ok": true,
+                "verified": true,
+                "result": {
+                    "version": 1,
+                    "updatedAt": "t",
+                    "connected": true,
+                    "lighting": { "key": key, "back": back },
+                    "fans": {},
+                    "simulatedCct": {},
+                    "estimatedLux": {},
+                }
+            })),
+            _ => Response::status(404, r#"{"ok":false,"error":"not found"}"#),
+        }
+    });
+    let bulk_run = cli.run(&["status", "-u", &bulk_daemon.url]);
+    assert_eq!(bulk_run.status, 0, "{}", bulk_run.output());
+    assert_eq!(bulk_run.stdout, run.stdout);
+    let bulk_urls: Vec<String> = bulk_daemon.requests().into_iter().map(|r| r.url).collect();
+    assert_eq!(bulk_urls, vec!["/", "/dashboard/status"]);
+}
+
+#[test]
+fn ble_info_performs_zero_live_ble_reads() {
+    let daemon = state_daemon();
+    let cli = Cli::new();
+    let run = cli.run(&["info", "-u", &daemon.url]);
+    assert_eq!(run.status, 0, "{}", run.output());
+    assert!(run.stdout.contains("Capabilities for Key Light (key):"));
+    assert!(run.stdout.contains("Capabilities for Back Light (back):"));
+    let urls: Vec<String> = daemon.requests().into_iter().map(|r| r.url).collect();
+    assert_eq!(urls, vec!["/"]);
+}
+
+#[test]
+fn ble_health_dashboard_and_wait_ready_reuse_initial_health_request() {
+    let daemon = basic_daemon(json!({ "library": true }));
+    let cli = Cli::new();
+
+    let health = cli.run(&["ble", "health", "-u", &daemon.url]);
+    assert_eq!(health.status, 0, "{}", health.output());
+    assert_eq!(
+        daemon
+            .requests()
+            .into_iter()
+            .map(|r| r.url)
+            .collect::<Vec<_>>(),
+        vec!["/"]
+    );
+
+    let daemon2 = basic_daemon(json!({ "library": true }));
+    let dash = cli.run(&["ble", "dashboard", "-u", &daemon2.url]);
+    assert_eq!(dash.status, 0, "{}", dash.output());
+    assert_eq!(
+        daemon2
+            .requests()
+            .into_iter()
+            .map(|r| r.url)
+            .collect::<Vec<_>>(),
+        vec!["/"]
+    );
+
+    let daemon3 = basic_daemon(json!({ "library": true }));
+    let ready = cli.run(&["ble", "wait-ready", "-u", &daemon3.url]);
+    assert_eq!(ready.status, 0, "{}", ready.output());
+    assert_eq!(
+        daemon3
+            .requests()
+            .into_iter()
+            .map(|r| r.url)
+            .collect::<Vec<_>>(),
+        vec!["/"]
+    );
+}
+
+#[test]
+fn ble_status_skips_bulk_for_single_light_and_falls_back_when_bulk_errors() {
+    let key = json!({ "sleep": false, "intensity": 455, "mode": "cct", "cct": 5600, "gm": 10, "observedAt": "t" });
+    let back = json!({ "sleep": true, "intensity": 200, "mode": "hsi", "hue": 120, "sat": 80, "observedAt": "t" });
+
+    // 1. Single connected light skips /dashboard/status and uses /lights/:id/state directly.
+    let single_key = key.clone();
+    let single_daemon = FakeDaemon::start(move |req| {
+        let mut base = health(json!({ "state": true, "dashboardStatus": true }));
+        base["lights"] = json!([base["lights"][0]]);
+        match req.url.as_str() {
+            "/" => Response::json(base),
+            "/lights/key/state" => {
+                Response::json(json!({ "ok": true, "verified": true, "result": single_key }))
+            }
+            _ => Response::status(500, r#"{"ok":false,"error":"unexpected request"}"#),
+        }
+    });
+    let single_run = Cli::new().run(&["status", "-u", &single_daemon.url]);
+    assert_eq!(single_run.status, 0, "{}", single_run.output());
+    let single_urls: Vec<String> = single_daemon
+        .requests()
+        .into_iter()
+        .map(|r| r.url)
+        .collect();
+    assert_eq!(single_urls, vec!["/", "/lights/key/state"]);
+
+    // 2. Multi-light /dashboard/status HTTP 503 falls back cleanly to per-light state reads.
+    let fallback_daemon = FakeDaemon::start(move |req| {
+        let base = health(json!({ "state": true, "dashboardStatus": true }));
+        match req.url.as_str() {
+            "/" => Response::json(base),
+            "/dashboard/status" => Response::status(
+                503,
+                r#"{"ok":false,"error":"Dashboard readback timed out"}"#,
+            ),
+            "/lights/key/state" => {
+                Response::json(json!({ "ok": true, "verified": true, "result": key }))
+            }
+            "/lights/back/state" => {
+                Response::json(json!({ "ok": true, "verified": true, "result": back }))
+            }
+            _ => Response::status(404, r#"{"ok":false,"error":"not found"}"#),
+        }
+    });
+    let fallback_run = Cli::new().run(&["status", "-u", &fallback_daemon.url]);
+    assert_eq!(fallback_run.status, 0, "{}", fallback_run.output());
+    let mut fallback_urls: Vec<String> = fallback_daemon
+        .requests()
+        .into_iter()
+        .map(|r| r.url)
+        .collect();
+    assert_eq!(fallback_urls[0], "/");
+    assert_eq!(fallback_urls[1], "/dashboard/status");
+    let mut rest = fallback_urls.split_off(2);
+    rest.sort();
+    assert_eq!(rest, vec!["/lights/back/state", "/lights/key/state"]);
+}
+
+#[test]
+fn toggle_all_routes_through_batch_when_supported() {
+    let daemon = basic_daemon(json!({ "batch": true, "toggle": true }));
+    let run = Cli::new().run(&["toggle", "all", "-u", &daemon.url]);
+    assert_eq!(run.status, 0, "{}", run.output());
+    assert_eq!(
+        daemon.commands(),
+        vec![post(
+            "/batch",
+            json!({ "targets": "all", "action": "toggle", "args": {}, "broadcast": false }),
+            None
+        )]
+    );
+}

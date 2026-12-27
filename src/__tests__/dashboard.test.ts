@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createContext, Script } from 'node:vm';
@@ -61,6 +61,61 @@ describe('DashboardStore', () => {
     });
     expect(JSON.parse(readFileSync(path.join(directory, 'dashboard-status.json'), 'utf8'))).toMatchObject({
       connected: true,
+    });
+  });
+
+  it('skips disk rewrites when saveStatus receives an unchanged snapshot and writes on change', () => {
+    const directory = mkdtempSync(path.join(tmpdir(), 'amaran-dashboard-'));
+    directories.push(directory);
+    const store = new DashboardStore(directory, ['desk', 'back']);
+    const statusFile = path.join(directory, 'dashboard-status.json');
+
+    const snapshot = (intensity: number, timestamp: string) => ({
+      version: 1 as const,
+      updatedAt: timestamp,
+      connected: true,
+      lighting: {
+        desk: {
+          sleep: false,
+          intensity,
+          mode: 'cct' as const,
+          cct: 4500,
+          observedAt: timestamp,
+        },
+      },
+      fans: {},
+      simulatedCct: { desk: null },
+      estimatedLux: { desk: 3000 },
+    });
+
+    store.saveStatus(snapshot(500, '2026-01-01T12:00:00.000Z'));
+    const sentinel = new Date('2000-01-01T00:00:00.000Z');
+    utimesSync(statusFile, sentinel, sentinel);
+
+    // Repeating an identical lighting/fan/lux/connected snapshot updates memory without rewriting disk.
+    const unchanged = store.saveStatus(snapshot(500, '2026-01-01T12:00:10.000Z'));
+    expect(unchanged.updatedAt).toBe('2026-01-01T12:00:10.000Z');
+    expect(store.getStatus()?.updatedAt).toBe('2026-01-01T12:00:10.000Z');
+    expect(statSync(statusFile).mtimeMs).toBe(sentinel.getTime());
+    expect(JSON.parse(readFileSync(statusFile, 'utf8'))).toMatchObject({
+      updatedAt: '2026-01-01T12:00:00.000Z',
+    });
+
+    // Invalid timestamps or unknown fields are still rejected.
+    expect(() => store.saveStatus(snapshot(500, 'not-a-timestamp'))).toThrow();
+    expect(() =>
+      store.saveStatus({ ...snapshot(500, '2026-01-01T12:00:15.000Z'), extra: 1 } as unknown as ReturnType<
+        typeof snapshot
+      >)
+    ).toThrow();
+    expect(statSync(statusFile).mtimeMs).toBe(sentinel.getTime());
+
+    // Once a fixture field changes, dashboard-status.json is persisted again.
+    store.saveStatus(snapshot(700, '2026-01-01T12:00:20.000Z'));
+    expect(statSync(statusFile).mtimeMs).toBeGreaterThan(sentinel.getTime());
+    expect(JSON.parse(readFileSync(statusFile, 'utf8'))).toMatchObject({
+      updatedAt: '2026-01-01T12:00:20.000Z',
+      lighting: { desk: { intensity: 700 } },
     });
   });
 

@@ -2,6 +2,7 @@
 //! HTTP API. Every TypeScript callback `(success, message, data)` becomes a
 //! [`CmdResult`]: `Ok(data)` or `Err(message)`, where `None` data means `undefined`.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use reqwest::Method;
@@ -12,6 +13,15 @@ use crate::js::{self, encode_uri_component as enc};
 pub type Device = Map<String, Value>;
 pub type Data = Option<Value>;
 pub type CmdResult = Result<Data, String>;
+
+/// Result of attempting to open the daemon's `/events` SSE stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SseConnectError {
+    /// Endpoint returned 404/405 (older daemon without SSE support).
+    Unsupported(u16),
+    /// Transient transport, timeout, or HTTP error.
+    Transient(String),
+}
 
 pub const DEFAULT_BLE_URL: &str = "http://localhost:2708";
 const REQUEST_TIMEOUT_MS: u64 = 60_000;
@@ -81,6 +91,7 @@ pub struct BleHttp {
     client: reqwest::Client,
     devices: Vec<Device>,
     features: Map<String, Value>,
+    initial_health: Option<Value>,
 }
 
 impl BleHttp {
@@ -100,6 +111,7 @@ impl BleHttp {
             client,
             devices: Vec::new(),
             features: Map::new(),
+            initial_health: None,
         }
     }
 
@@ -111,6 +123,10 @@ impl BleHttp {
 
     pub fn devices(&self) -> &[Device] {
         &self.devices
+    }
+
+    pub fn initial_health(&self) -> Option<&Value> {
+        self.initial_health.as_ref()
     }
 
     fn has(&self, feature: &str) -> bool {
@@ -266,6 +282,7 @@ impl BleHttp {
         }
         self.features = features;
         self.devices = devices;
+        self.initial_health = Some(response);
         Ok(())
     }
 
@@ -351,8 +368,22 @@ impl BleHttp {
         if !self.supports_command(command) {
             return Err(UNSUPPORTED_MESSAGE.into());
         }
-        if self.has("batch") && command != "toggle" {
-            return self.batch(json!("all"), command, body, false).await;
+        if self.has("batch") {
+            if command != "toggle" {
+                return self.batch(json!("all"), command, body, false).await;
+            }
+            match self.batch(json!("all"), command, body.clone(), false).await {
+                Ok(data) => return Ok(data),
+                Err(message) => {
+                    if message.contains("delivery interrupted")
+                        || message.contains("Partial batch failure")
+                        || message.starts_with("Unable to reach BLE backend")
+                        || message.starts_with("BLE backend request timed out")
+                    {
+                        return Err(message);
+                    }
+                }
+            }
         }
         let targets: Vec<(String, String)> = self
             .devices
@@ -438,6 +469,54 @@ impl BleHttp {
             return Err(error_or(&response, "BLE backend returned an error"));
         }
         Ok(response.get("result").cloned())
+    }
+
+    pub async fn open_events_stream(&self) -> Result<reqwest::Response, SseConnectError> {
+        let url = format!("{}/events", self.base_url);
+        let mut builder = self
+            .client
+            .get(&url)
+            .header("accept", "text/event-stream")
+            .header("cache-control", "no-cache");
+        if let Some(key) = self.api_key.as_deref().filter(|k| !k.is_empty()) {
+            builder = builder.header("authorization", format!("Bearer {key}"));
+        }
+        let response = tokio::time::timeout(Duration::from_secs(10), builder.send())
+            .await
+            .map_err(|_| {
+                SseConnectError::Transient(format!(
+                    "Timed out connecting to BLE SSE stream at {url}"
+                ))
+            })?
+            .map_err(|err| {
+                SseConnectError::Transient(format!(
+                    "Unable to connect to BLE SSE stream at {url}: {err}"
+                ))
+            })?;
+        let status = response.status();
+        if status.as_u16() == 404 || status.as_u16() == 405 {
+            return Err(SseConnectError::Unsupported(status.as_u16()));
+        }
+        if !status.is_success() {
+            return Err(SseConnectError::Transient(format!(
+                "BLE SSE stream HTTP {}",
+                status.as_u16()
+            )));
+        }
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !content_type
+            .to_ascii_lowercase()
+            .contains("text/event-stream")
+        {
+            return Err(SseConnectError::Transient(format!(
+                "BLE SSE stream unexpected content-type: {content_type}"
+            )));
+        }
+        Ok(response)
     }
 
     pub async fn post_light_action(&self, key: &str, action: &str, body: Value) -> CmdResult {
@@ -634,6 +713,89 @@ impl BleHttp {
     pub async fn set_color_for_all_lights(&self, color: &str, intensity: Option<f64>) -> CmdResult {
         let body = with_brightness(json!({ "color": color }), intensity)?;
         self.post_each_light_command("color", body).await
+    }
+
+    pub fn get_device_capabilities(&self, node_id: &str) -> CmdResult {
+        let Some(device) = self.devices.iter().find(|d| {
+            d.get("node_id").and_then(Value::as_str) == Some(node_id)
+                || d.get("id").and_then(Value::as_str) == Some(node_id)
+        }) else {
+            return Err(format!("Device \"{node_id}\" not found"));
+        };
+        let mut merged = device.clone();
+        if let Some(Value::Object(caps)) = device.get("capabilities") {
+            for (k, v) in caps {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        Ok(Some(json!({ "data": merged })))
+    }
+
+    pub async fn get_bulk_node_configs(
+        &self,
+        devices: &[Device],
+    ) -> Result<Option<HashMap<String, Map<String, Value>>>, String> {
+        let active_count = devices
+            .iter()
+            .filter(|device| {
+                device.get("disconnected") != Some(&Value::Bool(true))
+                    && device
+                        .get("node_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| !id.is_empty())
+            })
+            .count();
+        if !self.has("state") || !self.has("dashboardStatus") || active_count <= 1 {
+            return Ok(None);
+        }
+        let status = match self.request("/dashboard/status", Method::GET, None).await {
+            Ok(response) => {
+                if !ok_true(&response) {
+                    return Ok(None);
+                }
+                response.get("result").cloned()
+            }
+            Err(message) => {
+                if message.starts_with("Unable to reach BLE backend")
+                    || message.starts_with("BLE backend request timed out")
+                {
+                    return Err(message);
+                }
+                return Ok(None);
+            }
+        };
+        let lighting = status
+            .as_ref()
+            .and_then(|value| field(value, "lighting"))
+            .and_then(Value::as_object);
+        let mut configs = HashMap::new();
+
+        for device in devices {
+            if device.get("disconnected") == Some(&Value::Bool(true)) {
+                continue;
+            }
+            let Some(node_id) = device
+                .get("node_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            else {
+                continue;
+            };
+            if let Some(raw_state) = lighting.and_then(|map| map.get(node_id)) {
+                let mut merged = device.clone();
+                if let Some(Value::Object(caps)) = device.get("capabilities") {
+                    for (k, v) in caps {
+                        merged.insert(k.clone(), v.clone());
+                    }
+                }
+                for (k, v) in state_record(Some(raw_state))? {
+                    merged.insert(k, v);
+                }
+                configs.insert(node_id.to_string(), merged);
+            }
+        }
+
+        Ok(Some(configs))
     }
 
     pub async fn get_node_config(&self, node_id: &str) -> CmdResult {

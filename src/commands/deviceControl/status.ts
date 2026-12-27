@@ -85,6 +85,96 @@ function printDeviceStatus(device: Device, config: NodeConfig | undefined) {
   }
 }
 
+async function fetchDeviceStatus(
+  device: Device,
+  controller: Parameters<Parameters<typeof runDeviceAction>[1]>[1],
+  options: CommandOptions,
+  single: boolean
+): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const nodeId = device.node_id as string;
+    controller.getNodeConfig(nodeId, async (success: boolean, message: string, data?: unknown) => {
+      if (!success && device.backend === 'ble') {
+        reject(new Error(message));
+        return;
+      }
+      let config: Record<string, unknown> = {};
+
+      if (success) {
+        config =
+          ((data as Record<string, unknown>)?.data as Record<string, unknown>) ||
+          (data as Record<string, unknown>) ||
+          {};
+      } else if (single && options.debug) {
+        console.log(chalk.gray(`getNodeConfig failed/incomplete for ${nodeId}, trying individual getters...`));
+      }
+
+      // BLE /lights/:id/state already returns the complete fixture state; skip redundant fallback reads.
+      if (device.backend === 'ble' || (single && device.device_type === 'ble-group')) {
+        resolve(config);
+        return;
+      }
+
+      // Fallback: Fetch specific states if missing from Desktop config
+      const promises: Promise<void>[] = [];
+
+      // 1. Power State (Sleep)
+      if (config.sleep === undefined) {
+        promises.push(
+          new Promise<void>((r) => {
+            controller.getLightSleepStatus(nodeId, (ok, _msg, d) => {
+              if (ok) {
+                const inner = (d as Record<string, unknown>)?.data ?? d;
+                const val = typeof inner === 'boolean' ? inner : (inner as Record<string, unknown>)?.sleep;
+                if (val !== undefined) config.sleep = val;
+              }
+              r();
+            });
+          })
+        );
+      }
+
+      // 2. CCT
+      if (config.cct === undefined) {
+        promises.push(
+          new Promise<void>((r) => {
+            controller.getCCT(nodeId, (ok, _msg, d) => {
+              if (ok) {
+                const inner = (d as Record<string, unknown>)?.data ?? d;
+                const val = typeof inner === 'number' ? inner : (inner as Record<string, unknown>)?.cct;
+                if (val !== undefined) config.cct = val;
+              }
+              r();
+            });
+          })
+        );
+      }
+
+      // 3. Intensity
+      const missingIntensity = single
+        ? config.intensity === undefined && config.int === undefined && config.i === undefined
+        : config.intensity === undefined;
+      if (missingIntensity) {
+        promises.push(
+          new Promise<void>((r) => {
+            controller.getIntensity(nodeId, (ok, _msg, d) => {
+              if (ok) {
+                const inner = (d as Record<string, unknown>)?.data ?? d;
+                const val = typeof inner === 'number' ? inner : (inner as Record<string, unknown>)?.intensity;
+                if (val !== undefined) config.intensity = val;
+              }
+              r();
+            });
+          })
+        );
+      }
+
+      await Promise.all(promises);
+      resolve(config);
+    });
+  });
+}
+
 function handleStatus(deps: CommandDeps) {
   return async (deviceQuery: string | undefined, options: CommandOptions) => {
     return runDeviceAction(
@@ -94,98 +184,13 @@ function handleStatus(deps: CommandDeps) {
         deviceQuery,
         actionName: 'get status',
       },
-      (device: Device, controller) => {
-        return new Promise((resolve, reject) => {
-          const nodeId = device.node_id as string;
-          controller.getNodeConfig(nodeId, async (success: boolean, _message: string, data?: unknown) => {
-            if (!success && device.backend === 'ble') {
-              reject(new Error(_message));
-              return;
-            }
-            let config: Record<string, unknown> = {};
-
-            if (success) {
-              config =
-                ((data as Record<string, unknown>)?.data as Record<string, unknown>) ||
-                (data as Record<string, unknown>) ||
-                {};
-            } else {
-              // If getNodeConfig fails, we start with empty and try to fill it
-              if (options.debug)
-                console.log(chalk.gray(`getNodeConfig failed/incomplete for ${nodeId}, trying individual getters...`));
-            }
-            if (device.device_type === 'ble-group') {
-              if (options.json) {
-                console.log(JSON.stringify({ device, status: config }, null, 2));
-              } else {
-                printDeviceStatus(device, config);
-              }
-              resolve();
-              return;
-            }
-
-            // Fallback: Fetch specific states if missing from config
-            const promises: Promise<void>[] = [];
-
-            // 1. Power State (Sleep)
-            if (config.sleep === undefined) {
-              promises.push(
-                new Promise<void>((r) => {
-                  controller.getLightSleepStatus(nodeId, (ok, _msg, d) => {
-                    if (ok) {
-                      const inner = (d as Record<string, unknown>)?.data ?? d;
-                      const val = typeof inner === 'boolean' ? inner : (inner as Record<string, unknown>)?.sleep;
-                      if (val !== undefined) config.sleep = val;
-                    }
-                    r();
-                  });
-                })
-              );
-            }
-
-            // 2. CCT
-            if (config.cct === undefined) {
-              promises.push(
-                new Promise<void>((r) => {
-                  controller.getCCT(nodeId, (ok, _msg, d) => {
-                    if (ok) {
-                      const inner = (d as Record<string, unknown>)?.data ?? d;
-                      const val = typeof inner === 'number' ? inner : (inner as Record<string, unknown>)?.cct;
-                      if (val !== undefined) config.cct = val;
-                    }
-                    r();
-                  });
-                })
-              );
-            }
-
-            // 3. Intensity
-            if (config.intensity === undefined && config.int === undefined && config.i === undefined) {
-              promises.push(
-                new Promise<void>((r) => {
-                  controller.getIntensity(nodeId, (ok, _msg, d) => {
-                    if (ok) {
-                      const inner = (d as Record<string, unknown>)?.data ?? d;
-                      const val = typeof inner === 'number' ? inner : (inner as Record<string, unknown>)?.intensity;
-                      if (val !== undefined) config.intensity = val;
-                    }
-                    r();
-                  });
-                })
-              );
-            }
-
-            // Wait for all fallbacks
-            await Promise.all(promises);
-
-            if (options.json) {
-              console.log(JSON.stringify({ device, status: config }, null, 2));
-            } else {
-              printDeviceStatus(device, config as NodeConfig);
-            }
-            resolve();
-          });
-        });
+      async (device: Device, controller) => {
+        const config = await fetchDeviceStatus(device, controller, options, true);
+        if (options.json) {
+          console.log(JSON.stringify({ device, status: config }, null, 2));
+        } else {
+          printDeviceStatus(device, config as NodeConfig);
+        }
       },
       async (controller) => {
         const devices = controller.getDevices();
@@ -207,94 +212,97 @@ function handleStatus(deps: CommandDeps) {
         if (!options.json) {
           console.log(chalk.bold(`Fetching status for ${lightDevices.length} light(s)...`));
         }
-        const jsonEntries: Array<{ device: Device; status: Record<string, unknown> }> = [];
 
-        for (const device of lightDevices) {
-          const nodeId = device.node_id;
-          if (!nodeId) continue;
+        const targets = lightDevices.filter((device): device is Device & { node_id: string } =>
+          Boolean(device.node_id)
+        );
+        const connectedTargets = targets.filter((device) => device.disconnected !== true);
+
+        const bulkConfigs =
+          connectedTargets.length > 0 && controller.getBulkNodeConfigs
+            ? await controller.getBulkNodeConfigs(connectedTargets)
+            : null;
+
+        type StatusEntry =
+          | { device: Device & { node_id: string }; kind: 'disconnected' }
+          | { device: Device & { node_id: string }; kind: 'unreachable' }
+          | { device: Device & { node_id: string }; kind: 'ok'; config: Record<string, unknown> }
+          | { device: Device & { node_id: string }; kind: 'error'; error: Error };
+
+        const readTarget = async (device: Device & { node_id: string }): Promise<StatusEntry> => {
           if (device.disconnected === true) {
+            return { device, kind: 'disconnected' };
+          }
+          if (bulkConfigs !== null) {
+            const bulk = bulkConfigs.get(device.node_id);
+            return bulk ? { device, kind: 'ok', config: bulk } : { device, kind: 'unreachable' };
+          }
+          try {
+            const config = await fetchDeviceStatus(device, controller, options, false);
+            return { device, kind: 'ok', config };
+          } catch (error) {
+            const err = error instanceof Error ? error : new Error(String(error));
+            return { device, kind: 'error', error: err };
+          }
+        };
+
+        let fetched: StatusEntry[];
+        if (bulkConfigs !== null || !connectedTargets.some((d) => d.backend === 'ble')) {
+          fetched = await Promise.all(targets.map((device) => readTarget(device)));
+        } else {
+          // Serialize per-light fallback reads on BLE daemons without bulk status so large setups
+          // cannot overflow the daemon's 16-entry command queue.
+          fetched = [];
+          for (const device of targets) {
+            fetched.push(await readTarget(device));
+          }
+        }
+
+        let firstError: Error | undefined;
+        const jsonEntries: Array<{ device: Device; status: Record<string, unknown> }> = [];
+        for (const entry of fetched) {
+          if (entry.kind === 'disconnected') {
             if (options.json) {
-              jsonEntries.push({ device, status: { disconnected: true } });
+              jsonEntries.push({ device: entry.device, status: { disconnected: true } });
             } else {
-              const displayName = device.device_name || device.name || device.id || nodeId;
-              console.log(chalk.blue(`Status for ${displayName} (${nodeId}):`));
+              const displayName =
+                entry.device.device_name || entry.device.name || entry.device.id || entry.device.node_id;
+              console.log(chalk.blue(`Status for ${displayName} (${entry.device.node_id}):`));
               console.log(`  State: ${chalk.yellow('Disconnected (away)')}`);
               console.log('');
             }
             continue;
           }
-          await new Promise<void>((resolve, reject) => {
-            controller.getNodeConfig(nodeId, async (success, _message, data?: unknown) => {
-              if (!success && device.backend === 'ble') {
-                reject(new Error(_message));
-                return;
-              }
-              let config: Record<string, unknown> = {};
-              if (success) {
-                config =
-                  ((data as Record<string, unknown>)?.data as Record<string, unknown>) ||
-                  (data as Record<string, unknown>) ||
-                  {};
-              }
-
-              const promises: Promise<void>[] = [];
-
-              if (config.sleep === undefined) {
-                promises.push(
-                  new Promise<void>((r) => {
-                    controller.getLightSleepStatus(nodeId, (ok, _msg, d) => {
-                      if (ok) {
-                        const inner = (d as Record<string, unknown>)?.data ?? d;
-                        const val = typeof inner === 'boolean' ? inner : (inner as Record<string, unknown>)?.sleep;
-                        if (val !== undefined) config.sleep = val;
-                      }
-                      r();
-                    });
-                  })
-                );
-              }
-
-              if (config.cct === undefined) {
-                promises.push(
-                  new Promise<void>((r) => {
-                    controller.getCCT(nodeId, (ok, _msg, d) => {
-                      if (ok) {
-                        const inner = (d as Record<string, unknown>)?.data ?? d;
-                        const val = typeof inner === 'number' ? inner : (inner as Record<string, unknown>)?.cct;
-                        if (val !== undefined) config.cct = val;
-                      }
-                      r();
-                    });
-                  })
-                );
-              }
-
-              if (config.intensity === undefined) {
-                promises.push(
-                  new Promise<void>((r) => {
-                    controller.getIntensity(nodeId, (ok, _msg, d) => {
-                      if (ok) {
-                        const inner = (d as Record<string, unknown>)?.data ?? d;
-                        const val = typeof inner === 'number' ? inner : (inner as Record<string, unknown>)?.intensity;
-                        if (val !== undefined) config.intensity = val;
-                      }
-                      r();
-                    });
-                  })
-                );
-              }
-
-              await Promise.all(promises);
-
-              if (options.json) {
-                jsonEntries.push({ device, status: config });
-              } else {
-                printDeviceStatus(device, config as NodeConfig);
-                console.log(''); // Newline between devices
-              }
-              resolve();
-            });
-          });
+          if (entry.kind === 'unreachable') {
+            if (options.json) {
+              jsonEntries.push({ device: entry.device, status: { unreachable: true } });
+            } else {
+              const displayName =
+                entry.device.device_name || entry.device.name || entry.device.id || entry.device.node_id;
+              console.log(chalk.blue(`Status for ${displayName} (${entry.device.node_id}):`));
+              console.log(`  State: ${chalk.yellow('Unreachable (silent/cooling)')}`);
+              console.log('');
+            }
+            continue;
+          }
+          if (entry.kind === 'error') {
+            firstError ??= entry.error;
+            if (!options.json) {
+              const displayName =
+                entry.device.device_name || entry.device.name || entry.device.id || entry.device.node_id;
+              console.error(chalk.red(`✗ Failed to get status for ${displayName}: ${entry.error.message}`));
+            }
+            continue;
+          }
+          if (options.json) {
+            jsonEntries.push({ device: entry.device, status: entry.config });
+          } else {
+            printDeviceStatus(entry.device, entry.config as NodeConfig);
+            console.log(''); // Newline between devices
+          }
+        }
+        if (firstError) {
+          throw firstError;
         }
         if (options.json) {
           console.log(JSON.stringify(jsonEntries, null, 2));

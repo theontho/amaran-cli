@@ -6,9 +6,9 @@ import type { MaxLuxCalibration } from '../config.js';
 import { interpolateMaxLux } from '../daylightSimulation/mathUtil.js';
 import { inferSimulatedKelvin } from './colors.js';
 import { FanStateSchema } from './fan.js';
-import { SavedStateSchema } from './library.js';
+import { SavedStateSchema, sameFixtureState } from './library.js';
 import { atomicJson } from './storage.js';
-import type { FixtureState } from './telink.js';
+import type { FanState, FixtureState } from './telink.js';
 
 export const DashboardFontSchema = z.enum(['system', 'atkinson-hyperlegible']);
 export type DashboardFont = z.infer<typeof DashboardFontSchema>;
@@ -89,9 +89,106 @@ const defaults = (keys: string[]): DashboardSettings => ({
   font: 'system',
 });
 
+const ISO_DATETIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
+const DASHBOARD_STATUS_KEYS = new Set([
+  'version',
+  'updatedAt',
+  'connected',
+  'lighting',
+  'fans',
+  'simulatedCct',
+  'estimatedLux',
+]);
+const SAVED_STATE_KEYS = new Set([
+  'sleep',
+  'intensity',
+  'mode',
+  'cct',
+  'gm',
+  'hue',
+  'sat',
+  'effect',
+  'frequency',
+  'speed',
+  'trigger',
+  'palette',
+  'observedAt',
+  'fan',
+]);
+
+function sameStringArray(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function sameFanState(a: FanState, b: FanState): boolean {
+  if (!b || typeof b !== 'object' || !b.supported || typeof b.supported !== 'object') return false;
+  return (
+    a.mode === b.mode &&
+    a.speed === b.speed &&
+    a.temperature === b.temperature &&
+    a.highTemperature === b.highTemperature &&
+    a.modeName === b.modeName &&
+    a.rpmStatus === b.rpmStatus &&
+    a.supported.silent === b.supported.silent &&
+    a.supported.low === b.supported.low &&
+    a.supported.medium === b.supported.medium &&
+    a.supported.high === b.supported.high &&
+    a.supported.off === b.supported.off &&
+    a.supported.max === b.supported.max &&
+    a.supported.smart === b.supported.smart &&
+    a.supported.manual === b.supported.manual &&
+    sameStringArray(a.allowedModes, b.allowedModes)
+  );
+}
+
+function sameRecord<T>(a: Record<string, T>, b: Record<string, T> | undefined, eq: (x: T, y: T) => boolean): boolean {
+  if (!b || typeof b !== 'object' || Array.isArray(b)) return false;
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  if (aKeys.length !== bKeys.length) return false;
+  for (let i = 0; i < aKeys.length; i++) {
+    const key = aKeys[i];
+    if (key !== bKeys[i] || !eq(a[key], b[key])) return false;
+  }
+  return true;
+}
+
+function sameSavedState(a: FixtureState, b: FixtureState): boolean {
+  if (!b || typeof b !== 'object' || Array.isArray(b)) return false;
+  if (typeof b.observedAt !== 'string' || !ISO_DATETIME_RE.test(b.observedAt)) return false;
+  for (const key of Object.keys(b)) if (!SAVED_STATE_KEYS.has(key)) return false;
+  if (b.fan !== undefined) {
+    if (!b.fan || typeof b.fan !== 'object' || Array.isArray(b.fan)) return false;
+    for (const key of Object.keys(b.fan)) if (key !== 'mode' && key !== 'rpm') return false;
+  }
+  return sameFixtureState(a, b);
+}
+
+/**
+ * Whether two dashboard snapshots have identical lighting, fan, lux and
+ * connectivity state (ignoring `updatedAt` and per-fixture `observedAt`).
+ */
+export function sameDashboardSnapshot(a: DashboardStatus, b: DashboardStatus): boolean {
+  if (!b || typeof b !== 'object' || Array.isArray(b)) return false;
+  for (const key of Object.keys(b)) if (!DASHBOARD_STATUS_KEYS.has(key)) return false;
+  if (typeof b.updatedAt !== 'string' || !ISO_DATETIME_RE.test(b.updatedAt)) return false;
+  return (
+    a.version === b.version &&
+    a.connected === b.connected &&
+    sameRecord(a.lighting, b.lighting, sameSavedState) &&
+    sameRecord(a.fans, b.fans, sameFanState) &&
+    sameRecord(a.simulatedCct, b.simulatedCct ?? {}, (x, y) => x === y) &&
+    sameRecord(a.estimatedLux, b.estimatedLux ?? {}, (x, y) => x === y)
+  );
+}
+
 export class DashboardStore {
   private settings: DashboardSettings;
   private status?: DashboardStatus;
+  private persistedStatus?: DashboardStatus;
   private readonly settingsFile?: string;
   private readonly statusFile?: string;
 
@@ -105,8 +202,10 @@ export class DashboardStore {
         : undefined;
     this.settings =
       persistedSettings === undefined ? defaults(fixtureKeys) : DashboardSettingsSchema.parse(persistedSettings);
-    if (this.statusFile && existsSync(this.statusFile))
+    if (this.statusFile && existsSync(this.statusFile)) {
       this.status = DashboardStatusSchema.parse(JSON.parse(readFileSync(this.statusFile, 'utf8')));
+      this.persistedStatus = this.status;
+    }
     this.settings = this.normalizeOrder(this.settings, fixtureKeys);
     if (this.settingsFile && (!settingsExisted || JSON.stringify(persistedSettings) !== JSON.stringify(this.settings)))
       atomicJson(this.settingsFile, this.settings);
@@ -134,9 +233,20 @@ export class DashboardStore {
   }
 
   saveStatus(value: DashboardStatus): DashboardStatus {
-    this.status = DashboardStatusSchema.parse(value);
-    if (this.statusFile) atomicJson(this.statusFile, this.status);
-    return structuredClone(this.status);
+    if (this.persistedStatus && sameDashboardSnapshot(this.persistedStatus, value)) {
+      const normalized: DashboardStatus = structuredClone({
+        ...value,
+        simulatedCct: value.simulatedCct ?? {},
+        estimatedLux: value.estimatedLux ?? {},
+      });
+      this.status = normalized;
+      return structuredClone(normalized);
+    }
+    const parsed = DashboardStatusSchema.parse(value);
+    if (this.statusFile) atomicJson(this.statusFile, parsed);
+    this.status = parsed;
+    this.persistedStatus = parsed;
+    return structuredClone(parsed);
   }
 
   private normalizeOrder(settings: DashboardSettings, fixtureKeys: string[]): DashboardSettings {

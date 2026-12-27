@@ -1,4 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
+import { DeadlineError, deadline } from './async.js';
 import { BleUnavailableError, type ConnectionStatus } from './availability.js';
 import { colorToHSI, kelvinToHSI, SIMULATED_CCT_MAX, SIMULATED_CCT_MIN } from './colors.js';
 import { readComposition } from './configuration.js';
@@ -43,6 +44,10 @@ const FORCED_GAP_MS = 60_000;
 /** Cooldown for a fixture that stopped answering: doubles per miss after a cooldown ends, capped. */
 const SILENT_MIN_MS = 60_000;
 const SILENT_MAX_MS = 120_000;
+
+function isProxyWriteTimeout(error: unknown): boolean {
+  return error instanceof DeadlineError && error.label === 'BLE write';
+}
 
 /** `states` in the order of `lights` (reads may happen in another order). */
 function inOrder<T>(lights: { key: string }[], states: Record<string, T>): Record<string, T> {
@@ -351,24 +356,62 @@ export class VerifiedController {
     keys: string[],
     minutes: number | null = this.defaultManualOverrideMinutes,
     replace = false,
-    clearAutomaticOff = true
+    clearAutomaticOff = true,
+    steady?: Record<string, FixtureState>
   ): void {
-    const until = minutes === null ? NO_EXPIRY : minutes === 0 ? 0 : Date.now() + minutes * 60_000;
+    const until = minutes === null ? NO_EXPIRY : minutes === 0 ? 0 : Date.now() + Math.round(minutes * 60_000);
+    const overrides: Record<string, number> = {};
+    const automaticOff: Record<string, boolean> = {};
     for (const key of keys) {
-      if (clearAutomaticOff) this.setAutomaticOff(key, false);
+      if (clearAutomaticOff) automaticOff[key] = false;
       const current = this.history?.getOverride?.(key) ?? this.manualOverrides.get(key) ?? 0;
-      const expires = replace ? until : Math.max(until, current);
-      this.manualOverrides.set(key, expires);
-      this.history?.setOverride?.(key, expires);
+      overrides[key] = replace ? until : Math.max(until, current);
     }
+    if (this.history?.updateRuntime) {
+      this.history.updateRuntime({
+        ...(steady && Object.keys(steady).length ? { steady } : {}),
+        overrides,
+        ...(clearAutomaticOff ? { automaticOff } : {}),
+      });
+    } else {
+      if (steady) {
+        if (this.history?.saveSteadyBatch) this.history.saveSteadyBatch(steady);
+        else for (const [key, state] of Object.entries(steady)) this.history?.saveSteady(key, state);
+      }
+      for (const key of keys) {
+        if (clearAutomaticOff) this.history?.setAutomaticOff?.(key, false);
+        this.history?.setOverride?.(key, overrides[key]);
+      }
+    }
+    if (steady) {
+      for (const [key, state] of Object.entries(steady)) this.steadyStates.set(key, state);
+    }
+    for (const key of keys) {
+      if (clearAutomaticOff) this.automaticOff.delete(key);
+      this.manualOverrides.set(key, overrides[key]);
+    }
+  }
+  private persistSteadyBatch(steady: Record<string, FixtureState>): void {
+    const entries = Object.entries(steady);
+    if (!entries.length) return;
+    if (this.history?.updateRuntime) this.history.updateRuntime({ steady });
+    else if (this.history?.saveSteadyBatch) this.history.saveSteadyBatch(steady);
+    else for (const [key, state] of entries) this.history?.saveSteady(key, state);
+    for (const [key, state] of entries) this.steadyStates.set(key, state);
   }
   private isAutomaticOff(key: string): boolean {
     return this.history?.getAutomaticOff?.(key) ?? this.automaticOff.has(key);
   }
   private setAutomaticOff(key: string, off: boolean): void {
+    if (this.isAutomaticOff(key) === off) return;
+    this.history?.setAutomaticOff?.(key, off);
     if (off) this.automaticOff.add(key);
     else this.automaticOff.delete(key);
-    this.history?.setAutomaticOff?.(key, off);
+  }
+  private rememberSteady(light: MeshLight, previous: FixtureState): void {
+    if (previous.mode === 'effect') return;
+    this.history?.saveSteady(light.key, previous);
+    this.steadyStates.set(light.key, previous);
   }
   overrideStatus(keys: string[]): Record<string, number> {
     for (const key of keys) this.light(key);
@@ -386,6 +429,33 @@ export class VerifiedController {
     return this.serialize(async () => {
       this.hold(keys, minutes, true, false);
       return this.overrideStatus(keys);
+    }, signal);
+  }
+  async restoreOverrides(
+    overrides: Record<string, number | null>,
+    signal?: AbortSignal
+  ): Promise<Record<string, number>> {
+    const entries = Object.entries(overrides);
+    if (!entries.length) throw new Error('Override requires targets');
+    for (const [key, minutes] of entries) {
+      this.light(key);
+      if (minutes !== null) numberInRange(minutes, 'override minutes', 0, MAX_OVERRIDE_MINUTES);
+    }
+    return this.serialize(async () => {
+      const now = Date.now();
+      const updates: Record<string, number> = {};
+      for (const [key, minutes] of entries) {
+        updates[key] = minutes === null ? NO_EXPIRY : minutes === 0 ? 0 : now + Math.round(minutes * 60_000);
+      }
+      if (this.history?.updateRuntime) {
+        this.history.updateRuntime({ overrides: updates });
+      } else {
+        for (const [key, expires] of Object.entries(updates)) this.history?.setOverride?.(key, expires);
+      }
+      for (const [key, expires] of Object.entries(updates)) {
+        this.manualOverrides.set(key, expires);
+      }
+      return this.overrideStatus(entries.map(([key]) => key));
     }, signal);
   }
   async reserveControl(keys: string[], minutes: number, signal?: AbortSignal): Promise<void> {
@@ -448,13 +518,34 @@ export class VerifiedController {
         return { skipped: true as const, reason: 'stopped-cooling' };
       const strategy =
         caps.hsi_support && (kelvin < caps.cct_min || kelvin > caps.cct_max) ? ('hsi' as const) : ('cct' as const);
-      const prepared = (() => {
-        if (strategy === 'hsi') {
-          const target = kelvinToHSI(kelvin, light.model);
-          return this.prepare(light, 'hsi', { ...target, brightness: body.brightness }, state);
+      const targetIntensity =
+        body.brightness === undefined
+          ? state.intensity
+          : Math.round(numberInRange(body.brightness, 'brightness', 0, 100)) * 10;
+      const expected: Partial<FixtureState> = { sleep: false, intensity: targetIntensity };
+      let hsiTarget: { hue: number; saturation: number } | undefined;
+      if (strategy === 'hsi') {
+        hsiTarget = kelvinToHSI(kelvin, light.model);
+        expected.mode = 'hsi';
+        expected.hue = Math.round(numberInRange(hsiTarget.hue, 'hue', 0, 360)) % 360;
+        expected.sat = Math.round(numberInRange(hsiTarget.saturation, 'saturation', 0, 100));
+      } else {
+        expected.mode = 'cct';
+        expected.cct =
+          Math.round(numberInRange(Math.min(kelvin, caps.cct_max), 'CCT', caps.cct_min, caps.cct_max) / 100) * 100;
+        if (caps.gm_support) {
+          expected.gm = Math.round(numberInRange(body.gm ?? state.gm ?? 0, 'G/M', -100, 100) / 10) * 10;
         }
-        return this.prepare(light, 'cct', { ...body, kelvin: Math.min(kelvin, caps.cct_max) }, state);
-      })();
+      }
+      if (this.matches(state, expected)) {
+        this.rememberSteady(light, state);
+        this.setAutomaticOff(key, false);
+        return { skipped: false as const, strategy, state };
+      }
+      const prepared =
+        strategy === 'hsi'
+          ? this.prepare(light, 'hsi', { ...hsiTarget, brightness: body.brightness }, state)
+          : this.prepare(light, 'cct', { ...body, kelvin: Math.min(kelvin, caps.cct_max) }, state);
       const applied = await this.apply(prepared, signal);
       this.setAutomaticOff(key, false);
       return { skipped: false as const, strategy, state: applied };
@@ -517,8 +608,14 @@ export class VerifiedController {
       const previous = await this.readWithReconnect(light.address, signal);
       if (action === 'state') return previous;
       if (action === 'effect-stop' && previous.mode !== 'effect') return previous;
-      const prepared = this.prepare(light, action, body, previous);
-      this.hold([key]);
+      const prepared = this.preparePacket(light, action, body, previous);
+      this.hold(
+        [key],
+        this.defaultManualOverrideMinutes,
+        false,
+        true,
+        previous.mode !== 'effect' ? { [key]: previous } : undefined
+      );
       if (action === 'effect-trigger') {
         signal?.throwIfAborted();
         await this.link.send(light.address, prepared.payload);
@@ -563,15 +660,19 @@ export class VerifiedController {
       throw new Error('Broadcast addresses the whole mesh, not a subset group');
     return this.serialize(async () => {
       const prepared: Prepared[] = [];
-      for (const light of lights)
-        prepared.push(this.prepare(light, action, body, await this.readWithReconnect(light.address, signal)));
+      const steadyBatch: Record<string, FixtureState> = {};
+      for (const light of lights) {
+        const previous = await this.readWithReconnect(light.address, signal);
+        if (previous.mode !== 'effect') steadyBatch[light.key] = previous;
+        prepared.push(this.preparePacket(light, action, body, previous));
+      }
       if (broadcast && !prepared.every((item) => item.payload.equals(prepared[0].payload))) {
         throw new Error(
           'Broadcast needs identical applied settings; specify brightness and compatible parameters explicitly'
         );
       }
       signal?.throwIfAborted();
-      this.hold(keys);
+      this.hold(keys, this.defaultManualOverrideMinutes, false, true, steadyBatch);
       const native = groupAddress !== undefined && prepared.every((item) => item.payload.equals(prepared[0].payload));
       if (
         groupAddress !== undefined &&
@@ -714,38 +815,97 @@ export class VerifiedController {
         throw new Error(`${light.name} does not advertise ${state.fan.mode} fan mode`);
     }
     this.hold(entries.map(([key]) => key));
-    for (const { light, action, body, state } of actions) {
+    for (const { light, state } of actions) {
       const stoppedFan = state.fan?.mode === 'off' || (state.fan?.mode === 'manual' && state.fan.rpm === 0);
       if (state.fan && !stoppedFan) await this.applyFan(light, state.fan.mode, state.fan.rpm, signal);
-      const before = await this.readWithReconnect(light.address, signal);
-      const applied = await this.apply(
-        this.prepare(light, action, state.sleep ? { ...body, brightness: 0 } : body, before),
-        signal
-      );
-      result[light.key] =
-        applied.sleep === state.sleep
-          ? applied
-          : await this.apply(
-              {
-                light,
-                payload: powerPacket(!state.sleep),
-                expected: { sleep: state.sleep },
-              },
-              signal
-            );
-      if (state.sleep && state.intensity !== 0)
-        result[light.key] = await this.apply(
-          {
-            light,
-            payload: brightnessPacket(state.intensity),
-            expected: { sleep: true, intensity: state.intensity },
-          },
-          signal
-        );
+    }
+    const phase1: Prepared[] = [];
+    const steadyBatch: Record<string, FixtureState> = {};
+    try {
+      for (const { light, action, body, state } of actions) {
+        const before = await this.readWithReconnect(light.address, signal);
+        if (before.mode !== 'effect') {
+          this.steadyStates.set(light.key, before);
+          steadyBatch[light.key] = before;
+        }
+        phase1.push(this.preparePacket(light, action, state.sleep ? { ...body, brightness: 0 } : body, before));
+      }
+    } finally {
+      this.persistSteadyBatch(steadyBatch);
+    }
+    Object.assign(result, await this.applyBatch(phase1, signal));
+
+    const powerItems: Prepared[] = [];
+    for (const { light, state } of actions) {
+      if (result[light.key].sleep !== state.sleep) {
+        powerItems.push({
+          light,
+          payload: powerPacket(!state.sleep),
+          expected: { sleep: state.sleep },
+        });
+      }
+    }
+    if (powerItems.length) Object.assign(result, await this.applyBatch(powerItems, signal));
+
+    const sleepBrightnessItems: Prepared[] = [];
+    for (const { light, state } of actions) {
+      if (state.sleep && state.intensity !== 0) {
+        sleepBrightnessItems.push({
+          light,
+          payload: brightnessPacket(state.intensity),
+          expected: { sleep: true, intensity: state.intensity },
+        });
+      }
+    }
+    if (sleepBrightnessItems.length) Object.assign(result, await this.applyBatch(sleepBrightnessItems, signal));
+
+    for (const { light, state } of actions) {
+      const stoppedFan = state.fan?.mode === 'off' || (state.fan?.mode === 'manual' && state.fan.rpm === 0);
       if (state.fan && stoppedFan) await this.applyFan(light, state.fan.mode, state.fan.rpm, signal);
       if (state.fan) result[light.key].fan = state.fan;
     }
-    return result;
+    return inOrder(
+      actions.map((item) => item.light),
+      result
+    );
+  }
+
+  private async applyBatch(items: Prepared[], signal?: AbortSignal): Promise<Record<string, FixtureState>> {
+    if (!items.length) return {};
+    if (items.length === 1) {
+      return { [items[0].light.key]: await this.apply(items[0], signal) };
+    }
+    const sentKeys = new Set<string>();
+    try {
+      if (!this.link.ready) {
+        await this.link.connect();
+        this.connected();
+      }
+      for (const item of items) {
+        signal?.throwIfAborted();
+        await this.link.send(item.light.address, item.payload);
+        sentKeys.add(item.light.key);
+      }
+    } catch (error) {
+      if (signal?.aborted) throw error;
+    }
+    if (sentKeys.size > 0) await this.wait(200, signal);
+    const states: Record<string, FixtureState> = {};
+    for (const item of items) {
+      signal?.throwIfAborted();
+      if (sentKeys.has(item.light.key)) {
+        try {
+          const observed = await this.readWithReconnect(item.light.address, signal);
+          states[item.light.key] = this.matches(observed, item.expected) ? observed : await this.apply(item, signal);
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          states[item.light.key] = await this.apply(item, signal);
+        }
+      } else {
+        states[item.light.key] = await this.apply(item, signal);
+      }
+    }
+    return states;
   }
 
   async fade(keys: string[], brightness: unknown, seconds: unknown, signal?: AbortSignal): Promise<BatchResult> {
@@ -806,7 +966,11 @@ export class VerifiedController {
       for (const light of lights) {
         const state = await this.readWithReconnect(light.address, signal);
         starts[light.key] = state;
-        targets[light.key] = { ...state, ...this.prepare(light, action, body, state).expected, sleep: state.sleep };
+        targets[light.key] = {
+          ...state,
+          ...this.preparePacket(light, action, body, state).expected,
+          sleep: state.sleep,
+        };
         if (!capabilities(light).gm_support) targets[light.key].gm = undefined;
       }
       return this.transitionNow(starts, targets, seconds, signal);
@@ -871,7 +1035,18 @@ export class VerifiedController {
         throw new Error(`${light.name}: select a cooling profile before increasing output`);
     }
     signal?.throwIfAborted();
-    this.hold(lights.map((light) => light.key));
+    const steadyStarts: Record<string, FixtureState> = {};
+    for (const light of lights) {
+      const from = starts[light.key];
+      if (from.mode !== 'effect') steadyStarts[light.key] = from;
+    }
+    this.hold(
+      lights.map((light) => light.key),
+      this.defaultManualOverrideMinutes,
+      false,
+      true,
+      steadyStarts
+    );
     for (const light of lights) {
       const fan = targets[light.key].fan;
       if (fan && fan.mode !== 'off' && !(fan.mode === 'manual' && fan.rpm === 0))
@@ -885,7 +1060,12 @@ export class VerifiedController {
         for (const light of lights) {
           signal?.throwIfAborted();
           const frame = interpolateState(starts[light.key], targets[light.key], step / steps);
-          const payload = this.prepare(light, frame.mode, this.steadyBody(light, frame), starts[light.key]).payload;
+          const payload = this.preparePacket(
+            light,
+            frame.mode,
+            this.steadyBody(light, frame),
+            starts[light.key]
+          ).payload;
           await this.link.send(light.address, payload);
         }
       }
@@ -997,16 +1177,22 @@ export class VerifiedController {
   }
 
   private prepare(light: MeshLight, action: string, body: Record<string, unknown>, previous: FixtureState): Prepared {
-    if (previous.mode !== 'effect') {
-      this.steadyStates.set(light.key, previous);
-      this.history?.saveSteady(light.key, previous);
-    }
+    this.rememberSteady(light, previous);
+    return this.preparePacket(light, action, body, previous);
+  }
+
+  private preparePacket(
+    light: MeshLight,
+    action: string,
+    body: Record<string, unknown>,
+    previous: FixtureState
+  ): Prepared {
     const caps = capabilities(light);
     if (action === 'effect-stop') {
       const steady = this.steadyStates.get(light.key) ?? this.history?.getSteady(light.key);
       if (!steady)
         throw new Error('Previous steady state is unavailable; explicitly select CCT or HSI to stop the effect');
-      return this.prepare(
+      return this.preparePacket(
         light,
         steady.mode,
         steady.mode === 'hsi'
@@ -1020,7 +1206,7 @@ export class VerifiedController {
       );
     }
     if (action === 'increment-brightness')
-      return this.prepare(
+      return this.preparePacket(
         light,
         'brightness',
         {
@@ -1031,7 +1217,7 @@ export class VerifiedController {
     if (action === 'increment-cct') {
       if (previous.mode !== 'cct' || previous.cct === undefined)
         throw new Error('Relative CCT requires an active CCT setting');
-      return this.prepare(
+      return this.preparePacket(
         light,
         'cct',
         {
@@ -1047,15 +1233,20 @@ export class VerifiedController {
     if (action === 'gm') {
       if (previous.mode !== 'cct')
         throw new Error('G/M adjustment is supported in CCT mode; advanced HSI tint is not supported by the 150c');
-      return this.prepare(light, 'cct', { kelvin: previous.cct, gm: body.value }, previous);
+      return this.preparePacket(light, 'cct', { kelvin: previous.cct, gm: body.value }, previous);
     }
     if (action === 'simulated-cct') {
       const kelvin = numberInRange(body.kelvin, 'simulated CCT', SIMULATED_CCT_MIN, SIMULATED_CCT_MAX);
-      if (kelvin >= caps.cct_min && kelvin <= caps.cct_max) return this.prepare(light, 'cct', body, previous);
-      return this.prepare(light, 'hsi', { ...kelvinToHSI(kelvin, light.model), brightness: body.brightness }, previous);
+      if (kelvin >= caps.cct_min && kelvin <= caps.cct_max) return this.preparePacket(light, 'cct', body, previous);
+      return this.preparePacket(
+        light,
+        'hsi',
+        { ...kelvinToHSI(kelvin, light.model), brightness: body.brightness },
+        previous
+      );
     }
     if (action === 'color')
-      return this.prepare(
+      return this.preparePacket(
         light,
         'hsi',
         { ...colorToHSI(body.color), ...(body.brightness === undefined ? {} : { brightness: body.brightness }) },
@@ -1067,7 +1258,7 @@ export class VerifiedController {
         throw new Error('Trigger requires an awake lightning, faulty-bulb, pulsing, strobe or explosion effect');
       if (action === 'effect-animation-speed' && !['lightning', 'faulty-bulb', 'pulsing'].includes(previous.effect))
         throw new Error(`${previous.effect} has no animation speed parameter`);
-      return this.prepare(
+      return this.preparePacket(
         light,
         'effect',
         {
@@ -1163,20 +1354,174 @@ export class VerifiedController {
   private forcedAt?: number;
 
   /**
-   * `lights` in the order to read them: those that answered most recently first, those cooling down after a miss
-   * last. Reading a fixture that answers first proves the proxy before a silent one can time out.
+   * `lights` in the order to read them: those that answered most recently first, never-silent before
+   * previously-silent, and those cooling down after a miss last. Reading a fixture that answers first
+   * proves the proxy before a silent one can time out.
    */
   private byReach<T extends { address: number }>(lights: T[]): T[] {
     const now = performance.now();
     const rank = (light: T) => ({
       cooling: (this.silent.get(light.address)?.until ?? 0) > now ? 1 : 0,
+      wasSilent: this.silent.has(light.address) ? 1 : 0,
       heard: this.heardAt.get(light.address) ?? Number.NEGATIVE_INFINITY,
     });
     return [...lights].sort((a, b) => {
       const x = rank(a);
       const y = rank(b);
-      return x.cooling - y.cooling || (y.heard === x.heard ? 0 : y.heard > x.heard ? 1 : -1);
+      return (
+        x.cooling - y.cooling || x.wasSilent - y.wasSilent || (y.heard === x.heard ? 0 : y.heard > x.heard ? 1 : -1)
+      );
     });
+  }
+
+  private isCoolingAddress(address: number): boolean {
+    return (this.silent.get(address)?.until ?? 0) > performance.now();
+  }
+
+  /** Orders fixture keys by reachability: reachable first, cooling-down silent fixtures last. */
+  orderKeys(keys: string[]): string[] {
+    const byKey = new Map(this.config.lights.map((light) => [light.key, light]));
+    const known: MeshLight[] = [];
+    const unknown: string[] = [];
+    for (const key of keys) {
+      const light = byKey.get(key);
+      if (light) known.push(light);
+      else unknown.push(key);
+    }
+    return [...this.byReach(known).map((light) => light.key), ...unknown];
+  }
+
+  /** Whether a fixture is currently in silent-fixture cooldown after earlier misses. */
+  isCooling(key: string): boolean {
+    const light = this.config.lights.find((entry) => entry.key === key);
+    return light ? this.isCoolingAddress(light.address) : false;
+  }
+
+  /** Whether a fixture previously went silent and has not answered since. */
+  wasSilent(key: string): boolean {
+    const light = this.config.lights.find((entry) => entry.key === key);
+    return light ? this.silent.has(light.address) : false;
+  }
+
+  private async probeOnce<T>(
+    address: number,
+    timeoutMs: number,
+    signal: AbortSignal | undefined,
+    read: () => Promise<T>,
+    recordMiss = true
+  ): Promise<T> {
+    signal?.throwIfAborted();
+    if (!this.link.ready) {
+      try {
+        await this.link.connect();
+        this.connected();
+      } catch (error) {
+        throw error instanceof BleUnavailableError
+          ? error
+          : new BleUnavailableError((error as Error).message, 0, { cause: error });
+      }
+    }
+    signal?.throwIfAborted();
+    try {
+      const value = await deadline(read(), timeoutMs, 'Fixture readback');
+      this.heard(address);
+      return value;
+    } catch (error) {
+      if (recordMiss && !signal?.aborted && !(error instanceof BleUnavailableError) && !isProxyWriteTimeout(error)) {
+        this.missed(address);
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Best-effort readback for the live dashboard: reads reachable fixtures first, yields the BLE queue
+   * between fixtures so user commands are not blocked, skips silent fixtures that are cooling down once
+   * at least one fixture answered, and succeeds as long as at least one fixture responds.
+   */
+  async dashboardSnapshot(
+    keys = this.connectedLightKeys(),
+    signal?: AbortSignal
+  ): Promise<{ lighting: Record<string, FixtureState>; fans: Record<string, FanState> }> {
+    if (!keys.length || new Set(keys).size !== keys.length)
+      throw new Error('Snapshot requires unique, nonempty targets');
+    const lights = this.connectedLights(keys);
+    const lighting: Record<string, FixtureState> = {};
+    const fans: Record<string, FanState> = {};
+    let lastError: unknown;
+    let reprobedSilent = false;
+    const ordered = this.byReach(lights);
+    const canReconnectBefore = ordered.some((light) => this.mayReconnectFor(light.address));
+    for (const light of ordered) {
+      signal?.throwIfAborted();
+      const wasSilent = this.silent.has(light.address);
+      if (Object.keys(lighting).length > 0) {
+        if (this.isCoolingAddress(light.address)) continue;
+        if (wasSilent) {
+          if (reprobedSilent) continue;
+          reprobedSilent = true;
+        }
+      }
+      const timeoutMs = Object.keys(lighting).length > 0 && wasSilent ? 1200 : 2500;
+      try {
+        const outcome = await this.serialize(async () => {
+          try {
+            const state = await this.probeOnce(light.address, timeoutMs, signal, () =>
+              this.link.readState(light.address)
+            );
+            if (!capabilities(light).gm_support) state.gm = undefined;
+            let fan: FanState | undefined;
+            if (this.link.readFan) {
+              const readFan = this.link.readFan.bind(this.link);
+              try {
+                fan = await this.probeOnce(
+                  light.address,
+                  2500,
+                  signal,
+                  async () => describeFan(FanStateSchema.parse(await readFan(light.address))),
+                  false
+                );
+              } catch {
+                // Keep lighting telemetry even when fan readback fails.
+              }
+            }
+            return { ok: true as const, state, fan };
+          } catch (error) {
+            if (isProxyWriteTimeout(error)) {
+              await this.link.disconnect();
+              throw error;
+            }
+            if (signal?.aborted || error instanceof BleUnavailableError || !this.link.ready) {
+              throw error;
+            }
+            return { ok: false as const, error };
+          }
+        }, signal);
+        if (outcome.ok) {
+          lighting[light.key] = outcome.state;
+          if (outcome.fan) fans[light.key] = outcome.fan;
+        } else {
+          lastError = outcome.error;
+        }
+      } catch (error) {
+        lastError = error;
+        if (Object.keys(lighting).length > 0) break;
+        throw error;
+      }
+    }
+    if (Object.keys(lighting).length === 0) {
+      const canForceGap = () => this.forcedAt === undefined || performance.now() - this.forcedAt >= FORCED_GAP_MS;
+      if (this.link.ready && canReconnectBefore && canForceGap()) {
+        await this.serialize(async () => {
+          if (this.link.ready && canReconnectBefore && canForceGap()) {
+            this.forcedAt = performance.now();
+            await this.link.disconnect();
+          }
+        }, signal).catch(() => undefined);
+      }
+      throw lastError ?? new Error('No fixtures responded');
+    }
+    return { lighting: inOrder(lights, lighting), fans: inOrder(lights, fans) };
   }
 
   /** A new proxy connection: replies through the previous one prove nothing about it. Cooldowns stay. */

@@ -4,6 +4,7 @@
 //! Methods shared by both backends dispatch on the variant. BLE-only operations go through
 //! [`Controller::ble`], which fails like `requireBleController` on the Desktop backend.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
@@ -49,6 +50,27 @@ impl Controller {
         match self {
             Self::Ble(_) => None,
             Self::Desktop(c) => Some(c),
+        }
+    }
+
+    pub fn is_ble(&self) -> bool {
+        matches!(self, Self::Ble(_))
+    }
+
+    pub async fn get_device_capabilities(&self, node_id: &str) -> CmdResult {
+        match self {
+            Self::Ble(c) => c.get_device_capabilities(node_id),
+            Self::Desktop(c) => c.get_node_config(node_id).await,
+        }
+    }
+
+    pub async fn get_bulk_node_configs(
+        &self,
+        devices: &[Device],
+    ) -> Result<Option<HashMap<String, Map<String, Value>>>, String> {
+        match self {
+            Self::Ble(c) => c.get_bulk_node_configs(devices).await,
+            Self::Desktop(_) => Ok(None),
         }
     }
 

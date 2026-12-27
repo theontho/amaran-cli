@@ -265,6 +265,57 @@ describe('BleHttpController', () => {
 
     fetchSpy.mockRestore();
   });
+
+  it('routes toggleAllLights through /batch when batch and toggle features are supported', async () => {
+    const batchServer = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const rawBody = Buffer.concat(chunks).toString('utf8');
+      requests.push({
+        method: req.method,
+        url: req.url,
+        body: rawBody ? JSON.parse(rawBody) : undefined,
+        authorization: req.headers.authorization,
+      });
+      if (req.url === '/' && req.method === 'GET') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            daemon: true,
+            protocolVersion: 2,
+            connected: true,
+            features: { batch: true, toggle: true, verifiedCommands: true },
+            lights: [
+              { key: 'key', name: 'Key Light', address: 2 },
+              { key: 'back', name: 'Back Light', address: 4 },
+            ],
+          })
+        );
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, verified: true, result: { delivery: 'batched-unicast', states: {} } }));
+    });
+    await new Promise<void>((resolve) => batchServer.listen(0, '127.0.0.1', resolve));
+    const addr = batchServer.address();
+    if (!addr || typeof addr === 'string') throw new Error('No address');
+    try {
+      const controller = await BleHttpController.connect(`http://127.0.0.1:${addr.port}`);
+      requests.length = 0;
+      await commandCallbackResult((cb) => controller.toggleAllLights(cb));
+      expect(requests).toEqual([
+        {
+          method: 'POST',
+          url: '/batch',
+          body: { targets: 'all', action: 'toggle', args: {}, broadcast: false },
+          authorization: undefined,
+        },
+      ]);
+    } finally {
+      await new Promise<void>((resolve) => batchServer.close(() => resolve()));
+    }
+  });
 });
 
 describe('trimTrailingSlashes', () => {

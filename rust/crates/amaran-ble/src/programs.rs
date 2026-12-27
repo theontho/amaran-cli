@@ -437,17 +437,20 @@ async fn run(controller: &VerifiedController, job: &Arc<Job>) {
                 job.notify_mutation();
                 result?;
             }
-            if held {
-                for (key, until) in &prior {
-                    let minutes = if *until >= NO_EXPIRY {
-                        None
-                    } else {
-                        Some(((until - now_ms()) as f64 / 60_000.0).max(0.0))
-                    };
-                    controller
-                        .override_hold(vec![key.clone()], minutes, None)
-                        .await?;
-                }
+            if held && !prior.is_empty() {
+                let now = now_ms();
+                let targets: IndexMap<String, Option<f64>> = prior
+                    .iter()
+                    .map(|(key, until)| {
+                        let minutes = if *until >= NO_EXPIRY {
+                            None
+                        } else {
+                            Some(((until - now) as f64 / 60_000.0).max(0.0))
+                        };
+                        (key.clone(), minutes)
+                    })
+                    .collect();
+                controller.restore_overrides(targets, None).await?;
             }
             Ok::<(), BleError>(())
         }

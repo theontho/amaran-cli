@@ -214,4 +214,40 @@ describe('auto-cct command', () => {
     ).toBe(6500);
     expect(automaticCctForDevice(9000, 'desktop', 2700, 6500, {})).toBe(6500);
   });
+
+  test('skips the 250ms inter-light sleep on BLE backend', async () => {
+    const setAutomaticCCT = vi.fn(
+      (_: string, _cct: number, _intensity: number, cb?: (success: boolean, message: string) => void) => {
+        cb?.(true, 'OK');
+      }
+    );
+    const controllerStub = {
+      getDevices: vi.fn(() => [
+        { node_id: 'l1', device_name: 'Light 1', backend: 'ble' },
+        { node_id: 'l2', device_name: 'Light 2', backend: 'ble' },
+        { node_id: 'l3', device_name: 'Light 3', backend: 'ble' },
+        { node_id: 'l4', device_name: 'Light 4', backend: 'ble' },
+      ]),
+      setAutomaticCCT,
+      disconnect: vi.fn(async () => undefined),
+    };
+    const program = new Command();
+    program.exitOverride();
+    registerCommands(program, {
+      createController: async () => controllerStub as unknown as LightController,
+      findDevice: () => null,
+      asyncCommand:
+        <T extends unknown[]>(fn: (...args: T) => Promise<void>) =>
+        (...args: T) =>
+          fn(...args),
+      loadConfig: (): Config => ({}),
+    });
+
+    const start = performance.now();
+    await program.parseAsync(['node', 'test', 'auto-cct']);
+    const elapsedMs = performance.now() - start;
+
+    expect(setAutomaticCCT).toHaveBeenCalledTimes(4);
+    expect(elapsedMs).toBeLessThan(200);
+  });
 });

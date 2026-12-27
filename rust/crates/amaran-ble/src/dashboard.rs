@@ -14,7 +14,7 @@ use amaran_mesh::util::js_round;
 use amaran_mesh::{FanState, FixtureState, Mode};
 
 use crate::error::{BleError, Result};
-use crate::library::validate_saved_state;
+use crate::library::{same_fixture_state, validate_saved_state};
 
 pub const DASHBOARD_DIR_ENV: &str = "AMARAN_DASHBOARD_DIR";
 
@@ -734,22 +734,6 @@ pub struct DashboardStatus {
     pub simulated_cct: IndexMap<String, Option<u32>>,
     #[serde(default)]
     pub estimated_lux: IndexMap<String, Option<JsNumber>>,
-}
-
-fn same_fixture_state(a: &FixtureState, b: &FixtureState) -> bool {
-    a.sleep == b.sleep
-        && a.intensity == b.intensity
-        && a.mode == b.mode
-        && a.cct == b.cct
-        && a.gm == b.gm
-        && a.hue == b.hue
-        && a.sat == b.sat
-        && a.effect == b.effect
-        && a.frequency == b.frequency
-        && a.speed == b.speed
-        && a.trigger == b.trigger
-        && a.palette == b.palette
-        && a.fan == b.fan
 }
 
 impl DashboardStatus {

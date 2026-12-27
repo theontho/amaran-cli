@@ -310,10 +310,6 @@ async function createController(
 
   const connectWithUrl = (candidateUrl: string): Promise<LightController> => {
     return new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        reject(new Error('Connection timeout'));
-      }, 8000);
-
       let hasResolved = false;
       let hasRejected = false;
 
@@ -321,6 +317,17 @@ async function createController(
 
       // Set up error handling on the WebSocket to catch connection errors
       const ws = controller.getWebSocket();
+      const timeout = setTimeout(() => {
+        if (!hasResolved && !hasRejected) {
+          hasRejected = true;
+          try {
+            ws.terminate();
+          } catch {
+            // Ignore termination errors
+          }
+          reject(new Error('Connection timeout'));
+        }
+      }, 8000);
       ws.on('error', (error: Error) => {
         if (debugMode) {
           console.error('WebSocket error:', error);

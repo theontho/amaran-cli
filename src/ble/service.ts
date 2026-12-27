@@ -64,20 +64,65 @@ const defaultRunSuccess = (program: string, args: string[]): boolean => {
   return status.status === 0;
 };
 
-async function waitForDaemonReady(hint: string): Promise<void> {
-  let error: unknown;
-  for (let attempt = 0; attempt < 75; attempt++) {
+export interface WaitForDaemonReadyOptions {
+  baseUrl?: string;
+  timeoutMs?: number;
+  chunkWaitMs?: number;
+  initialRetryDelayMs?: number;
+  maxRetryDelayMs?: number;
+}
+
+export async function waitForDaemonReady(hint: string, options: WaitForDaemonReadyOptions = {}): Promise<void> {
+  const baseUrl = (options.baseUrl ?? 'http://127.0.0.1:2708').replace(/\/+$/, '');
+  const timeoutMs = Math.max(1, options.timeoutMs ?? 75_000);
+  const maxChunkWaitMs = Math.max(1, Math.min(60_000, options.chunkWaitMs ?? 15_000));
+  const initialRetryDelayMs = Math.max(10, options.initialRetryDelayMs ?? 50);
+  const maxRetryDelayMs = Math.max(initialRetryDelayMs, options.maxRetryDelayMs ?? 500);
+  const deadline = Date.now() + timeoutMs;
+
+  let retryDelayMs = initialRetryDelayMs;
+  let error: unknown = new Error('BLE daemon is not ready');
+
+  while (Date.now() < deadline) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) break;
+    const waitMs = Math.max(1, Math.min(remainingMs, maxChunkWaitMs));
+    const fetchTimeoutMs = Math.min(remainingMs, waitMs + 5_000);
+    const reqStart = Date.now();
+    let shouldBackoff = true;
     try {
-      const response = await fetch('http://127.0.0.1:2708/health', { signal: AbortSignal.timeout(1500) });
-      const health = await response.json();
-      if (!response.ok || !health.connected || !health.features?.verifiedCommands)
-        throw new Error('BLE daemon is not ready');
-      console.log(`BLE service is running with verified control for ${health.lights.length} fixtures.`);
-      return;
+      const response = await fetch(`${baseUrl}/health?wait=${waitMs}`, {
+        signal: AbortSignal.timeout(fetchTimeoutMs),
+      });
+      const health = (await response.json()) as {
+        connected?: boolean;
+        features?: { verifiedCommands?: boolean };
+        lights?: unknown[];
+      };
+      if (response.ok && health.connected && health.features?.verifiedCommands) {
+        if (Date.now() > deadline) {
+          error = new Error('Timed out waiting for BLE daemon readiness');
+          break;
+        }
+        console.log(`BLE service is running with verified control for ${health.lights?.length ?? 0} fixtures.`);
+        return;
+      }
+      error = new Error('BLE daemon is not ready');
+      // If the daemon honored ?wait= (held the request rather than returning immediately), retry immediately.
+      if (Date.now() - reqStart >= Math.min(waitMs, 250)) {
+        shouldBackoff = false;
+        retryDelayMs = initialRetryDelayMs;
+      }
     } catch (failure) {
       error = failure;
     }
-    await delay(1000);
+
+    if (shouldBackoff) {
+      const sleepMs = Math.min(retryDelayMs, Math.max(0, deadline - Date.now()));
+      if (sleepMs <= 0) break;
+      await delay(sleepMs);
+      retryDelayMs = Math.min(maxRetryDelayMs, retryDelayMs * 2);
+    }
   }
   throw new Error(`BLE service did not become ready: ${(error as Error).message}. ${hint}`);
 }

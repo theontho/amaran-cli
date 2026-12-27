@@ -658,3 +658,35 @@ fn version_matches_the_npm_package() {
     assert_eq!(run.status, 0);
     assert_eq!(run.stdout, format!("{expected}\n"));
 }
+
+#[test]
+fn auto_cct_skips_inter_light_sleep_on_ble_backend() {
+    let daemon = FakeDaemon::start(move |req: &Request| {
+        if req.method == "GET" && req.url == "/" {
+            return Response::json(json!({
+                "ok": true,
+                "features": automatic(),
+                "lights": [
+                    { "key": "l1", "name": "Light 1" },
+                    { "key": "l2", "name": "Light 2" },
+                    { "key": "l3", "name": "Light 3" },
+                    { "key": "l4", "name": "Light 4" },
+                    { "key": "l5", "name": "Light 5" },
+                ],
+                "groups": [],
+            }));
+        }
+        Response::json(auto_cct_result(false))
+    });
+    let cli = cli_for(&daemon, json!({}));
+    let start = std::time::Instant::now();
+    let run = auto_cct(&cli, &["--lat", "40.7", "--lon", "-74", "--time", NOON]);
+    let elapsed = start.elapsed();
+    assert_eq!(run.status, 0, "{}", run.output());
+    assert_eq!(bodies(&daemon).len(), 5);
+    // 5 lights * 250ms = 1000ms of sleep previously; without sleep it completes well under 600ms.
+    assert!(
+        elapsed < std::time::Duration::from_millis(600),
+        "BLE auto-cct should not sleep 250ms between lights (took {elapsed:?})"
+    );
+}

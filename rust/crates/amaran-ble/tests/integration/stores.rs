@@ -13,7 +13,7 @@ use amaran_ble::dashboard::{
     DashboardStatus, DashboardStore, JsNumber, LuxCalibration, brightness_for_lux, estimate_lux,
     full_output_lux, simulated_cct_for_state,
 };
-use amaran_ble::library::{LocalLibrary, NativeStatus};
+use amaran_ble::library::{LocalLibrary, NativeStatus, RuntimeUpdate};
 use amaran_ble::native_groups::NativeGroups;
 use amaran_ble::setup::import_mesh;
 use amaran_mesh::{FixtureState, LightModel, MeshConfig, Mode};
@@ -343,6 +343,65 @@ fn library_persists_steady_states_overrides_and_automatic_off_markers() {
     let reopened_again = LocalLibrary::open(dir.path()).unwrap();
     assert!(!reopened_again.is_disconnected("desk"));
     assert!(reopened_again.disconnected_keys().is_empty());
+}
+
+#[test]
+fn library_skips_disk_writes_on_noop_runtime_updates_and_batches_mutations() {
+    use std::time::{Duration, SystemTime};
+
+    let dir = temp_dir();
+    let library = LocalLibrary::open(dir.path()).unwrap();
+    let file = dir.path().join("library.json");
+    let sentinel = SystemTime::UNIX_EPOCH + Duration::from_secs(946_684_800);
+    let set_old_mtime = || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(sentinel)
+            .unwrap();
+    };
+    let mtime = || std::fs::metadata(&file).unwrap().modified().unwrap();
+
+    library.save_steady("desk", &initial_state()).unwrap();
+    library.set_override("desk", 1234).unwrap();
+    library.set_automatic_off("back", true).unwrap();
+    set_old_mtime();
+
+    // Differing only in observed_at must not rewrite library.json.
+    let mut newer = initial_state();
+    newer.observed_at = "2026-01-01T12:05:00.000Z".into();
+    library.save_steady("desk", &newer).unwrap();
+    assert_eq!(mtime(), sentinel);
+    let disk: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(
+        disk["steady"]["desk"]["observedAt"],
+        "2026-01-01T12:00:00.000Z"
+    );
+
+    // No-op override and automatic_off calls must not rewrite library.json.
+    library.set_override("desk", 1234).unwrap();
+    library.set_automatic_off("back", true).unwrap();
+    library.set_automatic_off("desk", false).unwrap();
+    assert_eq!(mtime(), sentinel);
+
+    // Batched update_runtime persists steady, overrides, and automatic_off together.
+    let mut changed = initial_state();
+    changed.intensity = 750;
+    changed.observed_at = "2026-01-01T12:06:00.000Z".into();
+    let mut patch = RuntimeUpdate::default();
+    patch.steady.insert("desk".into(), changed);
+    patch.overrides.insert("desk".into(), 5678);
+    patch.overrides.insert("back".into(), 91011);
+    patch.automatic_off.insert("back".into(), false);
+    library.update_runtime(patch).unwrap();
+    assert!(mtime() > sentinel);
+
+    let reopened = LocalLibrary::open(dir.path()).unwrap();
+    assert_eq!(reopened.get_steady("desk").unwrap().intensity, 750);
+    assert_eq!(reopened.get_override("desk"), Some(5678));
+    assert_eq!(reopened.get_override("back"), Some(91011));
+    assert!(!reopened.get_automatic_off("back"));
 }
 
 /// The TypeScript native-group fake: per-fixture subscription sets.

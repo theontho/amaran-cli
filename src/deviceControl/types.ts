@@ -201,6 +201,8 @@ export interface LightController {
   addToGroup(groupId: string, nodeId: string, callback?: CommandCallback): void;
   removeFromGroup(groupId: string, nodeId: string, callback?: CommandCallback): void;
   getNodeConfig(nodeId: string, callback?: CommandCallback): void;
+  getDeviceCapabilities?(nodeId: string, callback?: CommandCallback): void;
+  getBulkNodeConfigs?(devices: Device[]): Promise<Map<string, Record<string, unknown>> | null>;
   turnLightOn(nodeId: string, callback?: CommandCallback): void;
   turnLightOff(nodeId: string, callback?: CommandCallback): void;
   getLightSleepStatus(nodeId: string, callback?: CommandCallback): void;

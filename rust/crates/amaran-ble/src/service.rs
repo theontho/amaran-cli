@@ -7,8 +7,14 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::Instant;
 
 use crate::error::{BleError, Result};
+
+const DEFAULT_WAIT_READY_TIMEOUT_MS: u64 = 75_000;
+const HEALTH_WAIT_CHUNK_MS: u64 = 15_000;
+const INITIAL_RETRY_DELAY_MS: u64 = 50;
+const MAX_RETRY_DELAY_MS: u64 = 500;
 
 pub const LABEL: &str = "com.amaran-cli.ble";
 pub const SYSTEMD_UNIT: &str = "amaran-ble.service";
@@ -168,13 +174,51 @@ pub fn systemd_unit_path(home: &Path, xdg_config_home: Option<&Path>) -> PathBuf
     base.join("systemd").join("user").join(SYSTEMD_UNIT)
 }
 
+fn split_bytes_once<'a>(haystack: &'a [u8], needle: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .map(|pos| (&haystack[..pos], &haystack[pos + needle.len()..]))
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut rest = raw;
+    loop {
+        let (size_line, after_size) = split_bytes_once(rest, b"\r\n")
+            .ok_or_else(|| BleError::msg("Malformed chunked health response"))?;
+        let size_str = std::str::from_utf8(size_line)
+            .map_err(|_| BleError::msg("Invalid chunk size in health response"))?;
+        let size_hex = size_str.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| BleError::msg("Invalid chunk size in health response"))?;
+        if size == 0 {
+            break;
+        }
+        if after_size.len() < size + 2 || &after_size[size..size + 2] != b"\r\n" {
+            return Err(BleError::msg("Truncated chunked health response"));
+        }
+        out.extend_from_slice(&after_size[..size]);
+        rest = &after_size[size + 2..];
+    }
+    Ok(out)
+}
+
 /// Fetches `GET /health` from a daemon on loopback.
 pub async fn fetch_health(port: u16, timeout_ms: u64) -> Result<Value> {
+    fetch_health_wait(port, None, timeout_ms).await
+}
+
+/// Fetches `GET /health` (optionally with `?wait=<ms>`) from a daemon on loopback.
+pub async fn fetch_health_wait(port: u16, wait_ms: Option<u64>, timeout_ms: u64) -> Result<Value> {
+    let path = match wait_ms {
+        Some(ms) => format!("/health?wait={ms}"),
+        None => "/health".to_owned(),
+    };
+    let req_bytes = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
     let request = async {
         let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
-        stream
-            .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-            .await?;
+        stream.write_all(req_bytes.as_bytes()).await?;
         let mut response = Vec::new();
         stream.read_to_end(&mut response).await?;
         Ok::<_, BleError>(response)
@@ -182,14 +226,85 @@ pub async fn fetch_health(port: u16, timeout_ms: u64) -> Result<Value> {
     let response = tokio::time::timeout(Duration::from_millis(timeout_ms), request)
         .await
         .map_err(|_| BleError::msg("Health request timed out"))??;
-    let text = String::from_utf8_lossy(&response);
-    let (head, body) = text
-        .split_once("\r\n\r\n")
+    let (head_bytes, body_bytes) = split_bytes_once(&response, b"\r\n\r\n")
         .ok_or_else(|| BleError::msg("Malformed health response"))?;
-    if !head.starts_with("HTTP/1.1 200") {
+    let head = String::from_utf8_lossy(head_bytes);
+    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
         return Err(BleError::msg("BLE daemon is not ready"));
     }
-    Ok(serde_json::from_str(body)?)
+    let is_chunked = head.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    if is_chunked {
+        let decoded = decode_chunked_body(body_bytes)?;
+        Ok(serde_json::from_slice(&decoded)?)
+    } else {
+        Ok(serde_json::from_slice(body_bytes)?)
+    }
+}
+
+/// Waits for a loopback BLE daemon to become ready using event-driven `GET /health?wait=<ms>`.
+///
+/// Retries connection errors (e.g. `ECONNREFUSED` before the daemon binds its socket) and
+/// legacy daemons that ignore `?wait=` using bounded exponential backoff.
+pub async fn wait_for_daemon_ready(port: u16, timeout_ms: u64, hint: &str) -> Result<Value> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
+    let mut retry_delay_ms = INITIAL_RETRY_DELAY_MS;
+    let mut last_error = BleError::msg("BLE daemon is not ready");
+
+    while Instant::now() < deadline {
+        let remaining_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u64;
+        if remaining_ms == 0 {
+            break;
+        }
+        let chunk_wait_ms = remaining_ms.clamp(1, HEALTH_WAIT_CHUNK_MS);
+        let http_timeout_ms = remaining_ms.min(chunk_wait_ms + 5_000);
+        let req_start = Instant::now();
+        let mut should_backoff = true;
+
+        match fetch_health_wait(port, Some(chunk_wait_ms), http_timeout_ms).await {
+            Ok(health)
+                if Instant::now() <= deadline
+                    && health["connected"] == Value::Bool(true)
+                    && health["features"]["verifiedCommands"] == Value::Bool(true) =>
+            {
+                return Ok(health);
+            }
+            Ok(health)
+                if health["connected"] == Value::Bool(true)
+                    && health["features"]["verifiedCommands"] == Value::Bool(true) =>
+            {
+                last_error = BleError::msg("Health request timed out");
+                break;
+            }
+            Ok(_) => {
+                last_error = BleError::msg("BLE daemon is not ready");
+                if req_start.elapsed() >= Duration::from_millis(chunk_wait_ms.min(250)) {
+                    should_backoff = false;
+                    retry_delay_ms = INITIAL_RETRY_DELAY_MS;
+                }
+            }
+            Err(failure) => {
+                last_error = failure;
+            }
+        }
+
+        if should_backoff {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(retry_delay_ms).min(remaining)).await;
+            retry_delay_ms = (retry_delay_ms * 2).min(MAX_RETRY_DELAY_MS);
+        }
+    }
+
+    Err(BleError::msg(format!(
+        "BLE service did not become ready: {last_error}. {hint}"
+    )))
 }
 
 fn write_private_new(path: &Path, contents: &[u8]) -> Result<()> {
@@ -360,29 +475,19 @@ pub async fn manage_service(
     if !should_wait {
         return Ok(());
     }
-    let mut error = BleError::msg("BLE daemon is not ready");
-    for _ in 0..75 {
-        match fetch_health(crate::daemon::DEFAULT_PORT, 1500).await {
-            Ok(health)
-                if health["connected"] == Value::Bool(true)
-                    && health["features"]["verifiedCommands"] == Value::Bool(true) =>
-            {
-                let count = health["lights"].as_array().map_or(0, Vec::len);
-                println!("BLE service is running with verified control for {count} fixtures.");
-                return Ok(());
-            }
-            Ok(_) => error = BleError::msg("BLE daemon is not ready"),
-            Err(failure) => error = failure,
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
     let hint = match platform {
         ServicePlatform::Launchd => "Inspect ~/Library/Logs/amaran-cli/ble-error.log",
         ServicePlatform::Systemd => "Inspect `journalctl --user -u amaran-ble.service`",
     };
-    Err(BleError::msg(format!(
-        "BLE service did not become ready: {error}. {hint}"
-    )))
+    let health = wait_for_daemon_ready(
+        crate::daemon::DEFAULT_PORT,
+        DEFAULT_WAIT_READY_TIMEOUT_MS,
+        hint,
+    )
+    .await?;
+    let count = health["lights"].as_array().map_or(0, Vec::len);
+    println!("BLE service is running with verified control for {count} fixtures.");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -467,5 +572,197 @@ mod tests {
         assert_eq!(calls[0].0, "systemctl");
         assert_eq!(calls[0].1, vec!["--user", "daemon-reload"]);
         assert_eq!(calls[1].1, vec!["--user", "enable", "--now", SYSTEMD_UNIT]);
+    }
+
+    #[tokio::test]
+    async fn wait_for_daemon_ready_uses_health_wait_in_single_request_and_decodes_chunked() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ready = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let saw_wait = Arc::new(AtomicBool::new(false));
+
+        let ready_flip = ready.clone();
+        let notify_flip = notify.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            ready_flip.store(true, Ordering::SeqCst);
+            notify_flip.notify_waiters();
+        });
+
+        let ready_srv = ready.clone();
+        let notify_srv = notify.clone();
+        let req_srv = requests.clone();
+        let wait_srv = saw_wait.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let ready = ready_srv.clone();
+                let notify = notify_srv.clone();
+                let reqs = req_srv.clone();
+                let saw_wait = wait_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    reqs.fetch_add(1, Ordering::SeqCst);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("/health?wait=") {
+                        saw_wait.store(true, Ordering::SeqCst);
+                        if !ready.load(Ordering::SeqCst) {
+                            let _ = tokio::time::timeout(Duration::from_secs(5), notify.notified())
+                                .await;
+                        }
+                    }
+                    let body = serde_json::json!({
+                        "ok": true,
+                        "connected": ready.load(Ordering::SeqCst),
+                        "features": { "verifiedCommands": true },
+                        "lights": [{ "key": "desk" }]
+                    })
+                    .to_string();
+                    // Respond with Transfer-Encoding: chunked to verify chunked decoding too.
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let t0 = Instant::now();
+        let health = wait_for_daemon_ready(port, 5_000, "test hint")
+            .await
+            .unwrap();
+        assert_eq!(health["connected"], Value::Bool(true));
+        assert!(saw_wait.load(Ordering::SeqCst));
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert!(t0.elapsed() < Duration::from_millis(800));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn wait_for_daemon_ready_retries_initial_connection_refused() {
+        use tokio::net::TcpListener;
+
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let server = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"ok":true,"connected":true,"features":{"verifiedCommands":true},"lights":[]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let t0 = Instant::now();
+        let health = wait_for_daemon_ready(port, 5_000, "test hint")
+            .await
+            .unwrap();
+        assert_eq!(health["connected"], Value::Bool(true));
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn wait_for_daemon_ready_backs_off_for_legacy_daemon_ignoring_wait() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let req_srv = requests.clone();
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let reqs = req_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf).await;
+                    let n = reqs.fetch_add(1, Ordering::SeqCst) + 1;
+                    let connected = n >= 3;
+                    let body = serde_json::json!({
+                        "ok": true,
+                        "connected": connected,
+                        "features": { "verifiedCommands": true },
+                        "lights": []
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let t0 = Instant::now();
+        let health = wait_for_daemon_ready(port, 5_000, "test hint")
+            .await
+            .unwrap();
+        assert_eq!(health["connected"], Value::Bool(true));
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+        // 50ms + 100ms backoff prevents busy-spinning against legacy daemons.
+        assert!(t0.elapsed() >= Duration::from_millis(120));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_health_wait_dechunks_split_multibyte_utf8_without_panic() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let payload = r#"{"ok":true,"connected":true,"features":{"verifiedCommands":true},"lights":[{"name":"Key — Light 😀"}]}"#;
+                let bytes = payload.as_bytes();
+                let split = payload.find("—").unwrap() + 1;
+                let first = &bytes[..split];
+                let second = &bytes[split..];
+                let mut raw = Vec::new();
+                raw.extend_from_slice(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                );
+                raw.extend_from_slice(format!("{:x}\r\n", first.len()).as_bytes());
+                raw.extend_from_slice(first);
+                raw.extend_from_slice(b"\r\n");
+                raw.extend_from_slice(format!("{:x}\r\n", second.len()).as_bytes());
+                raw.extend_from_slice(second);
+                raw.extend_from_slice(b"\r\n0\r\n\r\n");
+                let _ = stream.write_all(&raw).await;
+            }
+        });
+
+        let health = fetch_health(port, 5_000).await.unwrap();
+        assert_eq!(
+            health["lights"][0]["name"],
+            serde_json::json!("Key — Light 😀")
+        );
+        let _ = server.await;
     }
 }

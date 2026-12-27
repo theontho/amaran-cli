@@ -66,15 +66,46 @@ export interface LibraryImport {
   groups: { id: string; name: string; members: string[] }[];
   entries: { collection: LibraryCollection; entry: LibraryEntry }[];
 }
+const OverrideExpirySchema = z.number().int().nonnegative();
+const FlagSchema = z.boolean();
+
+export function sameFixtureState(a: FixtureState, b: FixtureState): boolean {
+  return (
+    a.sleep === b.sleep &&
+    a.intensity === b.intensity &&
+    a.mode === b.mode &&
+    a.cct === b.cct &&
+    a.gm === b.gm &&
+    a.hue === b.hue &&
+    a.sat === b.sat &&
+    a.effect === b.effect &&
+    a.frequency === b.frequency &&
+    a.speed === b.speed &&
+    a.trigger === b.trigger &&
+    a.palette === b.palette &&
+    a.fan?.mode === b.fan?.mode &&
+    a.fan?.rpm === b.fan?.rpm
+  );
+}
+
+export interface RuntimeUpdate {
+  steady?: Record<string, FixtureState>;
+  overrides?: Record<string, number>;
+  automaticOff?: Record<string, boolean>;
+  disconnected?: Record<string, boolean>;
+}
+
 export interface SteadyHistory {
   getSteady(key: string): FixtureState | undefined;
   saveSteady(key: string, state: FixtureState): void;
+  saveSteadyBatch?(states: Record<string, FixtureState>): void;
   getOverride?(key: string): number | undefined;
   setOverride?(key: string, until: number): void;
   getAutomaticOff?(key: string): boolean;
   setAutomaticOff?(key: string, off: boolean): void;
   isDisconnected?(key: string): boolean;
   setDisconnected?(key: string, disconnected: boolean): void;
+  updateRuntime?(patch: RuntimeUpdate): void;
 }
 
 export class LocalLibrary implements SteadyHistory {
@@ -100,6 +131,10 @@ export class LocalLibrary implements SteadyHistory {
     const validated = Schema.parse(data);
     if (this.filename) atomicJson(this.filename, validated);
     this.data = validated;
+  }
+  private commitRuntime(next: z.infer<typeof Schema>): void {
+    if (this.filename) atomicJson(this.filename, next);
+    this.data = next;
   }
   list(collection: LibraryCollection): LibraryEntry[] {
     return structuredClone(this.data[collection]);
@@ -210,32 +245,101 @@ export class LocalLibrary implements SteadyHistory {
   getSteady(key: string): FixtureState | undefined {
     return this.data.steady[key] ? structuredClone(this.data.steady[key]) : undefined;
   }
+  updateRuntime(patch: RuntimeUpdate): void {
+    const parsedSteady: [string, z.infer<typeof SavedStateSchema>][] = [];
+    if (patch.steady) {
+      for (const [key, state] of Object.entries(patch.steady)) {
+        parsedSteady.push([key, SavedStateSchema.parse(state)]);
+      }
+    }
+    const parsedOverrides: [string, number][] = [];
+    if (patch.overrides) {
+      for (const [key, until] of Object.entries(patch.overrides)) {
+        parsedOverrides.push([key, OverrideExpirySchema.parse(until)]);
+      }
+    }
+    const parsedAutomaticOff: [string, boolean][] = [];
+    if (patch.automaticOff) {
+      for (const [key, off] of Object.entries(patch.automaticOff)) {
+        parsedAutomaticOff.push([key, FlagSchema.parse(off)]);
+      }
+    }
+    const parsedDisconnected: [string, boolean][] = [];
+    if (patch.disconnected) {
+      for (const [key, disconnected] of Object.entries(patch.disconnected)) {
+        parsedDisconnected.push([key, FlagSchema.parse(disconnected)]);
+      }
+    }
+
+    let steady: Record<string, z.infer<typeof SavedStateSchema>> | undefined;
+    for (const [key, state] of parsedSteady) {
+      const existing = this.data.steady[key];
+      if (!existing || !sameFixtureState(existing, state)) {
+        steady ??= { ...this.data.steady };
+        steady[key] = state;
+      }
+    }
+    let overrides: Record<string, number> | undefined;
+    for (const [key, until] of parsedOverrides) {
+      if (this.data.overrides[key] !== until) {
+        overrides ??= { ...this.data.overrides };
+        overrides[key] = until;
+      }
+    }
+    let automaticOff: Record<string, boolean> | undefined;
+    for (const [key, off] of parsedAutomaticOff) {
+      const changed = off ? this.data.automaticOff[key] !== true : Object.hasOwn(this.data.automaticOff, key);
+      if (changed) {
+        automaticOff ??= { ...this.data.automaticOff };
+        if (off) automaticOff[key] = true;
+        else delete automaticOff[key];
+      }
+    }
+    let disconnected: Record<string, boolean> | undefined;
+    for (const [key, value] of parsedDisconnected) {
+      const changed = value ? this.data.disconnected[key] !== true : Object.hasOwn(this.data.disconnected, key);
+      if (changed) {
+        disconnected ??= { ...this.data.disconnected };
+        if (value) disconnected[key] = true;
+        else delete disconnected[key];
+      }
+    }
+
+    if (!steady && !overrides && !automaticOff && !disconnected) return;
+    this.commitRuntime({
+      ...this.data,
+      ...(steady ? { steady } : {}),
+      ...(overrides ? { overrides } : {}),
+      ...(automaticOff ? { automaticOff } : {}),
+      ...(disconnected ? { disconnected } : {}),
+    });
+  }
   saveSteady(key: string, state: FixtureState): void {
-    this.commit({ ...this.data, steady: { ...this.data.steady, [key]: SavedStateSchema.parse(state) } });
+    this.updateRuntime({ steady: { [key]: state } });
+  }
+  saveSteadyBatch(states: Record<string, FixtureState>): void {
+    this.updateRuntime({ steady: states });
   }
   getOverride(key: string): number | undefined {
     return this.data.overrides[key];
   }
   setOverride(key: string, until: number): void {
-    this.commit({ ...this.data, overrides: { ...this.data.overrides, [key]: until } });
+    this.updateRuntime({ overrides: { [key]: until } });
+  }
+  setOverridesBatch(overrides: Record<string, number>): void {
+    this.updateRuntime({ overrides });
   }
   getAutomaticOff(key: string): boolean {
     return this.data.automaticOff[key] === true;
   }
   setAutomaticOff(key: string, off: boolean): void {
-    const automaticOff = { ...this.data.automaticOff };
-    if (off) automaticOff[key] = true;
-    else delete automaticOff[key];
-    this.commit({ ...this.data, automaticOff });
+    this.updateRuntime({ automaticOff: { [key]: off } });
   }
   isDisconnected(key: string): boolean {
     return this.data.disconnected[key] === true;
   }
   setDisconnected(key: string, disconnected: boolean): void {
-    const next = { ...this.data.disconnected };
-    if (disconnected) next[key] = true;
-    else delete next[key];
-    this.commit({ ...this.data, disconnected: next });
+    this.updateRuntime({ disconnected: { [key]: disconnected } });
   }
   disconnectedKeys(): string[] {
     return Object.entries(this.data.disconnected)

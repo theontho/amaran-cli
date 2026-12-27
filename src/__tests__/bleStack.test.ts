@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -1830,5 +1830,326 @@ describe('verified command execution', () => {
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it('short-circuits steady-state automaticCct writes while preserving thermal and cooling safety', async () => {
+    const link = fakeLink();
+    const desk = link.states.get(6);
+    const back = link.states.get(10);
+    if (!desk || !back) throw new Error('Missing fixtures');
+    desk.sleep = false;
+    desk.mode = 'cct';
+    desk.cct = 5600;
+    desk.intensity = 500;
+    back.sleep = false;
+    back.mode = 'hsi';
+    back.hue = 31;
+    back.sat = 58;
+    back.intensity = 50;
+
+    const delays: number[] = [];
+    const controller = new VerifiedController(config, link, undefined, {
+      delayMs: (ms) => {
+        delays.push(ms);
+        return Promise.resolve();
+      },
+    });
+
+    // Exact CCT steady-state match: 0 sends, 0 settle sleeps, 1 readState, 1 readFan
+    const cctResult = await controller.automaticCct('desk', { kelvin: 5600, brightness: 50 });
+    expect(cctResult).toMatchObject({
+      skipped: false,
+      strategy: 'cct',
+      state: { sleep: false, mode: 'cct', cct: 5600, intensity: 500 },
+    });
+    expect(link.send).not.toHaveBeenCalled();
+    expect(link.readState).toHaveBeenCalledTimes(1);
+    expect(link.readFan).toHaveBeenCalledTimes(1);
+    expect(delays).toEqual([]);
+
+    // Exact HSI steady-state match (2000K on 150c => hue 31, sat 58): 0 sends, 0 settle sleeps
+    link.readState.mockClear();
+    link.readFan.mockClear();
+    const hsiResult = await controller.automaticCct('back', { kelvin: 2000, brightness: 5 });
+    expect(hsiResult).toMatchObject({
+      skipped: false,
+      strategy: 'hsi',
+      state: { sleep: false, mode: 'hsi', hue: 31, sat: 58, intensity: 50 },
+    });
+    expect(link.send).not.toHaveBeenCalled();
+    expect(link.readState).toHaveBeenCalledTimes(1);
+    expect(link.readFan).toHaveBeenCalledTimes(1);
+    expect(delays).toEqual([]);
+
+    // Fan safety is still enforced on steady-state matches (thermal-protection and stopped-cooling).
+    const deskFan = link.fans.get(6);
+    if (!deskFan) throw new Error('Missing desk fan');
+    deskFan.highTemperature = true;
+    await expect(controller.automaticCct('desk', { kelvin: 5600, brightness: 50 })).resolves.toMatchObject({
+      skipped: true,
+      reason: 'thermal-protection',
+    });
+    deskFan.highTemperature = false;
+    deskFan.mode = FAN_MODES.off;
+    await expect(controller.automaticCct('desk', { kelvin: 5600, brightness: 50 })).resolves.toMatchObject({
+      skipped: true,
+      reason: 'stopped-cooling',
+    });
+    expect(link.send).not.toHaveBeenCalled();
+  });
+
+  it('batches multi-light restoreNow into one settle sleep per phase and retries mismatched readbacks', async () => {
+    const fourConfig: MeshConfig = {
+      ...config,
+      lights: [
+        { key: 'l1', name: 'Light 1', address: 6, mac: '', model: '200x-s' },
+        { key: 'l2', name: 'Light 2', address: 10, mac: '', model: '150c' },
+        { key: 'l3', name: 'Light 3', address: 14, mac: '', model: '200x-s' },
+        { key: 'l4', name: 'Light 4', address: 18, mac: '', model: '150c' },
+      ],
+    };
+    const states = new Map(fourConfig.lights.map((light) => [light.address, { ...initial, sleep: false }]));
+    const delays: number[] = [];
+    let dropOnceOnL2 = true;
+    const link: MeshLink = {
+      ready: true,
+      connect: vi.fn(async () => undefined),
+      disconnect: vi.fn(async () => undefined),
+      readState: vi.fn(async (address: number) => {
+        const s = states.get(address);
+        if (!s) throw new Error('Missing');
+        return { ...s, observedAt: new Date().toISOString() };
+      }),
+      send: vi.fn(async (address: number, payload: Buffer) => {
+        if (address === 10 && payload[9] === 0x82 && dropOnceOnL2) {
+          dropOnceOnL2 = false;
+          return; // Simulate dropped packet on first burst write
+        }
+        const s = states.get(address);
+        if (!s) throw new Error('Missing');
+        const bits = payload.readBigUInt64LE() | (BigInt(payload[8]) << 64n);
+        const intensity = Number((bits >> 62n) & 1023n);
+        if (payload[9] === 0x8c) s.sleep = !payload[8];
+        else if (payload[9] === 0x8f) s.intensity = intensity;
+        else if (payload[9] === 0x82 || payload[9] === 0x81 || payload[9] === 0x87) {
+          const reply = Buffer.from(payload);
+          reply[9] &= 127;
+          reply[1] |= 1;
+          reply[0] = reply.subarray(1).reduce((sum, byte) => sum + byte, 0) & 255;
+          const decoded = decodeState(reply);
+          if (decoded) states.set(address, decoded);
+        }
+      }),
+    };
+    const controller = new VerifiedController(fourConfig, link, undefined, {
+      delayMs: (ms) => {
+        delays.push(ms);
+        return Promise.resolve();
+      },
+    });
+
+    // Awake 4-light restore with 1 dropped packet: 1 burst settle sleep + 1 single-light retry sleep = 2 (not 4+)
+    const awakeScene: Record<string, FixtureState> = Object.fromEntries(
+      fourConfig.lights.map((l) => [
+        l.key,
+        { sleep: false, mode: 'cct' as const, cct: 4500, intensity: 600, gm: 0, observedAt: new Date().toISOString() },
+      ])
+    );
+    const awakeRestored = await controller.restore(awakeScene);
+    expect(Object.keys(awakeRestored)).toEqual(['l1', 'l2', 'l3', 'l4']);
+    for (const light of fourConfig.lights) {
+      expect(awakeRestored[light.key]).toMatchObject({ sleep: false, cct: 4500, intensity: 600 });
+    }
+    expect(delays).toEqual([200, 200]);
+
+    // Sleeping 4-light restore with intensity > 0: 3 batched phase sleeps (not 12!) and zero bright flashes
+    delays.length = 0;
+    (link.send as ReturnType<typeof vi.fn>).mockClear();
+    const sleepingScene: Record<string, FixtureState> = Object.fromEntries(
+      fourConfig.lights.map((l) => [
+        l.key,
+        { sleep: true, mode: 'cct' as const, cct: 3200, intensity: 250, gm: 0, observedAt: new Date().toISOString() },
+      ])
+    );
+    const sleepRestored = await controller.restore(sleepingScene);
+    for (const light of fourConfig.lights) {
+      expect(sleepRestored[light.key]).toMatchObject({ sleep: true, cct: 3200, intensity: 250 });
+    }
+    expect(delays).toEqual([200, 200, 200]);
+    const cctWrites = (link.send as ReturnType<typeof vi.fn>).mock.calls.filter(([, p]) => (p as Buffer)[9] === 0x82);
+    for (const [, p] of cctWrites) {
+      const buf = p as Buffer;
+      expect(Number(((buf.readBigUInt64LE() | (BigInt(buf[8]) << 64n)) >> 62n) & 1023n)).toBe(0);
+    }
+  });
+
+  it('isolates silent lights in TS dashboardSnapshot, skips cooling lights, and recovers when online', async () => {
+    const link = fakeLink();
+    let deskSilent = true;
+    const origReadState = link.readState.getMockImplementation();
+    link.readState.mockImplementation(async (address: number) => {
+      if (address === 6 && deskSilent) throw new Error('BLE access response timed out');
+      if (!origReadState) throw new Error('Missing mock');
+      return origReadState(address);
+    });
+    const controller = fastController(config, link);
+    const server = createBleServer(controller);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Missing server address');
+    const base = `http://127.0.0.1:${address.port}`;
+    try {
+      // Poll 1: desk fails, back still succeeds and dashboard stays 200 OK.
+      const poll1 = await fetch(`${base}/dashboard/status`);
+      expect(poll1.status).toBe(200);
+      const body1 = (await poll1.json()) as {
+        ok: boolean;
+        verified: boolean;
+        result: { connected: boolean; lighting: Record<string, FixtureState>; fans: Record<string, FanState> };
+      };
+      expect(body1).toMatchObject({ ok: true, verified: true, result: { connected: true } });
+      expect(body1.result.lighting.desk).toBeUndefined();
+      expect(body1.result.lighting.back).toBeDefined();
+      expect(body1.result.fans.back).toBeDefined();
+      expect(controller.isCooling('desk')).toBe(true);
+      expect(controller.orderKeys(['desk', 'back'])).toEqual(['back', 'desk']);
+
+      // Poll 2 (within cooldown): desk is skipped completely without any BLE probe!
+      link.readState.mockClear();
+      const poll2 = await fetch(`${base}/dashboard/status`);
+      expect(poll2.status).toBe(200);
+      expect(link.readState.mock.calls.map(([addr]) => addr)).toEqual([10]);
+
+      // Advance past cooldown and bring desk back online -> Poll 3 recovers desk cleanly.
+      deskSilent = false;
+      const now = performance.now();
+      vi.spyOn(performance, 'now').mockReturnValue(now + 130_000);
+      expect(controller.isCooling('desk')).toBe(false);
+      expect(controller.wasSilent('desk')).toBe(true);
+      const poll3 = await fetch(`${base}/dashboard/status`);
+      expect(poll3.status).toBe(200);
+      const body3 = (await poll3.json()) as { result: { lighting: Record<string, FixtureState> } };
+      expect(body3.result.lighting.desk).toBeDefined();
+      expect(body3.result.lighting.back).toBeDefined();
+      expect(controller.wasSilent('desk')).toBe(false);
+    } finally {
+      await controller.stop();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});
+
+describe('LocalLibrary runtime dirty-checking and batched persistence', () => {
+  it('skips disk rewrites for no-op saveSteady, setOverride, and setAutomaticOff', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'amaran-lib-dirty-'));
+    dirs.push(dir);
+    const lib = new LocalLibrary(dir);
+    const file = path.join(dir, 'library.json');
+    const sentinel = new Date('2000-01-01T00:00:00.000Z');
+    const resetMtime = () => utimesSync(file, sentinel, sentinel);
+
+    lib.saveSteady('desk', {
+      sleep: false,
+      intensity: 500,
+      mode: 'cct',
+      cct: 4200,
+      gm: 0,
+      observedAt: '2026-01-01T12:00:00.000Z',
+    });
+    lib.setOverride('desk', 123456);
+    lib.setAutomaticOff('back', true);
+    resetMtime();
+
+    // Differing only in observedAt must not rewrite library.json.
+    lib.saveSteady('desk', {
+      sleep: false,
+      intensity: 500,
+      mode: 'cct',
+      cct: 4200,
+      gm: 0,
+      observedAt: '2026-01-01T12:05:00.000Z',
+    });
+    expect(statSync(file).mtimeMs).toBe(sentinel.getTime());
+    expect(JSON.parse(readFileSync(file, 'utf8')).steady.desk.observedAt).toBe('2026-01-01T12:00:00.000Z');
+
+    // No-op override and automaticOff mutations must not rewrite library.json.
+    lib.setOverride('desk', 123456);
+    lib.setAutomaticOff('back', true);
+    lib.setAutomaticOff('desk', false);
+    expect(statSync(file).mtimeMs).toBe(sentinel.getTime());
+
+    // Actual lighting change persists to disk and survives reload.
+    lib.saveSteady('desk', {
+      sleep: false,
+      intensity: 600,
+      mode: 'cct',
+      cct: 4200,
+      gm: 0,
+      observedAt: '2026-01-01T12:06:00.000Z',
+    });
+    expect(statSync(file).mtimeMs).toBeGreaterThan(sentinel.getTime());
+    const reloaded = new LocalLibrary(dir);
+    expect(reloaded.getSteady('desk')?.intensity).toBe(600);
+    expect(reloaded.getOverride('desk')).toBe(123456);
+    expect(reloaded.getAutomaticOff('back')).toBe(true);
+  });
+
+  it('batches disk commits across hold, batch, transition, and preserves steady states on mid-transition abort', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'amaran-lib-batch-'));
+    dirs.push(dir);
+    const lib = new LocalLibrary(dir);
+    const link = fakeLink();
+    for (const light of config.lights) {
+      const state = link.states.get(light.address);
+      if (state) state.sleep = false;
+    }
+    const ctrl = fastController(config, link, lib);
+    const updateSpy = vi.spyOn(lib, 'updateRuntime');
+
+    await ctrl.override(['desk', 'back'], 30);
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+
+    updateSpy.mockClear();
+    await ctrl.batch(['desk', 'back'], 'cct', { kelvin: 4000, brightness: 50 });
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+
+    updateSpy.mockClear();
+    await ctrl.transition(['desk', 'back'], 'cct', { kelvin: 5000, brightness: 60 }, 5);
+    // 1 commit before frame loop (steadyStarts + hold) + restoreNow hold + restoreNow steadyBatch (at most 3, never 10*2+!).
+    expect(updateSpy.mock.calls.length).toBeLessThanOrEqual(3);
+
+    const reloaded = new LocalLibrary(dir);
+    expect(reloaded.getOverride('desk')).toBeGreaterThan(0);
+    expect(reloaded.getOverride('back')).toBeGreaterThan(0);
+    expect(reloaded.getSteady('desk')?.cct).toBeDefined();
+    expect(reloaded.getSteady('back')?.cct).toBeDefined();
+
+    // Mid-transition abort still leaves pre-transition steady state persisted on disk.
+    const abortDir = mkdtempSync(path.join(tmpdir(), 'amaran-lib-abort-'));
+    dirs.push(abortDir);
+    const abortLib = new LocalLibrary(abortDir);
+    const abortLink = fakeLink();
+    for (const light of config.lights) {
+      const state = abortLink.states.get(light.address);
+      if (state) {
+        state.sleep = false;
+        state.cct = 3200;
+      }
+    }
+    const abort = new AbortController();
+    let sends = 0;
+    const origSend = abortLink.send;
+    abortLink.send = vi.fn(async (address: number, payload: Buffer) => {
+      sends++;
+      if (sends === 3) abort.abort(new Error('mid-transition drop'));
+      return origSend(address, payload);
+    });
+    const abortCtrl = fastController(config, abortLink, abortLib);
+    await expect(
+      abortCtrl.transition(['desk', 'back'], 'cct', { kelvin: 5600, brightness: 80 }, 5, abort.signal)
+    ).rejects.toThrow('Transition interrupted');
+    const reloadedAbort = new LocalLibrary(abortDir);
+    expect(reloadedAbort.getSteady('desk')?.cct).toBe(3200);
+    expect(reloadedAbort.getSteady('back')?.cct).toBe(3200);
   });
 });

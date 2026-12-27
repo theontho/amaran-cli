@@ -2,8 +2,8 @@
 //! `lightControlCommands.ts`, plus the Desktop half of `createController` in `cli.ts`.
 //!
 //! Like the TypeScript `LightController`, a connection keeps a map of callbacks keyed by
-//! `<type>_<node_id>` (or `<type>`), answers them in FIFO order as responses arrive, and runs the
-//! same background initialisation chain (device list, scene list, node configs).
+//! `<type>_<node_id>` (or `<type>`), answers them in FIFO order as responses arrive, and fetches
+//! `get_device_list` once on connect without sending unsolicited scene or node-config requests.
 //!
 //! Unlike `LightController`, a command is never left unanswered: callbacks still pending when
 //! the wait for replies times out, when the connection closes, or that are sent after it closed,
@@ -30,7 +30,7 @@ use crate::style::{blue, green, red, yellow};
 
 /// `DEVICE_DEFAULTS.commandThrottleDelay`.
 const COMMAND_THROTTLE: Duration = Duration::from_millis(250);
-fn command_throttle() -> Duration {
+pub(crate) fn command_throttle() -> Duration {
     std::env::var("AMARAN_DESKTOP_THROTTLE_MS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -397,7 +397,6 @@ impl Inner {
             "Device List: {}",
             js::stringify_pretty(list.as_ref())
         ));
-        self.send_command(None, "get_scene_list", Some(json!({})), None);
     }
 
     fn handle_scene_list(&self, data: Data) {
@@ -408,19 +407,6 @@ impl Inner {
             "Scene List: {}",
             js::stringify_pretty(list.as_ref())
         ));
-        let ids: Vec<String> = self
-            .state
-            .lock()
-            .unwrap()
-            .device_list
-            .iter()
-            .filter_map(|d| field(Some(d), "node_id"))
-            .filter(|id| truthy(Some(id)))
-            .map(|id| to_js_string(Some(id)))
-            .collect();
-        for id in ids {
-            self.send_command(Some(&id), "get_node_config", Some(json!({})), None);
-        }
     }
 
     fn handle_node_config(&self, node_id: Option<Value>, data: Data) {
@@ -772,8 +758,8 @@ impl Desktop {
         inner.state.lock().unwrap().open = true;
         inner.log("Connected to WebSocket server");
 
-        // `createController` registers its device-list callback before the socket opens, so it
-        // is flushed first; `onConnectionOpen` then asks again without a callback.
+        // Fetch the device list once on connect (no duplicate `get_device_list` or unsolicited
+        // scene/node-config fan-out).
         let (reply_tx, reply_rx) = oneshot::channel();
         inner.send_command(
             None,
@@ -783,7 +769,6 @@ impl Desktop {
                 let _ = reply_tx.send(reply);
             })),
         );
-        inner.send_command(None, "get_device_list", Some(json!({})), None);
 
         let reader_inner = inner.clone();
         let reader = tokio::spawn(async move {
