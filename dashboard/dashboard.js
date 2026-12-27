@@ -26,16 +26,50 @@ const sliderChannels = new Map(),
   lightRevision = {},
   cardNodes = new Map(),
   overrideUntil = {};
+const LOG_MAX_ENTRY_CHARS = 16 * 1024,
+  LOG_MAX_TOTAL_CHARS = 256 * 1024,
+  LOG_MAX_ENTRIES = 200;
+const logEntries = [];
+let logTotalChars = 0,
+  logDirty = false;
+function formatLogEntry(label, value) {
+  const header = new Date().toLocaleTimeString() + ' ' + label + '\n';
+  let body = '';
+  if (value !== undefined) {
+    try {
+      body = JSON.stringify(value, null, 2);
+    } catch {
+      body = String(value);
+    }
+  }
+  const full = header + body;
+  if (full.length > LOG_MAX_ENTRY_CHARS) {
+    return full.slice(0, LOG_MAX_ENTRY_CHARS) + '\n… (truncated, ' + full.length + ' chars total)';
+  }
+  return full;
+}
+function flushLog() {
+  const el = $('log');
+  if (!el) return;
+  el.textContent = logEntries.join('\n\n');
+  logDirty = false;
+}
+const activityDetails = $('activity');
+if (activityDetails?.addEventListener) {
+  activityDetails.addEventListener('toggle', () => {
+    if (activityDetails.open && logDirty) flushLog();
+  });
+}
 const log = (label, value) => {
   notify(label, value);
-  $('log').textContent =
-    new Date().toLocaleTimeString() +
-    ' ' +
-    label +
-    '\n' +
-    (value === undefined ? '' : JSON.stringify(value, null, 2)) +
-    '\n\n' +
-    $('log').textContent;
+  const entry = formatLogEntry(label, value);
+  logEntries.unshift(entry);
+  logTotalChars += entry.length;
+  while (logEntries.length > LOG_MAX_ENTRIES || (logEntries.length > 1 && logTotalChars > LOG_MAX_TOTAL_CHARS)) {
+    logTotalChars -= logEntries.pop().length;
+  }
+  if ($('activity')?.open) flushLog();
+  else logDirty = true;
 };
 function showAuthGate(visible, message = '') {
   authRequired = visible;
@@ -84,10 +118,25 @@ try {
   const saved = JSON.parse(localStorage.getItem(SELECTION_KEY));
   if (Array.isArray(saved)) selection = new Set(saved);
 } catch {}
+let lightMapSource = null,
+  lightMap = new Map();
+const lightByKey = (key) => {
+  const lights = health?.lights;
+  if (!lights) return undefined;
+  if (lights !== lightMapSource || lightMap.size !== lights.length) {
+    lightMapSource = lights;
+    lightMap = new Map(lights.map((light) => [light.key, light]));
+  }
+  return lightMap.get(key);
+};
 const fixtureOrder = () => {
-  const keys = (health?.lights || []).map((light) => light.key),
-    order = settings?.fixtureOrder || [];
-  return [...order.filter((key) => keys.includes(key)), ...keys.filter((key) => !order.includes(key))];
+  const lights = health?.lights || [],
+    keySet = new Set(lights.map((light) => light.key)),
+    order = settings?.fixtureOrder || [],
+    ordered = order.filter((key) => keySet.has(key)),
+    orderedSet = new Set(ordered);
+  for (const key of keySet) if (!orderedSet.has(key)) ordered.push(key);
+  return ordered;
 };
 const connectedOrder = () => fixtureOrder().filter((key) => !lightByKey(key)?.disconnected);
 const targetKeys = () => {
@@ -108,7 +157,6 @@ const targets = () => {
   if (!keys.length) throw new Error('Select at least one light');
   return selected() === 'all' ? 'all' : keys;
 };
-const lightByKey = (key) => health?.lights?.find((light) => light.key === key);
 async function lightAction(action, args = {}) {
   return runPlanned(() => ({ action, args }));
 }
@@ -192,7 +240,7 @@ async function act(label, fn) {
   }
 }
 function fixtureName(key) {
-  return settings?.fixtureLabels?.[key] || health?.lights?.find((light) => light.key === key)?.name || key;
+  return settings?.fixtureLabels?.[key] || lightByKey(key)?.name || key;
 }
 function interpolateLux(calibration, kelvin) {
   if (typeof calibration === 'number') return calibration;
@@ -1828,41 +1876,119 @@ $('circadian-save-settings').onclick = async () => {
     log('ERROR: Save circadian settings', { error: error.message });
   }
 };
+let lastSelectionStructureKey = null,
+  selectionAllBtn = null;
+const selectionLightBtns = new Map();
 function rebuildTargets() {
   const order = fixtureOrder(),
-    connected = connectedOrder();
-  if (selection && order.length) for (const key of [...selection]) if (!connected.includes(key)) selection.delete(key);
-  const keys = targetKeys(),
-    all = selected() === 'all';
-  $('selection').innerHTML =
-    '<button type="button" data-select="*" aria-pressed="' +
-    all +
-    '"' +
-    (!connected.length ? ' disabled' : '') +
-    '>All lights</button>' +
-    order
-      .map((key) => {
+    connected = order.filter((key) => !lightByKey(key)?.disconnected),
+    connectedSet = new Set(connected);
+  if (selection && order.length) for (const key of [...selection]) if (!connectedSet.has(key)) selection.delete(key);
+  const keys = selection ? connected.filter((key) => selection.has(key)) : connected,
+    keySet = new Set(keys),
+    all = connected.length > 0 && (!selection || keys.length === connected.length),
+    groups = health?.groups || [],
+    container = $('selection');
+  const canUseDomNodes =
+    typeof document !== 'undefined' &&
+    typeof document.createElement === 'function' &&
+    (typeof container?.replaceChildren === 'function' || typeof container?.append === 'function');
+  if (canUseDomNodes) {
+    let structureKey = connected.length ? '1' : '0';
+    for (const key of order) {
+      const away = lightByKey(key)?.disconnected ? '1' : '0';
+      structureKey += '\0L:' + key + '\x1f' + fixtureName(key) + '\x1f' + away;
+    }
+    for (const group of groups) {
+      structureKey += '\0G:' + group.id + '\x1f' + group.name;
+    }
+    if (structureKey !== lastSelectionStructureKey) {
+      const nodes = [];
+      selectionLightBtns.clear();
+      const allBtn = document.createElement('button');
+      allBtn.type = 'button';
+      if (allBtn.dataset) allBtn.dataset.select = '*';
+      allBtn.setAttribute?.('data-select', '*');
+      allBtn.setAttribute?.('aria-pressed', String(all));
+      allBtn.disabled = !connected.length;
+      allBtn.textContent = 'All lights';
+      selectionAllBtn = allBtn;
+      nodes.push(allBtn);
+      for (const key of order) {
         const away = !!lightByKey(key)?.disconnected;
-        return (
-          '<button type="button" data-select="' +
-          esc(key) +
-          '" aria-pressed="' +
-          (!away && !all && keys.includes(key)) +
-          '"' +
-          (away ? ' disabled data-disconnected="true"' : '') +
-          '>' +
-          esc(fixtureName(key)) +
-          (away ? ' (away)' : '') +
-          '</button>'
-        );
-      })
-      .join('') +
-    (health?.groups || [])
-      .map(
-        (group) =>
-          '<button type="button" data-select-group="' + esc(group.id) + '">Group: ' + esc(group.name) + '</button>'
-      )
-      .join('');
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        if (btn.dataset) btn.dataset.select = key;
+        btn.setAttribute?.('data-select', key);
+        btn.setAttribute?.('aria-pressed', String(!away && !all && keySet.has(key)));
+        if (away) {
+          btn.disabled = true;
+          btn.setAttribute?.('data-disconnected', 'true');
+        }
+        btn.textContent = fixtureName(key) + (away ? ' (away)' : '');
+        selectionLightBtns.set(key, { btn, away });
+        nodes.push(btn);
+      }
+      for (const group of groups) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        if (btn.dataset) btn.dataset.selectGroup = group.id;
+        btn.setAttribute?.('data-select-group', group.id);
+        btn.textContent = 'Group: ' + group.name;
+        nodes.push(btn);
+      }
+      if (typeof container.replaceChildren === 'function') container.replaceChildren(...nodes);
+      else {
+        container.textContent = '';
+        container.append(...nodes);
+      }
+      lastSelectionStructureKey = structureKey;
+    } else {
+      const allPressed = String(all);
+      if (selectionAllBtn && selectionAllBtn.getAttribute?.('aria-pressed') !== allPressed) {
+        selectionAllBtn.setAttribute('aria-pressed', allPressed);
+      }
+      for (const [key, entry] of selectionLightBtns) {
+        const nextPressed = String(!entry.away && !all && keySet.has(key));
+        if (entry.btn.getAttribute?.('aria-pressed') !== nextPressed) {
+          entry.btn.setAttribute('aria-pressed', nextPressed);
+        }
+      }
+    }
+  } else {
+    lastSelectionStructureKey = null;
+    selectionAllBtn = null;
+    selectionLightBtns.clear();
+    container.innerHTML =
+      '<button type="button" data-select="*" aria-pressed="' +
+      all +
+      '"' +
+      (!connected.length ? ' disabled' : '') +
+      '>All lights</button>' +
+      order
+        .map((key) => {
+          const away = !!lightByKey(key)?.disconnected;
+          return (
+            '<button type="button" data-select="' +
+            esc(key) +
+            '" aria-pressed="' +
+            (!away && !all && keySet.has(key)) +
+            '"' +
+            (away ? ' disabled data-disconnected="true"' : '') +
+            '>' +
+            esc(fixtureName(key)) +
+            (away ? ' (away)' : '') +
+            '</button>'
+          );
+        })
+        .join('') +
+      groups
+        .map(
+          (group) =>
+            '<button type="button" data-select-group="' + esc(group.id) + '">Group: ' + esc(group.name) + '</button>'
+        )
+        .join('');
+  }
   $('selection-summary').textContent = !connected.length
     ? 'All lights are marked away — reconnect a light to control it'
     : !keys.length
@@ -1874,12 +2000,12 @@ function rebuildTargets() {
           (keys.length === 1 ? '' : 's') +
           (order.length > connected.length ? ' (' + (order.length - connected.length) + ' away)' : '')
         : 'Controls apply to ' + keys.map(fixtureName).join(', ');
-  markSelectedCards();
+  markSelectedCards(keySet, all);
 }
-function markSelectedCards() {
-  const keys = targetKeys(),
-    all = selected() === 'all';
-  for (const [key, card] of cardNodes) card.setAttribute?.('data-selected', String(!all && keys.includes(key)));
+function markSelectedCards(keySet, allFlag) {
+  const keys = keySet ?? new Set(targetKeys()),
+    all = allFlag ?? selected() === 'all';
+  for (const [key, card] of cardNodes) card.setAttribute?.('data-selected', String(!all && keys.has(key)));
   renderCapabilities();
 }
 function renderCapabilities() {
@@ -2392,6 +2518,7 @@ $('saved-recall').onclick = () =>
     if (collection() !== 'presets' || selected() === 'all') return recall({});
     const keys = targetKeys();
     if (!keys.length) throw new Error('Select at least one light');
+    if (keys.length > 1 && health?.features?.presetBatchRecall) return recall({ targets: keys });
     const results = {};
     for (const target of keys) results[target] = await recall({ target });
     return results;
@@ -2546,6 +2673,9 @@ $('save-settings').onclick = () =>
   });
 $('refresh').onclick = refreshStatus;
 $('clear-log').onclick = () => {
+  logEntries.length = 0;
+  logTotalChars = 0;
+  logDirty = false;
   $('log').textContent = '';
 };
 const authForm = $('auth-form');

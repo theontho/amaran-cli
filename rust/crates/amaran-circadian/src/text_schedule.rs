@@ -3,6 +3,8 @@
 //! Times are formatted like Node's `toLocaleTimeString`/`toLocaleDateString` in the `en-US` locale, in the given
 //! time zone. Colours use the same ANSI codes chalk emits.
 
+use std::fmt::Write as _;
+
 use crate::constants::SPECIAL_TIMES;
 use crate::js;
 use crate::privacy::{format_coordinate, format_source};
@@ -32,17 +34,20 @@ enum Color {
 }
 
 impl Color {
-    fn code(self) -> u8 {
+    const fn open(self) -> &'static str {
         match self {
-            Color::Blue => 34,
-            Color::Cyan => 36,
-            Color::Yellow => 33,
-            Color::Green => 32,
-            Color::Magenta => 35,
-            Color::White => 37,
+            Color::Blue => "\u{1b}[34m",
+            Color::Cyan => "\u{1b}[36m",
+            Color::Yellow => "\u{1b}[33m",
+            Color::Green => "\u{1b}[32m",
+            Color::Magenta => "\u{1b}[35m",
+            Color::White => "\u{1b}[37m",
         }
     }
 }
+
+const CLOSE: &str = "\u{1b}[39m";
+const RULE_59: &str = "═══════════════════════════════════════════════════════════";
 
 /// Colour for each special time, same order as [`SPECIAL_TIMES`].
 fn special_color(key: &str) -> Color {
@@ -55,33 +60,251 @@ fn special_color(key: &str) -> Color {
     }
 }
 
-struct Painter {
-    enabled: bool,
+#[inline]
+fn push_two_digits(buf: &mut String, n: u32) {
+    buf.push((b'0' + (n / 10) as u8) as char);
+    buf.push((b'0' + (n % 10) as u8) as char);
 }
 
-impl Painter {
-    /// chalk: wrap in open/close codes, closing and reopening around each line break.
-    fn paint(&self, color: Color, text: &str) -> String {
-        if !self.enabled || text.is_empty() {
-            return text.to_string();
+#[inline]
+fn push_three_digits(buf: &mut String, n: u32) {
+    buf.push((b'0' + (n / 100) as u8) as char);
+    buf.push((b'0' + ((n / 10) % 10) as u8) as char);
+    buf.push((b'0' + (n % 10) as u8) as char);
+}
+
+#[inline]
+fn push_four_digits(buf: &mut String, n: u32) {
+    buf.push((b'0' + (n / 1000) as u8) as char);
+    buf.push((b'0' + ((n / 100) % 10) as u8) as char);
+    buf.push((b'0' + ((n / 10) % 10) as u8) as char);
+    buf.push((b'0' + (n % 10) as u8) as char);
+}
+
+#[inline]
+fn push_u64(buf: &mut String, mut n: u64) {
+    if n == 0 {
+        buf.push('0');
+        return;
+    }
+    let mut digits = [0u8; 20];
+    let mut i = digits.len();
+    while n > 0 {
+        i -= 1;
+        digits[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    // SAFETY: digits[i..] contains only ASCII '0'..'9'.
+    buf.push_str(unsafe { std::str::from_utf8_unchecked(&digits[i..]) });
+}
+
+/// Writes `js::number_to_string(x)` directly into `buf` without intermediate allocations.
+#[inline]
+fn push_js_number(buf: &mut String, x: f64) {
+    if x == 0.0 {
+        buf.push('0');
+        return;
+    }
+    let abs = x.abs();
+    if x.fract() == 0.0 && abs < 1e15 {
+        if x < 0.0 {
+            buf.push('-');
         }
-        let open = format!("\u{1b}[{}m", color.code());
-        let close = "\u{1b}[39m";
-        let body = text.replace('\n', &format!("{close}\n{open}"));
-        format!("{open}{body}{close}")
+        push_u64(buf, abs as u64);
+        return;
+    }
+    if (1e-6..1e21).contains(&abs) {
+        let _ = write!(buf, "{x}");
+        return;
+    }
+    buf.push_str(&js::number_to_string(x));
+}
+
+/// Writes `js::to_fixed(x, 0)` directly into `buf`.
+/// Every half-integer `n + 0.5` with `|n| < 2^52` is exact in IEEE-754 f64, so
+/// `abs - trunc >= 0.5` matches exact decimal rounding away from zero bit-for-bit.
+#[inline]
+fn push_to_fixed_0(buf: &mut String, x: f64) {
+    if x.is_finite() && x.abs() < 1e15 {
+        let abs = x.abs();
+        let trunc = abs.trunc();
+        let rounded = if abs - trunc >= 0.5 {
+            trunc + 1.0
+        } else {
+            trunc
+        } as u64;
+        if x < 0.0 {
+            buf.push('-');
+        }
+        push_u64(buf, rounded);
+    } else {
+        buf.push_str(&js::to_fixed(x, 0));
+    }
+}
+
+/// Writes `js::to_fixed(x, 1)` directly into `buf`, falling back to `js::to_fixed`
+/// whenever `|x| * 10` is near a half-integer tie so binary rounding never diverges.
+#[inline]
+fn push_to_fixed_1(buf: &mut String, x: f64) {
+    if x.is_finite() && x.abs() < 1e14 {
+        let scaled = x.abs() * 10.0;
+        let frac = scaled.fract();
+        if !(0.499_999..=0.500_001).contains(&frac) {
+            let rounded = if frac > 0.5 {
+                scaled.trunc() + 1.0
+            } else {
+                scaled.trunc()
+            } as u64;
+            if x < 0.0 {
+                buf.push('-');
+            }
+            push_u64(buf, rounded / 10);
+            buf.push('.');
+            buf.push((b'0' + (rounded % 10) as u8) as char);
+            return;
+        }
+    }
+    buf.push_str(&js::to_fixed(x, 1));
+}
+
+/// Writes `YYYY-MM-DDTHH:MM:SS.mmmZ` directly into `buf`.
+#[inline]
+fn push_iso_utc(buf: &mut String, time: Timestamp) {
+    let secs = time.as_second();
+    if secs >= 0 {
+        let days = secs / 86_400;
+        let rem = (secs % 86_400) as u32;
+        // Howard Hinnant's civil-from-days algorithm (exact for all proleptic Gregorian dates).
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe as i64 + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+        let y = if m <= 2 { y + 1 } else { y };
+        if (0..=9999).contains(&y) {
+            let hh = rem / 3600;
+            let mm = (rem % 3600) / 60;
+            let ss = rem % 60;
+            let ms = time.subsec_millisecond() as u32;
+            push_four_digits(buf, y as u32);
+            buf.push('-');
+            push_two_digits(buf, m);
+            buf.push('-');
+            push_two_digits(buf, d);
+            buf.push('T');
+            push_two_digits(buf, hh);
+            buf.push(':');
+            push_two_digits(buf, mm);
+            buf.push(':');
+            push_two_digits(buf, ss);
+            buf.push('.');
+            push_three_digits(buf, ms);
+            buf.push('Z');
+            return;
+        }
+    }
+    let _ = write!(buf, "{}", time.strftime("%Y-%m-%dT%H:%M:%S%.3fZ"));
+}
+
+#[inline]
+fn push_local_time_hm(buf: &mut String, hour: i8, minute: i8) {
+    let h = hour as u32;
+    let h12 = if h.is_multiple_of(12) { 12 } else { h % 12 };
+    push_two_digits(buf, h12);
+    buf.push(':');
+    push_two_digits(buf, minute as u32);
+    buf.push_str(if h < 12 { " AM" } else { " PM" });
+}
+
+#[inline]
+fn push_local_time(
+    buf: &mut String,
+    time: Timestamp,
+    tz: &TimeZone,
+    fast_offset_secs: Option<i64>,
+) {
+    if let Some(offset_secs) = fast_offset_secs {
+        let sec_of_day = (time.as_second() + offset_secs).rem_euclid(86_400);
+        let hour = (sec_of_day / 3600) as i8;
+        let minute = ((sec_of_day % 3600) / 60) as i8;
+        push_local_time_hm(buf, hour, minute);
+    } else {
+        let z = time.to_zoned(tz.clone());
+        push_local_time_hm(buf, z.hour(), z.minute());
+    }
+}
+
+/// Writes `Painter::paint(color, text)` directly into `buf`, closing and reopening
+/// ANSI codes around any embedded `\n` exactly like chalk.
+#[inline]
+fn push_painted_str(buf: &mut String, enabled: bool, color: Color, text: &str) {
+    if !enabled || text.is_empty() {
+        buf.push_str(text);
+        return;
+    }
+    let open = color.open();
+    for (idx, segment) in text.split('\n').enumerate() {
+        if idx > 0 {
+            buf.push('\n');
+        }
+        buf.push_str(open);
+        buf.push_str(segment);
+        buf.push_str(CLOSE);
+    }
+}
+
+#[inline]
+fn push_spaces(buf: &mut String, count: usize) {
+    const SPACES: &str = "                                ";
+    let mut rem = count;
+    while rem > 0 {
+        let n = rem.min(SPACES.len());
+        buf.push_str(&SPACES[..n]);
+        rem -= n;
+    }
+}
+
+#[inline]
+fn push_dashes(buf: &mut String, count: usize) {
+    for _ in 0..count {
+        buf.push('─');
+    }
+}
+
+/// Writes `format_title(key)` directly into `buf` without allocating.
+#[inline]
+fn push_title(buf: &mut String, key: &str) {
+    let trimmed = js::trim(key);
+    if trimmed.is_empty() {
+        return;
+    }
+    let mut first = true;
+    for c in trimmed.chars() {
+        if first {
+            first = false;
+            if c.is_ascii_lowercase() {
+                buf.push(c.to_ascii_uppercase());
+            } else {
+                buf.push(c);
+            }
+        } else {
+            if c.is_ascii_uppercase() {
+                buf.push(' ');
+            }
+            buf.push(c);
+        }
     }
 }
 
 /// `toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })`, e.g. `"02:36 PM"`.
 pub fn format_local_time(time: Timestamp, tz: &TimeZone) -> String {
-    let z = time.to_zoned(tz.clone());
-    let hour = z.hour();
-    let h12 = if hour % 12 == 0 { 12 } else { hour % 12 };
-    format!(
-        "{h12:02}:{:02} {}",
-        z.minute(),
-        if hour < 12 { "AM" } else { "PM" }
-    )
+    let mut out = String::with_capacity(8);
+    push_local_time(&mut out, time, tz, None);
+    out
 }
 
 /// `toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })`,
@@ -93,7 +316,7 @@ pub fn format_local_date(time: Timestamp, tz: &TimeZone) -> String {
 
 /// `formatTitle`: `"nightEnd"` -> `"Night End"`.
 pub fn format_title(key: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(key.len() + 4);
     for c in key.chars() {
         if c.is_ascii_uppercase() {
             out.push(' ');
@@ -105,186 +328,619 @@ pub fn format_title(key: &str) -> String {
         Some(first) if first.is_ascii_lowercase() => {
             first.to_ascii_uppercase().to_string() + chars.as_str()
         }
-        _ => out.clone(),
+        _ => out,
     };
     js::trim(&titled).to_string()
 }
 
-fn special_styling(time: Timestamp, schedule: &Schedule) -> (Color, &'static str) {
-    for (key, marker) in SPECIAL_TIMES {
-        if let Some(t) = schedule.times.ms(key)
-            && (time.as_millisecond() - t).abs() < 30_000
-        {
-            return (special_color(key), marker);
+#[inline]
+fn special_styling_fast(
+    time_ms: i64,
+    specials: &[(i64, Color, &'static str)],
+) -> (Color, &'static str) {
+    for &(t, color, marker) in specials {
+        if (time_ms - t).abs() < 30_000 {
+            return (color, marker);
         }
     }
     (Color::White, "")
 }
 
-fn value_str(cct: f64, intensity: f64) -> String {
-    format!(
-        "{}K/{}%",
-        js::number_to_string(cct),
-        js::to_fixed(intensity / 10.0, 0)
-    )
+/// Writes `"{cct}K/{intensity_pct}%"` into `buf` and returns its UTF-16 length (all ASCII).
+#[inline]
+fn push_value_str(buf: &mut String, cct: f64, intensity: f64) -> usize {
+    let start = buf.len();
+    push_js_number(buf, cct);
+    buf.push_str("K/");
+    push_to_fixed_0(buf, intensity / 10.0);
+    buf.push('%');
+    buf.len() - start
+}
+
+/// Returns `Some(offset_seconds)` when `tz` has a strictly constant UTC offset
+/// across `[first, last]` (no DST transitions in range).
+fn constant_offset_secs(tz: &TimeZone, first: Timestamp, last: Timestamp) -> Option<i64> {
+    let off_start = tz.to_offset(first);
+    let off_end = tz.to_offset(last);
+    if off_start != off_end {
+        return None;
+    }
+    let has_transition = tz
+        .following(first)
+        .next()
+        .is_some_and(|tr| tr.timestamp() <= last);
+    if has_transition {
+        None
+    } else {
+        Some(i64::from(off_start.seconds()))
+    }
 }
 
 /// `textSchedule`: a CSV document or a human-readable table, lines joined with `\n`.
 pub fn text_schedule(schedule: &Schedule, options: &TextScheduleOptions, tz: &TimeZone) -> String {
-    let p = Painter {
-        enabled: options.color && !options.csv,
-    };
-    let mut lines: Vec<String> = Vec::new();
-
     if options.csv {
-        let mut header = vec!["DateTime".to_string(), "Location".into(), "Event".into()];
+        let curve_count = schedule.curves.len();
+        let mut out = String::with_capacity(schedule.points.len() * (52 + curve_count * 18) + 128);
+        out.push_str("DateTime,Location,Event");
         for c in &schedule.curves {
-            header.push(format!("{}_CCT", c.key()));
-            header.push(format!("{}_Intensity", c.key()));
-            header.push(format!("{}_Lux", c.key()));
+            let k = c.key();
+            out.push(',');
+            out.push_str(k);
+            out.push_str("_CCT,");
+            out.push_str(k);
+            out.push_str("_Intensity,");
+            out.push_str(k);
+            out.push_str("_Lux");
         }
-        lines.push(header.join(","));
+        let mut location = String::with_capacity(32);
+        location.push('"');
+        push_js_number(&mut location, schedule.lat);
+        location.push(',');
+        push_js_number(&mut location, schedule.lon);
+        location.push('"');
+
         for point in &schedule.points {
-            let mut row = vec![
-                point.time.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
-                format!(
-                    "\"{},{}\"",
-                    js::number_to_string(schedule.lat),
-                    js::number_to_string(schedule.lon)
-                ),
-                point.event_name.map(format_title).unwrap_or_default(),
-            ];
+            out.push('\n');
+            push_iso_utc(&mut out, point.time);
+            out.push(',');
+            out.push_str(&location);
+            out.push(',');
+            if let Some(event) = point.event_name {
+                push_title(&mut out, event);
+            }
             for curve in &schedule.curves {
                 match point.values.get(curve) {
                     Some(v) => {
-                        row.push(js::number_to_string(v.cct));
-                        row.push(js::to_fixed(v.intensity / 10.0, 1));
-                        row.push(v.light_output.map(js::number_to_string).unwrap_or_default());
+                        out.push(',');
+                        push_js_number(&mut out, v.cct);
+                        out.push(',');
+                        push_to_fixed_1(&mut out, v.intensity / 10.0);
+                        out.push(',');
+                        if let Some(lux) = v.light_output {
+                            push_js_number(&mut out, lux);
+                        }
                     }
-                    None => row.extend([String::new(), String::new(), String::new()]),
+                    None => out.push_str(",,,"),
                 }
             }
-            lines.push(row.join(","));
         }
-        return lines.join("\n");
+        return out;
     }
 
-    let rule = "═".repeat(59);
-    lines.push(p.paint(Color::Blue, &format!("\n{rule}")));
-    lines.push(p.paint(Color::Blue, "               Auto-CCT Schedule Preview"));
-    lines.push(p.paint(Color::Blue, &format!("{rule}\n")));
-    lines.push(p.paint(
-        Color::Cyan,
-        &format!(
-            "Location: {}°, {}° ({})",
-            format_coordinate(schedule.lat, options.privacy_off),
-            format_coordinate(schedule.lon, options.privacy_off),
-            format_source(&schedule.source, options.privacy_off)
-        ),
-    ));
-    lines.push(p.paint(
-        Color::Cyan,
-        &format!("Date: {}", format_local_date(schedule.date, tz)),
-    ));
-    let interval = options.interval.as_deref();
-    lines.push(p.paint(
-        Color::Cyan,
-        &format!(
-            "Interval: Every {} minute{}",
-            interval.unwrap_or("30"),
-            if interval != Some("1") { "s" } else { "" }
-        ),
-    ));
-    let curve_line = if schedule.curves.len() > 1 {
-        "Curve: Multiple curves selected\n".to_string()
+    let color_on = options.color;
+    let curve_count = schedule.curves.len();
+    let per_point = if curve_count > 1 {
+        28 + curve_count * if color_on { 22 } else { 12 }
+    } else if color_on {
+        48
     } else {
-        format!(
-            "Curve: {}\n",
-            schedule
-                .curves
-                .first()
-                .map(|c| c.key().to_lowercase())
-                .unwrap_or_default()
-        )
+        36
     };
-    lines.push(p.paint(Color::Cyan, &curve_line));
+    let mut out = String::with_capacity(schedule.points.len() * per_point + 1024);
 
-    let mut all_special: Vec<(&str, &str, Color, Timestamp)> = SPECIAL_TIMES
-        .iter()
-        .filter_map(|(key, marker)| {
-            schedule
-                .times
-                .get(key)
-                .map(|t| (*key, *marker, special_color(key), t))
-        })
-        .collect();
-    if let Some(t) = schedule.times.nadir {
-        all_special.push(("nadir", "NA", Color::Blue, t));
+    // Precompute special times (same order as SPECIAL_TIMES) for O(1)-alloc row lookup.
+    let mut specials: [(i64, Color, &'static str); 14] = [(0, Color::White, ""); 14];
+    let mut specials_len = 0usize;
+    for (key, marker) in SPECIAL_TIMES {
+        if let Some(t) = schedule.times.ms(key) {
+            specials[specials_len] = (t, special_color(key), marker);
+            specials_len += 1;
+        }
     }
+    let specials = &specials[..specials_len];
+
+    // Constant-offset fast path across the schedule points (exact fallback on DST days).
+    let fast_offset = match (schedule.points.first(), schedule.points.last()) {
+        (Some(first), Some(last)) => constant_offset_secs(tz, first.time, last.time),
+        _ => None,
+    };
+
+    // Header lines
+    if color_on {
+        out.push_str(Color::Blue.open());
+        out.push_str(CLOSE);
+        out.push('\n');
+        out.push_str(Color::Blue.open());
+        out.push_str(RULE_59);
+        out.push_str(CLOSE);
+    } else {
+        out.push('\n');
+        out.push_str(RULE_59);
+    }
+    out.push('\n');
+    push_painted_str(
+        &mut out,
+        color_on,
+        Color::Blue,
+        "               Auto-CCT Schedule Preview",
+    );
+    out.push('\n');
+    if color_on {
+        out.push_str(Color::Blue.open());
+        out.push_str(RULE_59);
+        out.push_str(CLOSE);
+        out.push('\n');
+        out.push_str(Color::Blue.open());
+        out.push_str(CLOSE);
+    } else {
+        out.push_str(RULE_59);
+        out.push('\n');
+    }
+
+    // Location
+    out.push('\n');
+    if color_on {
+        out.push_str(Color::Cyan.open());
+    }
+    let _ = write!(
+        out,
+        "Location: {}°, {}° ({})",
+        format_coordinate(schedule.lat, options.privacy_off),
+        format_coordinate(schedule.lon, options.privacy_off),
+        format_source(&schedule.source, options.privacy_off)
+    );
+    if color_on {
+        out.push_str(CLOSE);
+    }
+
+    // Date
+    out.push('\n');
+    if color_on {
+        out.push_str(Color::Cyan.open());
+    }
+    out.push_str("Date: ");
+    let _ = write!(
+        out,
+        "{}",
+        schedule
+            .date
+            .to_zoned(tz.clone())
+            .strftime("%A, %B %-d, %Y")
+    );
+    if color_on {
+        out.push_str(CLOSE);
+    }
+
+    // Interval
+    out.push('\n');
+    let interval = options.interval.as_deref();
+    if color_on {
+        out.push_str(Color::Cyan.open());
+    }
+    out.push_str("Interval: Every ");
+    out.push_str(interval.unwrap_or("30"));
+    out.push_str(if interval != Some("1") {
+        " minutes"
+    } else {
+        " minute"
+    });
+    if color_on {
+        out.push_str(CLOSE);
+    }
+
+    // Curve (ends with '\n')
+    out.push('\n');
+    if color_on {
+        out.push_str(Color::Cyan.open());
+    }
+    if curve_count > 1 {
+        out.push_str("Curve: Multiple curves selected");
+    } else {
+        out.push_str("Curve: ");
+        if let Some(c) = schedule.curves.first() {
+            for ch in c.key().chars() {
+                for lc in ch.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    if color_on {
+        out.push_str(CLOSE);
+        out.push('\n');
+        out.push_str(Color::Cyan.open());
+        out.push_str(CLOSE);
+    } else {
+        out.push('\n');
+    }
+
+    // Special times two-column block
+    let mut all_special: [(&str, &str, Color, Timestamp); 15] =
+        [("", "", Color::White, Timestamp::UNIX_EPOCH); 15];
+    let mut all_len = 0usize;
+    for (key, marker) in SPECIAL_TIMES {
+        if let Some(t) = schedule.times.get(key) {
+            all_special[all_len] = (key, marker, special_color(key), t);
+            all_len += 1;
+        }
+    }
+    if let Some(t) = schedule.times.nadir {
+        all_special[all_len] = ("nadir", "NA", Color::Blue, t);
+        all_len += 1;
+    }
+    let all_special = &all_special[..all_len];
     let half = all_special.len().div_ceil(2);
     for i in 0..half {
-        let mut line = String::new();
-        if let Some((key, marker, color, t)) = all_special.get(i) {
-            let label = js::pad_end(&format!("{marker} {}", format_title(key)), 20);
-            line += &p.paint(*color, &format!("{label}: {}", format_local_time(*t, tz)));
-        }
-        if let Some((key, marker, color, t)) = all_special.get(i + half) {
-            let label = js::pad_end(&format!("{marker} {}", format_title(key)), 20);
-            line += &format!(
-                "   {}",
-                p.paint(*color, &format!("{label}: {}", format_local_time(*t, tz)))
-            );
-        }
-        lines.push(line);
-    }
-    lines.push(p.paint(Color::Blue, "\n"));
-
-    if schedule.curves.len() > 1 {
-        let mut widths = vec![13usize];
-        widths.extend(schedule.curves.iter().map(|_| 12usize));
-        let total: usize = widths.iter().sum();
-        let mut header = js::pad_end("Time", widths[0]);
-        for (i, c) in schedule.curves.iter().enumerate() {
-            header += &js::pad_end(c.short_name(), widths[i + 1]);
-        }
-        lines.push(p.paint(Color::Blue, &"─".repeat(total)));
-        lines.push(p.paint(Color::Blue, &header));
-        lines.push(p.paint(Color::Blue, &"─".repeat(total)));
-        for point in &schedule.points {
-            let time_str = format_local_time(point.time, tz);
-            let (color, marker) = special_styling(point.time, schedule);
-            let marker = if marker.is_empty() { "  " } else { marker };
-            let mut row = p.paint(color, &format!("{time_str} {marker}  "));
-            for (i, curve) in schedule.curves.iter().enumerate() {
-                let v = point
-                    .values
-                    .get(curve)
-                    .map(|v| value_str(v.cct, v.intensity))
-                    .unwrap_or_default();
-                row += &p.paint(color, &js::pad_end(&v, widths[i + 1]));
+        out.push('\n');
+        if let Some(&(key, marker, color, t)) = all_special.get(i) {
+            if color_on {
+                out.push_str(color.open());
             }
-            lines.push(row);
+            let label_start = out.len();
+            out.push_str(marker);
+            out.push(' ');
+            push_title(&mut out, key);
+            let utf16_len: usize = out[label_start..].chars().map(char::len_utf16).sum();
+            if utf16_len < 20 {
+                push_spaces(&mut out, 20 - utf16_len);
+            }
+            out.push_str(": ");
+            push_local_time(&mut out, t, tz, None);
+            if color_on {
+                out.push_str(CLOSE);
+            }
         }
-        lines.push(p.paint(Color::Blue, &format!("{}\n", "─".repeat(total))));
-    } else {
-        let width = 31;
-        lines.push(p.paint(Color::Blue, &"─".repeat(width)));
-        lines.push(p.paint(Color::Blue, "Time           CCT/Intensity"));
-        lines.push(p.paint(Color::Blue, &"─".repeat(width)));
-        for point in &schedule.points {
-            let v = schedule
-                .curves
-                .first()
-                .and_then(|c| point.values.get(c))
-                .map(|v| js::pad_end(&value_str(v.cct, v.intensity), 18))
-                .unwrap_or_default();
-            let time_str = format_local_time(point.time, tz);
-            let (color, marker) = special_styling(point.time, schedule);
-            let marker = if marker.is_empty() { "  " } else { marker };
-            lines.push(p.paint(color, &format!("{time_str} {marker}    {v}")));
+        if let Some(&(key, marker, color, t)) = all_special.get(i + half) {
+            out.push_str("   ");
+            if color_on {
+                out.push_str(color.open());
+            }
+            let label_start = out.len();
+            out.push_str(marker);
+            out.push(' ');
+            push_title(&mut out, key);
+            let utf16_len: usize = out[label_start..].chars().map(char::len_utf16).sum();
+            if utf16_len < 20 {
+                push_spaces(&mut out, 20 - utf16_len);
+            }
+            out.push_str(": ");
+            push_local_time(&mut out, t, tz, None);
+            if color_on {
+                out.push_str(CLOSE);
+            }
         }
-        lines.push(p.paint(Color::Blue, &format!("{}\n", "─".repeat(width))));
     }
 
-    lines.join("\n")
+    // Blank painted line: p.paint(Color::Blue, "\n")
+    out.push('\n');
+    push_painted_str(&mut out, color_on, Color::Blue, "\n");
+
+    if curve_count > 1 {
+        let total = 13 + curve_count * 12;
+        // Top rule
+        out.push('\n');
+        if color_on {
+            out.push_str(Color::Blue.open());
+        }
+        push_dashes(&mut out, total);
+        if color_on {
+            out.push_str(CLOSE);
+        }
+        // Header row
+        out.push('\n');
+        if color_on {
+            out.push_str(Color::Blue.open());
+        }
+        out.push_str("Time         ");
+        for c in &schedule.curves {
+            let short = c.short_name();
+            out.push_str(short);
+            let utf16_len: usize = short.chars().map(char::len_utf16).sum();
+            if utf16_len < 12 {
+                push_spaces(&mut out, 12 - utf16_len);
+            }
+        }
+        if color_on {
+            out.push_str(CLOSE);
+        }
+        // Mid rule
+        out.push('\n');
+        if color_on {
+            out.push_str(Color::Blue.open());
+        }
+        push_dashes(&mut out, total);
+        if color_on {
+            out.push_str(CLOSE);
+        }
+        // Data rows
+        for point in &schedule.points {
+            out.push('\n');
+            let (color, marker) = special_styling_fast(point.time.as_millisecond(), specials);
+            let marker = if marker.is_empty() { "  " } else { marker };
+            let open = color.open();
+            if color_on {
+                out.push_str(open);
+            }
+            push_local_time(&mut out, point.time, tz, fast_offset);
+            out.push(' ');
+            out.push_str(marker);
+            out.push_str("  ");
+            if color_on {
+                out.push_str(CLOSE);
+            }
+            for curve in &schedule.curves {
+                if color_on {
+                    out.push_str(open);
+                }
+                let written = match point.values.get(curve) {
+                    Some(v) => push_value_str(&mut out, v.cct, v.intensity),
+                    None => 0,
+                };
+                if written < 12 {
+                    push_spaces(&mut out, 12 - written);
+                }
+                if color_on {
+                    out.push_str(CLOSE);
+                }
+            }
+        }
+        // Bottom rule + trailing '\n'
+        out.push('\n');
+        if color_on {
+            out.push_str(Color::Blue.open());
+        }
+        push_dashes(&mut out, total);
+        if color_on {
+            out.push_str(CLOSE);
+            out.push('\n');
+            out.push_str(Color::Blue.open());
+            out.push_str(CLOSE);
+        } else {
+            out.push('\n');
+        }
+    } else {
+        const WIDTH: usize = 31;
+        out.push('\n');
+        if color_on {
+            out.push_str(Color::Blue.open());
+        }
+        push_dashes(&mut out, WIDTH);
+        if color_on {
+            out.push_str(CLOSE);
+        }
+        out.push('\n');
+        push_painted_str(
+            &mut out,
+            color_on,
+            Color::Blue,
+            "Time           CCT/Intensity",
+        );
+        out.push('\n');
+        if color_on {
+            out.push_str(Color::Blue.open());
+        }
+        push_dashes(&mut out, WIDTH);
+        if color_on {
+            out.push_str(CLOSE);
+        }
+        let single_curve = schedule.curves.first();
+        for point in &schedule.points {
+            out.push('\n');
+            let (color, marker) = special_styling_fast(point.time.as_millisecond(), specials);
+            let marker = if marker.is_empty() { "  " } else { marker };
+            if color_on {
+                out.push_str(color.open());
+            }
+            push_local_time(&mut out, point.time, tz, fast_offset);
+            out.push(' ');
+            out.push_str(marker);
+            out.push_str("    ");
+            if let Some(v) = single_curve.and_then(|c| point.values.get(c)) {
+                let written = push_value_str(&mut out, v.cct, v.intensity);
+                if written < 18 {
+                    push_spaces(&mut out, 18 - written);
+                }
+            }
+            if color_on {
+                out.push_str(CLOSE);
+            }
+        }
+        out.push('\n');
+        if color_on {
+            out.push_str(Color::Blue.open());
+        }
+        push_dashes(&mut out, WIDTH);
+        if color_on {
+            out.push_str(CLOSE);
+            out.push('\n');
+            out.push_str(Color::Blue.open());
+            out.push_str(CLOSE);
+        } else {
+            out.push('\n');
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CurrentCctDeps;
+    use crate::error::DaylightError;
+    use crate::geoip::Location;
+    use crate::schedule::{MakeScheduleOptions, make_schedule};
+    use crate::settings::DaylightSettings;
+    use crate::weather::WeatherData;
+    use serde_json::Value;
+
+    struct NoNet;
+    impl CurrentCctDeps for NoNet {
+        async fn fetch_json(&self, _: &str) -> Result<Value, DaylightError> {
+            Err(DaylightError::Http("offline".into()))
+        }
+        fn location_from_ip(&self, _: Option<&str>) -> Result<Option<Location>, DaylightError> {
+            Ok(None)
+        }
+        async fn weather_data(
+            &self,
+            _: f64,
+            _: f64,
+            _: Timestamp,
+        ) -> Result<WeatherData, DaylightError> {
+            Err(DaylightError::Http("offline".into()))
+        }
+    }
+
+    #[test]
+    fn fast_number_and_to_fixed_match_js_helpers_exactly() {
+        let samples = [
+            0.0,
+            -0.0,
+            0.04,
+            0.05,
+            0.15,
+            0.25,
+            0.499_999_999_999_999_94,
+            0.5,
+            1.05,
+            2.5,
+            99.95,
+            100.0,
+            2700.0,
+            6500.0,
+            -0.04,
+            -1.25,
+            40.7128,
+            -74.006,
+            1e21,
+            1.5e-7,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for x in samples {
+            let mut s0 = String::new();
+            push_to_fixed_0(&mut s0, x);
+            assert_eq!(s0, js::to_fixed(x, 0), "to_fixed_0({x:?})");
+
+            let mut s1 = String::new();
+            push_to_fixed_1(&mut s1, x);
+            assert_eq!(s1, js::to_fixed(x, 1), "to_fixed_1({x:?})");
+
+            let mut sn = String::new();
+            push_js_number(&mut sn, x);
+            assert_eq!(sn, js::number_to_string(x), "number_to_string({x:?})");
+        }
+    }
+
+    #[tokio::test]
+    async fn text_schedule_handles_spring_forward_and_fall_back_dst_days_exactly() {
+        let tz = TimeZone::get("America/New_York").unwrap();
+        let settings = DaylightSettings {
+            latitude: Some(40.7128),
+            longitude: Some(-74.0060),
+            ..DaylightSettings::default()
+        };
+
+        // Full 24h UTC spans across US spring-forward (2026-03-08) and fall-back (2026-11-01)
+        // must disable the constant-offset fast path and match format_local_time on every point.
+        for (date_str, start_iso, expect_fast_offset) in [
+            ("2026-06-21", "2026-06-21T04:00:00Z", true),
+            ("2026-03-08", "2026-03-08T05:00:00Z", false),
+            ("2026-11-01", "2026-11-01T04:00:00Z", false),
+        ] {
+            let mut sched = make_schedule(
+                &MakeScheduleOptions {
+                    date: Some(date_str.into()),
+                    interval_minutes: Some(30.0),
+                    curves: Some("all".into()),
+                    include_special_times: Some(true),
+                    ..MakeScheduleOptions::default()
+                },
+                &settings,
+                &NoNet,
+                &tz,
+            )
+            .await
+            .unwrap();
+
+            // Verify make_schedule output matches format_local_time on every point.
+            let plain_default = text_schedule(
+                &sched,
+                &TextScheduleOptions {
+                    csv: false,
+                    privacy_off: false,
+                    interval: Some("30".into()),
+                    color: false,
+                },
+                &tz,
+            );
+            for point in &sched.points {
+                let expected = format_local_time(point.time, &tz);
+                assert!(
+                    plain_default.contains(&expected),
+                    "missing local time {expected} on {date_str}"
+                );
+            }
+
+            // Also synthesize a full 24h schedule (49 half-hour ticks starting at local midnight)
+            // so the points explicitly cross the 02:00 AM DST transition.
+            let start_ts: Timestamp = start_iso.parse().unwrap();
+            let template = sched.points[0].clone();
+            sched.points = (0..49)
+                .map(|i| {
+                    let mut p = template.clone();
+                    p.time =
+                        Timestamp::from_millisecond(start_ts.as_millisecond() + i * 30 * 60_000)
+                            .unwrap();
+                    p.event_name = None;
+                    p
+                })
+                .collect();
+
+            let offset = constant_offset_secs(
+                &tz,
+                sched.points.first().unwrap().time,
+                sched.points.last().unwrap().time,
+            );
+            assert_eq!(offset.is_some(), expect_fast_offset, "date={date_str}");
+
+            let plain = text_schedule(
+                &sched,
+                &TextScheduleOptions {
+                    csv: false,
+                    privacy_off: false,
+                    interval: Some("30".into()),
+                    color: false,
+                },
+                &tz,
+            );
+            for point in &sched.points {
+                let expected = format_local_time(point.time, &tz);
+                assert!(
+                    plain.contains(&expected),
+                    "missing full-day local time {expected} on {date_str}"
+                );
+            }
+            if date_str == "2026-03-08" {
+                // 02:30 AM does not exist on US spring-forward day.
+                assert!(!plain.contains("\n02:30 AM "));
+            }
+            if date_str == "2026-11-01" {
+                // 01:30 AM occurs twice on US fall-back day.
+                assert_eq!(plain.matches("\n01:30 AM ").count(), 2);
+            }
+        }
+    }
 }

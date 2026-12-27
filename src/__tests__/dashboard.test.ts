@@ -1020,6 +1020,245 @@ describe('DashboardStore', () => {
     expect(mustQuery(deskCard, '[data-card-kelvin]').disabled).toBe(true);
     expect(new Script('$("connection").textContent').runInContext(context)).toBe('Connected (1/2 lights)');
   });
+
+  it('bounds #log entries and defers DOM writes while collapsed until activity opens', () => {
+    let textWrites = 0;
+    let logText = 'Ready.';
+    const listeners = new Map<string, Array<() => void>>();
+    const activity = {
+      open: false,
+      addEventListener: (event: string, fn: () => void) => {
+        const list = listeners.get(event) ?? [];
+        list.push(fn);
+        listeners.set(event, list);
+      },
+      emit: (event: string) => {
+        for (const fn of listeners.get(event) ?? []) fn();
+      },
+    };
+    const elements = new Map<string, Record<string, unknown>>([['activity', activity]]);
+    const getElement = (id: string) => {
+      let node = elements.get(id);
+      if (!node) {
+        node = {
+          value: '',
+          innerHTML: '',
+          style: {},
+          children: [],
+          options: [],
+          dataset: {},
+          setAttribute: vi.fn(),
+          getAttribute: () => null,
+        };
+        if (id === 'log') {
+          Object.defineProperty(node, 'textContent', {
+            get: () => logText,
+            set: (v: string) => {
+              textWrites++;
+              logText = v;
+            },
+          });
+        } else {
+          node.textContent = '';
+        }
+        elements.set(id, node);
+      }
+      return node;
+    };
+    const context = createContext({
+      document: { getElementById: getElement, querySelectorAll: () => [], documentElement: { dataset: {} } },
+      fetch: async () => ({ ok: true, json: async () => ({ ok: true, result: {} }) }),
+      AbortSignal,
+      setInterval: () => 1,
+      setTimeout: () => 1,
+      clearTimeout: () => undefined,
+      console,
+    });
+    new Script(dashboardJs).runInContext(context);
+    textWrites = 0;
+    logText = 'Ready.';
+
+    // Collapsed: logging updates #activity-latest but performs ZERO DOM writes to #log.
+    context.__huge = { big: 'x'.repeat(50_000) };
+    new Script('log("Huge response", __huge);').runInContext(context);
+    expect(textWrites).toBe(0);
+    expect(logText).toBe('Ready.');
+    expect(String(getElement('activity-latest').textContent)).toContain('Huge response');
+
+    // Opening <details id="activity"> and firing toggle flushes the truncated entry immediately.
+    activity.open = true;
+    activity.emit('toggle');
+    expect(textWrites).toBe(1);
+    expect(logText).toContain('… (truncated,');
+    expect(logText.length).toBeLessThan(17_000);
+
+    // Total ring buffer stays bounded at <= 200 entries and <= 256 KB.
+    new Script('for (let i = 0; i < 250; i++) log("Item " + i, { payload: "y".repeat(2000) });').runInContext(context);
+    expect(new Script('logEntries.length').runInContext(context)).toBeLessThanOrEqual(200);
+    expect(logText.length).toBeLessThanOrEqual(256 * 1024 + 512);
+    expect(logText).toContain('Item 249');
+    expect(logText).not.toContain('Item 0\n');
+
+    // Clear resets buffer and DOM text.
+    (getElement('clear-log').onclick as () => void)();
+    expect(logText).toBe('');
+    expect(new Script('logEntries.length').runInContext(context)).toBe(0);
+  });
+
+  it('toggles selection chip aria-pressed in place and batches multi-light preset recall with legacy fallback', async () => {
+    let innerHtmlSets = 0;
+    const makeBtn = () => {
+      const attrs = new Map<string, string>();
+      return {
+        type: '',
+        disabled: false,
+        textContent: '',
+        dataset: {} as Record<string, string>,
+        setAttribute: (k: string, v: string) => attrs.set(k, v),
+        getAttribute: (k: string) => attrs.get(k) ?? null,
+      };
+    };
+    const selectionChildren: ReturnType<typeof makeBtn>[] = [];
+    const elements = new Map<string, Record<string, unknown>>();
+    const getElement = (id: string) => {
+      let el = elements.get(id);
+      if (!el) {
+        el = {
+          value: id === 'collection' ? 'presets' : id === 'saved-key' ? 'warm' : '',
+          textContent: '',
+          style: {},
+          children: id === 'selection' ? selectionChildren : [],
+          options: [],
+          dataset: {},
+          setAttribute: vi.fn(),
+          getAttribute: () => null,
+          replaceChildren: (...nodes: ReturnType<typeof makeBtn>[]) => {
+            selectionChildren.length = 0;
+            selectionChildren.push(...nodes);
+          },
+          append: (...nodes: ReturnType<typeof makeBtn>[]) => selectionChildren.push(...nodes),
+        };
+        if (id === 'selection') {
+          let html = '';
+          Object.defineProperty(el, 'innerHTML', {
+            get: () => html,
+            set: (v: string) => {
+              innerHtmlSets++;
+              html = v;
+            },
+          });
+        } else {
+          el.innerHTML = '';
+        }
+        elements.set(id, el);
+      }
+      return el;
+    };
+    const recallRequests: Array<{ route: string; body: Record<string, unknown> }> = [];
+    const fetch = vi.fn(async (route: string, init?: { method?: string; body?: string }) => {
+      if (route.endsWith('/recall')) {
+        recallRequests.push({ route, body: JSON.parse(init?.body ?? '{}') });
+        return { ok: true, json: async () => ({ ok: true, result: {} }) };
+      }
+      if (route === '/dashboard/settings') {
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            result: {
+              title: 'Studio',
+              refreshSeconds: 10,
+              defaultTransitionSeconds: 2,
+              fixtureOrder: [],
+              fixtureLabels: {},
+            },
+          }),
+        };
+      }
+      if (route === '/health') {
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            connected: true,
+            features: { presetBatchRecall: true },
+            lights: [
+              {
+                key: 'a',
+                name: 'A',
+                model: '150c',
+                capabilities: { cct_min: 2500, cct_max: 7500, cct_step: 100, hsi_support: true, effects: [] },
+              },
+              {
+                key: 'b',
+                name: 'B',
+                model: '150c',
+                capabilities: { cct_min: 2500, cct_max: 7500, cct_step: 100, hsi_support: true, effects: [] },
+              },
+              {
+                key: 'c',
+                name: 'C',
+                model: '150c',
+                capabilities: { cct_min: 2500, cct_max: 7500, cct_step: 100, hsi_support: true, effects: [] },
+              },
+            ],
+            groups: [],
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          result: { updatedAt: '2026-01-01T00:00:00.000Z', connected: true, lighting: {}, fans: {} },
+        }),
+      };
+    });
+    const context = createContext({
+      document: {
+        getElementById: getElement,
+        querySelectorAll: () => [],
+        createElement: () => makeBtn(),
+        documentElement: { dataset: {} },
+      },
+      fetch,
+      AbortSignal,
+      setInterval: () => 1,
+      setTimeout: () => 1,
+      clearTimeout: () => undefined,
+      console,
+    });
+    new Script(dashboardJs).runInContext(context);
+    await vi.waitFor(() => expect(selectionChildren).toHaveLength(4));
+
+    // In-place toggle reuses the exact same <button> instances with zero innerHTML writes.
+    const originalButtons = [...selectionChildren];
+    innerHtmlSets = 0;
+    new Script('setSelection(new Set(["a", "b"]))').runInContext(context);
+    expect(innerHtmlSets).toBe(0);
+    expect(selectionChildren[0]).toBe(originalButtons[0]);
+    expect(selectionChildren[1]).toBe(originalButtons[1]);
+    expect(selectionChildren[0].getAttribute('aria-pressed')).toBe('false');
+    expect(selectionChildren[1].getAttribute('aria-pressed')).toBe('true');
+    expect(selectionChildren[2].getAttribute('aria-pressed')).toBe('true');
+    expect(selectionChildren[3].getAttribute('aria-pressed')).toBe('false');
+
+    // Batched multi-light preset recall sends ONE POST with { targets: ['a', 'b'], seconds: 2 }.
+    getElement('saved-seconds').value = '2';
+    await (getElement('saved-recall').onclick as () => Promise<void>)();
+    expect(recallRequests).toEqual([
+      { route: '/library/presets/warm/recall', body: { targets: ['a', 'b'], seconds: 2 } },
+    ]);
+
+    // Legacy fallback when features.presetBatchRecall is absent: sequential { target } calls.
+    recallRequests.length = 0;
+    new Script('health.features.presetBatchRecall = false').runInContext(context);
+    await (getElement('saved-recall').onclick as () => Promise<void>)();
+    expect(recallRequests).toEqual([
+      { route: '/library/presets/warm/recall', body: { target: 'a', seconds: 2 } },
+      { route: '/library/presets/warm/recall', body: { target: 'b', seconds: 2 } },
+    ]);
+  });
 });
 
 describe('built-in lux photometrics', () => {

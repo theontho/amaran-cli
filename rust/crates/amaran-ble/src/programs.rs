@@ -163,12 +163,23 @@ impl Programs {
         if keys.is_empty() {
             return Err(BleError::msg("Program has no targets"));
         }
+        let config = self.controller.config();
+        let lights_by_key: HashMap<&str, &amaran_mesh::MeshLight> = config
+            .lights
+            .iter()
+            .map(|light| (light.key.as_str(), light))
+            .collect();
+        let mut validated_models: Vec<amaran_mesh::LightModel> = Vec::with_capacity(4);
         for key in &keys {
-            let light = self
-                .controller
-                .light(key)
-                .map_err(|_| BleError::msg(format!("Unknown fixture {key}")))?;
-            program.validate_for_light(&light)?;
+            let light = lights_by_key
+                .get(key.as_str())
+                .copied()
+                .ok_or_else(|| BleError::msg(format!("Unknown fixture {key}")))?;
+            if validated_models.contains(&light.model) {
+                continue;
+            }
+            program.validate_for_light(light)?;
+            validated_models.push(light.model);
         }
         if let Some(source) = &program.source
             && !matches!(source, MediaSource::Samples { .. })

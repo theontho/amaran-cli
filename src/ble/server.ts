@@ -201,6 +201,111 @@ export function createBleServer(
     }
     return options.luxByModel?.[model] ?? DEFAULT_MAX_LUX_BY_MODEL[model] ?? options.luxCalibration;
   };
+  let circadianGeneration = 0;
+  const CIRCADIAN_CACHE_TTL_MS = 30_000;
+  const CIRCADIAN_TABLE_CACHE_MAX = 16;
+  let circadianStatusCache: { expiresAt: number; payload: Buffer } | undefined;
+  let circadianStatusInflight: { generation: number; promise: Promise<Buffer> } | undefined;
+  const circadianTableCache = new Map<string, { expiresAt: number; payload: Buffer }>();
+  const circadianTableInflight = new Map<string, { generation: number; promise: Promise<Buffer> }>();
+  const invalidateCircadianCache = () => {
+    circadianGeneration++;
+    circadianStatusCache = undefined;
+    circadianStatusInflight = undefined;
+    circadianTableCache.clear();
+    circadianTableInflight.clear();
+    return circadianGeneration;
+  };
+  const localCalendarDate = (now: Date) =>
+    `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const canonicalCircadianTableKey = (params: URLSearchParams, now: Date) => {
+    const entries = new Map<string, string>();
+    for (const [k, v] of params.entries()) {
+      if (!entries.has(k)) entries.set(k, v.trim());
+    }
+    if (!entries.get('date')) entries.set('date', localCalendarDate(now));
+    return [...entries.entries()]
+      .filter(([, v]) => v !== '')
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+      .join('&');
+  };
+  const getCircadianStatusEnvelope = async (): Promise<Buffer> => {
+    const fetchStatus = options.circadianStatus;
+    if (!fetchStatus) throw new Error('Circadian dashboard status is unavailable');
+    const now = Date.now();
+    if (circadianStatusCache && circadianStatusCache.expiresAt > now) {
+      return circadianStatusCache.payload;
+    }
+    const generation = circadianGeneration;
+    if (circadianStatusInflight && circadianStatusInflight.generation === generation) {
+      return circadianStatusInflight.promise;
+    }
+    const promise = (async () => {
+      const result = await fetchStatus();
+      const payload = Buffer.from(JSON.stringify({ ok: true, result }), 'utf8');
+      if (circadianGeneration === generation) {
+        circadianStatusCache = { expiresAt: Date.now() + CIRCADIAN_CACHE_TTL_MS, payload };
+      }
+      return payload;
+    })();
+    const slot = { generation, promise };
+    circadianStatusInflight = slot;
+    void promise.then(
+      () => {
+        if (circadianStatusInflight === slot) circadianStatusInflight = undefined;
+      },
+      () => {
+        if (circadianStatusInflight === slot) circadianStatusInflight = undefined;
+      }
+    );
+    return promise;
+  };
+  const getCircadianTableEnvelope = async (params: URLSearchParams): Promise<Buffer> => {
+    const fetchTable = options.circadianTable;
+    if (!fetchTable) throw new Error('Circadian schedule table is unavailable');
+    const nowMs = Date.now();
+    const cacheKey = canonicalCircadianTableKey(params, new Date(nowMs));
+    const cached = circadianTableCache.get(cacheKey);
+    if (cached) {
+      if (cached.expiresAt > nowMs) {
+        circadianTableCache.delete(cacheKey);
+        circadianTableCache.set(cacheKey, cached);
+        return cached.payload;
+      }
+      circadianTableCache.delete(cacheKey);
+    }
+    const generation = circadianGeneration;
+    const inflight = circadianTableInflight.get(cacheKey);
+    if (inflight && inflight.generation === generation) {
+      return inflight.promise;
+    }
+    const promise = (async () => {
+      const result = await fetchTable(params);
+      const payload = Buffer.from(JSON.stringify({ ok: true, result }), 'utf8');
+      if (circadianGeneration === generation) {
+        circadianTableCache.delete(cacheKey);
+        while (circadianTableCache.size >= CIRCADIAN_TABLE_CACHE_MAX) {
+          const oldestKey = circadianTableCache.keys().next().value;
+          if (oldestKey === undefined) break;
+          circadianTableCache.delete(oldestKey);
+        }
+        circadianTableCache.set(cacheKey, { expiresAt: Date.now() + CIRCADIAN_CACHE_TTL_MS, payload });
+      }
+      return payload;
+    })();
+    const slot = { generation, promise };
+    circadianTableInflight.set(cacheKey, slot);
+    void promise.then(
+      () => {
+        if (circadianTableInflight.get(cacheKey) === slot) circadianTableInflight.delete(cacheKey);
+      },
+      () => {
+        if (circadianTableInflight.get(cacheKey) === slot) circadianTableInflight.delete(cacheKey);
+      }
+    );
+    return promise;
+  };
   let statusRefresh: Promise<ReturnType<DashboardStore['saveStatus']>> | undefined;
   let lastLiveStatusAt = 0;
   const DASHBOARD_FRESH_STATUS_MS = 15_000;
@@ -471,26 +576,38 @@ export function createBleServer(
       }
       if (route === '/dashboard/circadian/table' && request.method === 'GET') {
         if (!options.circadianTable) throw new Error('Circadian schedule table is unavailable');
-        reply(200, { ok: true, result: await options.circadianTable(parsedUrl.searchParams) });
+        send(200, 'application/json', await getCircadianTableEnvelope(parsedUrl.searchParams));
         return;
       }
       if (route === '/dashboard/circadian' && request.method === 'GET') {
         if (!options.circadianStatus) throw new Error('Circadian dashboard status is unavailable');
-        reply(200, { ok: true, result: await options.circadianStatus() });
+        send(200, 'application/json', await getCircadianStatusEnvelope());
         return;
       }
       if (route === '/dashboard/circadian/settings' && request.method === 'POST') {
         if (!options.updateCircadianSettings) throw new Error('Circadian settings are unavailable');
+        invalidateCircadianCache();
         const updated = await options.updateCircadianSettings(await bodyOf(request));
+        const genAfter = invalidateCircadianCache();
+        const payload = Buffer.from(JSON.stringify({ ok: true, result: updated }), 'utf8');
+        if (circadianGeneration === genAfter) {
+          circadianStatusCache = { expiresAt: Date.now() + CIRCADIAN_CACHE_TTL_MS, payload };
+        }
         broadcastEvent('changed', { topic: 'circadian' });
-        reply(200, { ok: true, result: updated });
+        send(200, 'application/json', payload);
         return;
       }
       if (route === '/dashboard/circadian/tick' && request.method === 'POST') {
         if (!options.circadianTick) throw new Error('Circadian tick is unavailable');
+        invalidateCircadianCache();
         const updated = await options.circadianTick();
+        const genAfter = invalidateCircadianCache();
+        const payload = Buffer.from(JSON.stringify({ ok: true, result: updated }), 'utf8');
+        if (circadianGeneration === genAfter) {
+          circadianStatusCache = { expiresAt: Date.now() + CIRCADIAN_CACHE_TTL_MS, payload };
+        }
         broadcastEvent('changed', { topic: 'circadian' });
-        reply(200, { ok: true, result: updated });
+        send(200, 'application/json', payload);
         return;
       }
       if (route === '/dashboard/status' && request.method === 'GET') {
@@ -563,6 +680,7 @@ export function createBleServer(
             deviceDisconnect: true,
             effectAnimationSpeed: true,
             savedTargetSelection: true,
+            presetBatchRecall: true,
           },
           lights: controller.config.lights.map((light) => ({
             key: light.key,
@@ -832,14 +950,29 @@ export function createBleServer(
         if (request.method === 'POST') {
           if (key && libraryRoute[3] === 'recall') {
             const body = z
-              .object({ target: z.string().optional(), seconds: z.number().min(0.5).max(20).optional() })
+              .object({
+                target: z.string().optional(),
+                targets: z.array(z.string()).min(1).optional(),
+                seconds: z.number().min(0.5).max(20).optional(),
+              })
               .strict()
               .parse(await bodyOf(request));
+            if (body.target !== undefined && body.targets !== undefined)
+              throw new Error('Specify either target or targets, not both');
             const saved = library.find(collection, key);
-            if (body.target && (collection !== 'presets' || Object.keys(saved.states).length !== 1))
+            if (
+              (body.target !== undefined || body.targets !== undefined) &&
+              (collection !== 'presets' || Object.keys(saved.states).length !== 1)
+            )
               throw new Error('Only a single-fixture preset can be retargeted');
             const states = (() => {
-              if (body.target) return { [body.target]: Object.values(saved.states)[0] };
+              if (body.target !== undefined) return { [body.target]: Object.values(saved.states)[0] };
+              if (body.targets !== undefined) {
+                const resolved = fanTargets(body.targets);
+                if (!resolved.length) throw new Error('Preset recall requires at least one target');
+                const presetState = Object.values(saved.states)[0];
+                return Object.fromEntries(resolved.map((targetKey) => [targetKey, presetState]));
+              }
               const entries = Object.entries(saved.states);
               if (entries.length > 1) {
                 const connected = Object.fromEntries(entries.filter(([k]) => !controller.isDisconnected(k)));
