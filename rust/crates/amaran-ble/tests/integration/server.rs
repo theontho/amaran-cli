@@ -2,8 +2,7 @@
 //! `dashboard.test.ts`, `programApi.test.ts`, `intensityApi.test.ts` and
 //! `meshConfiguration.test.ts`).
 
-mod common;
-
+use crate::common;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

@@ -3,8 +3,7 @@
 //! weatherCache.test.ts and the CLI smoke checks). No test reaches the network: locations are
 //! given explicitly and weather comes from a pre-seeded cache.
 
-mod common;
-
+use crate::common;
 use common::{Cli, FakeDaemon, Request, Response, Run};
 use serde_json::{Value, json};
 

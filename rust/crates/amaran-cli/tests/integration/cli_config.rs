@@ -1,7 +1,6 @@
 //! Ports of `cli.config.test.ts` and `cli.smoke.test.ts`, plus config compatibility checks.
 
-mod common;
-
+use crate::common;
 use common::Cli;
 use serde_json::{Value, json};
 

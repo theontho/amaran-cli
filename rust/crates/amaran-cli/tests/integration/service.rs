@@ -2,8 +2,7 @@
 //! and circadianDashboardSettings.test.ts, plus the service installer). Every launchctl/systemctl
 //! call goes through a recording runner; nothing touches the real home directory.
 
-mod common;
-
+use crate::common;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 

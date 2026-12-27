@@ -1,7 +1,6 @@
 //! Verified command execution (controller parts of `bleStack.test.ts`).
 
-mod common;
-
+use crate::common;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;

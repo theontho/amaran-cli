@@ -1,7 +1,6 @@
 //! Daemon startup, shutdown and supervised-recovery exit (`daemon.ts`).
 
-mod common;
-
+use crate::common;
 use std::sync::Arc;
 use std::time::Duration;
 

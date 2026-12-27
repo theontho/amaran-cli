@@ -1,7 +1,6 @@
 //! Color, transition, composition, proxy and media vectors generated from the TypeScript implementation.
 
-mod common;
-
+use crate::common;
 use std::collections::HashSet;
 
 use amaran_mesh::FixtureState;
