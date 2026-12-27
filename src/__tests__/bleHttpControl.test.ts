@@ -414,6 +414,36 @@ describe('BleHttpController', () => {
     }
   });
 
+  it('rejects immediately instead of hanging when a server destroys the socket mid-body', async () => {
+    const midDropServer = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json', 'content-length': '200' });
+      res.write('{"ok":true,"partial":');
+      setTimeout(() => {
+        res.socket?.destroy();
+      }, 20);
+    });
+    await new Promise<void>((resolve) => midDropServer.listen(0, '127.0.0.1', resolve));
+    const addr = midDropServer.address();
+    if (!addr || typeof addr === 'string') throw new Error('No address');
+
+    const controller = new BleHttpController(`http://127.0.0.1:${addr.port}`);
+    try {
+      const started = Date.now();
+      await expect(
+        (controller as unknown as { request: (p: string, i: RequestInit, t: number) => Promise<unknown> }).request(
+          '/',
+          { method: 'GET' },
+          10_000
+        )
+      ).rejects.toThrow(/Unable to reach BLE backend/);
+      expect(Date.now() - started).toBeLessThan(2_000);
+    } finally {
+      await controller.disconnect();
+      midDropServer.closeAllConnections();
+      await new Promise<void>((resolve) => midDropServer.close(() => resolve()));
+    }
+  });
+
   it('exits child process promptly without hanging on idle keep-alive sockets even without disconnect()', async () => {
     const script = `
       import BleHttpController from './src/deviceControl/bleHttpControl.ts';

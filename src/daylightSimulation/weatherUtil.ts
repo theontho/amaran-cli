@@ -13,15 +13,24 @@ export function weatherCachePath(): string {
 function legacyWeatherCachePath(): string {
   return path.join(process.env.HOME || homedir(), '.amaran-cli-weather.json');
 }
+export const WEATHER_MAX_CACHE_ENTRIES = 64;
 const CACHE_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours
 const NEGATIVE_BACKOFF_MS = 2 * 60 * 1000; // 2 minutes
 const HEDGE_DELAY_CAP_MS = 2_500;
 const HEDGE_DELAY_RATIO = 0.35;
+const RACY_MTIME_COARSE_NS = 1_100_000_000n; // 1100ms for whole-second filesystem timestamps
+const RACY_MTIME_FINE_NS = 25_000_000n; // 25ms for sub-second filesystem timestamps
+
+interface FileSignature {
+  ino: bigint;
+  mtimeNs: bigint;
+  size: bigint;
+}
 
 interface DiskCacheEntry {
-  filePath: string;
-  mtimeMs: number;
-  size: number;
+  sig: FileSignature;
+  racy: boolean;
+  lastUsed: number;
   cache: WeatherCache;
 }
 
@@ -30,26 +39,79 @@ interface NegativeBackoffEntry {
   fetchRef: typeof globalThis.fetch;
 }
 
-let memoryDiskCache: DiskCacheEntry | undefined;
+const diskCacheMap = new Map<string, DiskCacheEntry>();
 const inFlightFetches = new Map<string, Promise<{ data: WeatherDocument; fetchedAt: number }>>();
 const negativeBackoff = new Map<string, NegativeBackoffEntry>();
 
 export function resetWeatherCacheForTests(): void {
-  memoryDiskCache = undefined;
+  diskCacheMap.clear();
   inFlightFetches.clear();
   negativeBackoff.clear();
+}
+
+export function getWeatherCacheStatsForTests(): {
+  diskCacheCount: number;
+  negativeBackoffCount: number;
+} {
+  return {
+    diskCacheCount: diskCacheMap.size,
+    negativeBackoffCount: negativeBackoff.size,
+  };
 }
 
 function weatherScopeKey(cacheFile: string, lat: number, lon: number): string {
   return `${cacheFile}:${lat.toFixed(2)},${lon.toFixed(2)}`;
 }
 
-function statCacheFile(file: string): { mtimeMs: number; size: number } | undefined {
+function isRacyMtime(mtimeNs: bigint, observedAtNs: bigint): boolean {
+  const subsec = ((mtimeNs % 1_000_000_000n) + 1_000_000_000n) % 1_000_000_000n;
+  const guardNs = subsec === 0n ? RACY_MTIME_COARSE_NS : RACY_MTIME_FINE_NS;
+  return observedAtNs - mtimeNs < guardNs;
+}
+
+function statCacheFile(file: string): FileSignature | undefined {
   try {
-    const stat = fs.statSync(file);
-    return { mtimeMs: stat.mtimeMs, size: stat.size };
+    const stat = fs.statSync(file, { bigint: true });
+    return { ino: stat.ino, mtimeNs: stat.mtimeNs, size: stat.size };
   } catch {
     return undefined;
+  }
+}
+
+function storeDiskCacheEntry(file: string, entry: DiskCacheEntry): void {
+  diskCacheMap.set(file, entry);
+  while (diskCacheMap.size > WEATHER_MAX_CACHE_ENTRIES) {
+    let oldestFile: string | undefined;
+    let oldestUsed = Number.POSITIVE_INFINITY;
+    for (const [candidate, cached] of diskCacheMap) {
+      if (cached.lastUsed < oldestUsed) {
+        oldestUsed = cached.lastUsed;
+        oldestFile = candidate;
+      }
+    }
+    if (oldestFile === undefined) break;
+    diskCacheMap.delete(oldestFile);
+  }
+}
+
+function recordNegativeBackoff(scopeKey: string, entry: NegativeBackoffEntry, now: number): void {
+  for (const [k, existing] of negativeBackoff) {
+    if (now >= existing.until) {
+      negativeBackoff.delete(k);
+    }
+  }
+  negativeBackoff.set(scopeKey, entry);
+  while (negativeBackoff.size > WEATHER_MAX_CACHE_ENTRIES) {
+    let earliestKey: string | undefined;
+    let earliestUntil = Number.POSITIVE_INFINITY;
+    for (const [k, existing] of negativeBackoff) {
+      if (existing.until < earliestUntil) {
+        earliestUntil = existing.until;
+        earliestKey = k;
+      }
+    }
+    if (earliestKey === undefined) break;
+    negativeBackoff.delete(earliestKey);
   }
 }
 
@@ -57,25 +119,36 @@ function readWeatherCache(): WeatherCache | undefined {
   const candidates = [weatherCachePath(), legacyWeatherCachePath()];
   for (const file of candidates) {
     const stat = statCacheFile(file);
-    if (!stat) continue;
+    if (!stat) {
+      diskCacheMap.delete(file);
+      continue;
+    }
+    const nowMs = Date.now();
+    const observedAtNs = BigInt(nowMs) * 1_000_000n;
+    const cached = diskCacheMap.get(file);
     if (
-      memoryDiskCache &&
-      memoryDiskCache.filePath === file &&
-      memoryDiskCache.mtimeMs === stat.mtimeMs &&
-      memoryDiskCache.size === stat.size
+      cached &&
+      cached.sig.ino === stat.ino &&
+      cached.sig.mtimeNs === stat.mtimeNs &&
+      cached.sig.size === stat.size &&
+      !cached.racy &&
+      !isRacyMtime(stat.mtimeNs, observedAtNs)
     ) {
-      return memoryDiskCache.cache;
+      cached.lastUsed = nowMs;
+      return cached.cache;
     }
     const content = fs.readFileSync(file, 'utf8');
     const cache: WeatherCache = JSON.parse(content);
     if (!isWeatherDocument(cache.data)) {
       throw new Error('Invalid weather cache format');
     }
-    memoryDiskCache = { filePath: file, mtimeMs: stat.mtimeMs, size: stat.size, cache };
+    storeDiskCacheEntry(file, {
+      sig: stat,
+      racy: isRacyMtime(stat.mtimeNs, observedAtNs),
+      lastUsed: nowMs,
+      cache,
+    });
     return cache;
-  }
-  if (memoryDiskCache && candidates.includes(memoryDiskCache.filePath)) {
-    memoryDiskCache = undefined;
   }
   return undefined;
 }
@@ -611,7 +684,14 @@ export async function getWeatherData(
           fs.writeFileSync(cacheFile, JSON.stringify(cacheObj));
           const stat = statCacheFile(cacheFile);
           if (stat) {
-            memoryDiskCache = { filePath: cacheFile, mtimeMs: stat.mtimeMs, size: stat.size, cache: cacheObj };
+            const nowMs = Date.now();
+            const observedAtNs = BigInt(nowMs) * 1_000_000n;
+            storeDiskCacheEntry(cacheFile, {
+              sig: stat,
+              racy: isRacyMtime(stat.mtimeNs, observedAtNs),
+              lastUsed: nowMs,
+              cache: cacheObj,
+            });
           }
         } catch (writeError) {
           if (debug) console.error('Could not write weather cache:', writeError);
@@ -619,7 +699,8 @@ export async function getWeatherData(
         return { data, fetchedAt };
       })
       .catch((err) => {
-        negativeBackoff.set(scopeKey, { until: Date.now() + NEGATIVE_BACKOFF_MS, fetchRef });
+        const now = Date.now();
+        recordNegativeBackoff(scopeKey, { until: now + NEGATIVE_BACKOFF_MS, fetchRef }, now);
         throw err;
       })
       .finally(() => {

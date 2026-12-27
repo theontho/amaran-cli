@@ -1,10 +1,16 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { calculateCurrentCCT } from '../daylightSimulation/currentCct.js';
-import { geoipCachePath, lookupLocationFromIP, resetGeoipCacheForTests } from '../daylightSimulation/geoipUtil.js';
+import {
+  GEOIP_MAX_CACHE_ENTRIES,
+  geoipCachePath,
+  getGeoipCacheStatsForTests,
+  lookupLocationFromIP,
+  resetGeoipCacheForTests,
+} from '../daylightSimulation/geoipUtil.js';
 
 const sfPayload = {
   success: true,
@@ -156,5 +162,96 @@ describe('geoip single-hop lookup & TTL cache', () => {
 
     expect(await lookupLocationFromIP(undefined, { forceRefresh: true })).toBeNull();
     expect(calls).toBe(2);
+  });
+
+  it('rejects prototype-polluting keys and handles toString/constructor/__proto__ safely', async () => {
+    const cacheFile = geoipCachePath();
+    mkdirSync(path.dirname(cacheFile), { recursive: true });
+    // Poison disk cache JSON with __proto__, constructor, prototype, and a valid entry
+    writeFileSync(
+      cacheFile,
+      `{"entries":{"__proto__":{"timestamp":${Date.now()},"location":{"ll":[1,1],"city":"Poison"}},"constructor":{"timestamp":${Date.now()},"location":{"ll":[2,2],"city":"Poison"}},"prototype":{"timestamp":${Date.now()},"location":{"ll":[3,3],"city":"Poison"}},"8.8.8.8":{"timestamp":${Date.now()},"location":{"ll":[37.386,-122.0838],"city":"Mountain View"}}}}`
+    );
+
+    // Valid entry is still served from disk cache
+    const valid = await lookupLocationFromIP('8.8.8.8', {
+      fetchJson: async () => {
+        throw new Error('should not fetch cached 8.8.8.8');
+      },
+    });
+    expect(valid?.ll).toEqual([37.386, -122.0838]);
+
+    // Object.prototype must remain completely untouched
+    expect(({} as Record<string, unknown>).timestamp).toBeUndefined();
+    expect(({} as Record<string, unknown>).location).toBeUndefined();
+
+    // Looking up __proto__, constructor, prototype, or toString must never hit Object.prototype
+    // or serve the poisoned disk entries.
+    const fetchJson = vi.fn(async () => ({ success: false }));
+    expect(await lookupLocationFromIP('__proto__', { fetchJson })).toBeNull();
+    expect(await lookupLocationFromIP('constructor', { fetchJson })).toBeNull();
+    expect(await lookupLocationFromIP('prototype', { fetchJson })).toBeNull();
+    expect(await lookupLocationFromIP('toString', { fetchJson })).toBeNull();
+    expect(fetchJson).toHaveBeenCalledTimes(4);
+
+    // Even if a fetcher returns data for __proto__/constructor, those keys are never persisted to JSON
+    const okFetch = vi.fn(async () => sfPayload);
+    await lookupLocationFromIP('__proto__', { fetchJson: okFetch, forceRefresh: true });
+    await lookupLocationFromIP('constructor', { fetchJson: okFetch, forceRefresh: true });
+    await lookupLocationFromIP('1.1.1.1', { fetchJson: okFetch, forceRefresh: true });
+    const rawSaved = readFileSync(cacheFile, 'utf8');
+    expect(rawSaved).not.toContain('"__proto__"');
+    expect(rawSaved).not.toContain('"constructor"');
+    expect(rawSaved).not.toContain('"prototype"');
+    expect(rawSaved).toContain('"1.1.1.1"');
+  });
+
+  it('invalidates the geoip cache on immediate same-size racy-mtime external edit', async () => {
+    const fetch = vi.fn(async () => new Response(JSON.stringify(sfPayload)));
+    vi.stubGlobal('fetch', fetch);
+
+    const first = await lookupLocationFromIP();
+    expect(first?.ll).toEqual([37.7749, -122.4194]);
+
+    // Overwrite immediately in-place with the exact same byte length (37.7749 -> 47.7749) and no mtime bump
+    const cacheFile = geoipCachePath();
+    const before = readFileSync(cacheFile, 'utf8');
+    const replaced = before.replace('37.7749', '47.7749');
+    expect(replaced.length).toBe(before.length);
+    writeFileSync(cacheFile, replaced);
+
+    const second = await lookupLocationFromIP();
+    expect(second?.ll).toEqual([47.7749, -122.4194]);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('enforces bounded caps on disk entries, fallback memory, and negative backoff caches', async () => {
+    const total = GEOIP_MAX_CACHE_ENTRIES + 20;
+    const okFetch = vi.fn(async (url: string) => ({
+      ...sfPayload,
+      ip: url.split('/').pop(),
+    }));
+    for (let i = 0; i < total; i++) {
+      await lookupLocationFromIP(`198.51.100.${i}`, { fetchJson: okFetch });
+    }
+    expect(getGeoipCacheStatsForTests().diskEntryCount).toBeLessThanOrEqual(GEOIP_MAX_CACHE_ENTRIES);
+
+    // Trigger fallback memory cache by making config path unwritable (regular file instead of directory)
+    const blockedConfig = path.join(root, 'blocked-config');
+    writeFileSync(blockedConfig, 'not-a-directory');
+    process.env.AMARAN_CLI_CONFIG_DIR = blockedConfig;
+    for (let i = 0; i < total; i++) {
+      await lookupLocationFromIP(`198.51.101.${i}`, { fetchJson: okFetch });
+    }
+    expect(getGeoipCacheStatsForTests().fallbackCount).toBeLessThanOrEqual(GEOIP_MAX_CACHE_ENTRIES);
+
+    // Trigger negative backoff across > cap distinct IPs
+    const failFetch = vi.fn(async () => {
+      throw new Error('offline');
+    });
+    for (let i = 0; i < total; i++) {
+      await lookupLocationFromIP(`198.51.102.${i}`, { fetchJson: failFetch });
+    }
+    expect(getGeoipCacheStatsForTests().negativeBackoffCount).toBeLessThanOrEqual(GEOIP_MAX_CACHE_ENTRIES);
   });
 });

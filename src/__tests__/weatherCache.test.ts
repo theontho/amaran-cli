@@ -1,8 +1,14 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { getWeatherData, resetWeatherCacheForTests, weatherCachePath } from '../daylightSimulation/weatherUtil.js';
+import {
+  getWeatherCacheStatsForTests,
+  getWeatherData,
+  resetWeatherCacheForTests,
+  WEATHER_MAX_CACHE_ENTRIES,
+  weatherCachePath,
+} from '../daylightSimulation/weatherUtil.js';
 
 const openMeteoCloudy = {
   current: {
@@ -219,5 +225,47 @@ describe('weather cache & providers', () => {
     // Explicit forceRefresh bypasses negative backoff
     await getWeatherData(37.8, -122.4, new Date(), false, 100, { forceRefresh: true });
     expect(calls).toBe(4);
+  });
+
+  it('invalidates the weather cache on immediate same-size racy-mtime external edit', async () => {
+    const fetch = vi.fn(async () => new Response(JSON.stringify(openMeteoCloudy)));
+    vi.stubGlobal('fetch', fetch);
+
+    const first = await getWeatherData(37.8, -122.4);
+    expect(first.cloudCover).toBeCloseTo(0.65);
+
+    // Overwrite immediately in-place with the exact same byte length (65 -> 25) and no mtime bump
+    const cacheFile = weatherCachePath();
+    const before = readFileSync(cacheFile, 'utf8');
+    const replaced = before.replace('"cloud_cover":65', '"cloud_cover":25').replace('[65,', '[25,');
+    expect(replaced.length).toBe(before.length);
+    writeFileSync(cacheFile, replaced);
+
+    const second = await getWeatherData(37.8, -122.4);
+    expect(second.source).toBe('cache');
+    expect(second.cloudCover).toBeCloseTo(0.25);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('enforces bounded caps on disk cache and negative backoff maps', async () => {
+    const total = WEATHER_MAX_CACHE_ENTRIES + 20;
+    const okFetch = vi.fn(async () => new Response(JSON.stringify(openMeteoCloudy)));
+    vi.stubGlobal('fetch', okFetch);
+
+    for (let i = 0; i < total; i++) {
+      process.env.AMARAN_CLI_CONFIG_DIR = path.join(root, `cfg-${i}`);
+      await getWeatherData(37.8, -122.4);
+    }
+    expect(getWeatherCacheStatsForTests().diskCacheCount).toBeLessThanOrEqual(WEATHER_MAX_CACHE_ENTRIES);
+
+    const failFetch = vi.fn(async () => {
+      throw new Error('offline');
+    });
+    vi.stubGlobal('fetch', failFetch);
+    process.env.AMARAN_CLI_CONFIG_DIR = path.join(root, 'cfg-offline');
+    for (let i = 0; i < total; i++) {
+      await getWeatherData(10 + i * 0.2, -120, new Date(), false, 100);
+    }
+    expect(getWeatherCacheStatsForTests().negativeBackoffCount).toBeLessThanOrEqual(WEATHER_MAX_CACHE_ENTRIES);
   });
 });

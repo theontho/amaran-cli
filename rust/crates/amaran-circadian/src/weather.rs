@@ -23,6 +23,12 @@ const FORECAST_AFTER_MS: i64 = 60 * 60 * 1000;
 const NEGATIVE_BACKOFF: Duration = Duration::from_secs(120);
 /// Maximum delay before hedging a slow Open-Meteo request with `wttr.in`.
 const HEDGE_DELAY_CAP_MS: u64 = 2_500;
+/// Hard cap on in-memory cache maps to prevent unbounded growth in long-running daemons.
+const MAX_CACHE_ENTRIES: usize = 64;
+/// Racy-mtime window when filesystem timestamp has zero sub-second component (1 s tick).
+const RACY_MTIME_COARSE: Duration = Duration::from_millis(1_100);
+/// Racy-mtime window when filesystem timestamp has sub-second precision.
+const RACY_MTIME_FINE: Duration = Duration::from_millis(25);
 
 /// Writable cache location inside the config directory (`weatherCachePath()`).
 pub fn weather_cache_path(config_dir: &Path) -> PathBuf {
@@ -513,19 +519,37 @@ struct WeatherCache {
     data: Value,
 }
 
-#[derive(Clone)]
-struct DiskCacheEntry {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileSignature {
+    ino: Option<u64>,
     modified: Option<SystemTime>,
     len: u64,
+}
+
+#[derive(Clone)]
+struct DiskCacheEntry {
+    sig: FileSignature,
+    racy: bool,
+    last_used: Instant,
     cache: Arc<WeatherCache>,
 }
 
 type WeatherFetchResult = Result<Value, String>;
-type WeatherInFlightMap = HashMap<String, watch::Receiver<Option<WeatherFetchResult>>>;
+
+struct WeatherInFlightEntry {
+    generation: u64,
+    rx: watch::Receiver<Option<WeatherFetchResult>>,
+}
+
+#[derive(Default)]
+struct WeatherInFlightState {
+    next_generation: u64,
+    entries: HashMap<String, WeatherInFlightEntry>,
+}
 
 struct WeatherMemoryState {
     disk_cache: Mutex<HashMap<PathBuf, DiskCacheEntry>>,
-    in_flight: Mutex<WeatherInFlightMap>,
+    in_flight: Mutex<WeatherInFlightState>,
     negative_backoff: Mutex<HashMap<String, Instant>>,
 }
 
@@ -533,7 +557,7 @@ fn weather_state() -> &'static WeatherMemoryState {
     static STATE: OnceLock<WeatherMemoryState> = OnceLock::new();
     STATE.get_or_init(|| WeatherMemoryState {
         disk_cache: Mutex::new(HashMap::new()),
-        in_flight: Mutex::new(HashMap::new()),
+        in_flight: Mutex::new(WeatherInFlightState::default()),
         negative_backoff: Mutex::new(HashMap::new()),
     })
 }
@@ -551,6 +575,7 @@ pub fn reset_weather_cache() {
         .in_flight
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .entries
         .clear();
     state
         .negative_backoff
@@ -563,22 +588,115 @@ fn weather_scope_key(cache_path: &Path, lat: f64, lon: f64) -> String {
     format!("{}:{lat:.2},{lon:.2}", cache_path.display())
 }
 
-fn file_signature(path: &Path) -> Option<(Option<SystemTime>, u64)> {
+fn file_signature(path: &Path) -> Option<FileSignature> {
     let meta = std::fs::metadata(path).ok()?;
-    Some((meta.modified().ok(), meta.len()))
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        Some(meta.ino())
+    };
+    #[cfg(not(unix))]
+    let ino = None;
+    Some(FileSignature {
+        ino,
+        modified: meta.modified().ok(),
+        len: meta.len(),
+    })
+}
+
+fn is_racy_mtime(modified: Option<SystemTime>, observed_at: SystemTime) -> bool {
+    let Some(mtime) = modified else {
+        return true;
+    };
+    let subsec = mtime
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let guard = if subsec == 0 {
+        RACY_MTIME_COARSE
+    } else {
+        RACY_MTIME_FINE
+    };
+    match observed_at.duration_since(mtime) {
+        Ok(age) => age < guard,
+        Err(_) => true,
+    }
+}
+
+fn insert_disk_cache(path: PathBuf, entry: DiskCacheEntry) {
+    let mut guard = weather_state()
+        .disk_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.insert(path, entry);
+    while guard.len() > MAX_CACHE_ENTRIES {
+        let oldest = guard
+            .iter()
+            .min_by_key(|(_, cached)| cached.last_used)
+            .map(|(k, _)| k.clone());
+        let Some(key) = oldest else {
+            break;
+        };
+        guard.remove(&key);
+    }
+}
+
+fn record_negative_backoff(scope_key: String, until: Instant) {
+    let mut guard = weather_state()
+        .negative_backoff
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    guard.retain(|_, &mut exp| exp > now);
+    guard.insert(scope_key, until);
+    while guard.len() > MAX_CACHE_ENTRIES {
+        let earliest = guard
+            .iter()
+            .min_by_key(|(_, exp)| **exp)
+            .map(|(k, _)| k.clone());
+        let Some(key) = earliest else {
+            break;
+        };
+        guard.remove(&key);
+    }
 }
 
 struct InFlightGuard {
     key: String,
+    generation: u64,
+    tx: Option<watch::Sender<Option<WeatherFetchResult>>>,
+}
+
+impl InFlightGuard {
+    fn remove_if_current(&self) {
+        let mut guard = weather_state()
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard
+            .entries
+            .get(&self.key)
+            .is_some_and(|entry| entry.generation == self.generation)
+        {
+            guard.entries.remove(&self.key);
+        }
+    }
+
+    fn finish(mut self, result: WeatherFetchResult) {
+        self.remove_if_current();
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result));
+        }
+    }
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        weather_state()
-            .in_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.key);
+        if self.tx.is_some() {
+            // Remove our entry before dropping `tx` so woken waiters immediately elect one new leader.
+            self.remove_if_current();
+            drop(self.tx.take());
+        }
     }
 }
 
@@ -586,15 +704,18 @@ fn read_cache(paths: &WeatherCachePaths) -> Result<Option<Arc<WeatherCache>>, St
     let state = weather_state();
     let candidates = std::iter::once(&paths.cache).chain(paths.legacy.as_ref());
     for file in candidates {
-        let Some((modified, len)) = file_signature(file) else {
+        let Some(sig) = file_signature(file) else {
             continue;
         };
+        let observed_at = SystemTime::now();
         {
-            let guard = state.disk_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = guard.get(file)
-                && entry.modified == modified
-                && entry.len == len
+            let mut guard = state.disk_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get_mut(file)
+                && entry.sig == sig
+                && !entry.racy
+                && !is_racy_mtime(sig.modified, observed_at)
             {
+                entry.last_used = Instant::now();
                 return Ok(Some(Arc::clone(&entry.cache)));
             }
         }
@@ -623,18 +744,15 @@ fn read_cache(paths: &WeatherCachePaths) -> Result<Option<Arc<WeatherCache>>, St
             timestamp,
             data,
         });
-        state
-            .disk_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                file.to_path_buf(),
-                DiskCacheEntry {
-                    modified,
-                    len,
-                    cache: Arc::clone(&parsed),
-                },
-            );
+        insert_disk_cache(
+            file.to_path_buf(),
+            DiskCacheEntry {
+                sig,
+                racy: is_racy_mtime(sig.modified, observed_at),
+                last_used: Instant::now(),
+                cache: Arc::clone(&parsed),
+            },
+        );
         return Ok(Some(parsed));
     }
     let mut guard = state.disk_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -786,10 +904,12 @@ fn write_cache(
     }
     let body = serde_json::json!({ "lat": lat, "lon": lon, "timestamp": timestamp, "data": data });
     std::fs::write(path, body.to_string())?;
-    if let Some((modified, len)) = file_signature(path) {
+    if let Some(sig) = file_signature(path) {
+        let observed_at = SystemTime::now();
         let entry = DiskCacheEntry {
-            modified,
-            len,
+            sig,
+            racy: is_racy_mtime(sig.modified, observed_at),
+            last_used: Instant::now(),
             cache: Arc::new(WeatherCache {
                 lat,
                 lon,
@@ -797,11 +917,7 @@ fn write_cache(
                 data: data.clone(),
             }),
         };
-        weather_state()
-            .disk_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(path.to_path_buf(), entry);
+        insert_disk_cache(path.to_path_buf(), entry);
     }
     Ok(())
 }
@@ -893,51 +1009,59 @@ pub async fn get_weather_data<H: HttpClient>(
     }
 
     // Coalesce concurrent cold-cache fetches for the same cache path and location.
-    let (tx, existing_rx) = {
-        let mut guard = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(rx) = guard.get(&scope_key).cloned() {
-            (None, Some(rx))
-        } else {
-            let (tx, rx) = watch::channel(None::<WeatherFetchResult>);
-            guard.insert(scope_key.clone(), rx);
-            (Some(tx), None)
-        }
-    };
-    if let Some(mut rx) = existing_rx {
-        if let Ok(result_ref) = rx.wait_for(|v| v.is_some()).await {
-            if let Some(Ok(data)) = result_ref.as_ref() {
-                let now = ctx.now_ms();
-                return current_from_doc(data.clone(), WeatherSource::Api, Some(now));
+    loop {
+        let leader_or_waiter = {
+            let mut guard = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.entries.get(&scope_key) {
+                Err(entry.rx.clone())
+            } else {
+                guard.next_generation = guard.next_generation.wrapping_add(1);
+                let generation = guard.next_generation;
+                let (tx, rx) = watch::channel(None::<WeatherFetchResult>);
+                guard
+                    .entries
+                    .insert(scope_key.clone(), WeatherInFlightEntry { generation, rx });
+                Ok(InFlightGuard {
+                    key: scope_key.clone(),
+                    generation,
+                    tx: Some(tx),
+                })
             }
-            return expired_cache_or_fallback(
-                disk_cache.as_ref(),
-                lat,
-                lon,
-                date_ms,
-                &ctx.time_zone,
-            );
-        }
-        // Leader was cancelled before completing; fall through to fetch ourselves.
-        let (retry_tx, retry_rx) = watch::channel(None::<WeatherFetchResult>);
-        state
-            .in_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(scope_key.clone(), retry_rx);
-        let _in_flight_guard = InFlightGuard {
-            key: scope_key.clone(),
         };
-        return finish_live_weather_fetch(
-            http, ctx, lat, lon, date_ms, scope_key, disk_cache, retry_tx,
-        )
-        .await;
-    }
 
-    let tx = tx.expect("leader always creates watch sender");
-    let _in_flight_guard = InFlightGuard {
-        key: scope_key.clone(),
-    };
-    finish_live_weather_fetch(http, ctx, lat, lon, date_ms, scope_key, disk_cache, tx).await
+        match leader_or_waiter {
+            Ok(in_flight_guard) => {
+                return finish_live_weather_fetch(
+                    http,
+                    ctx,
+                    lat,
+                    lon,
+                    date_ms,
+                    scope_key,
+                    disk_cache,
+                    in_flight_guard,
+                )
+                .await;
+            }
+            Err(mut rx) => {
+                if let Ok(result_ref) = rx.wait_for(|v| v.is_some()).await {
+                    if let Some(Ok(data)) = result_ref.as_ref() {
+                        let now = ctx.now_ms();
+                        return current_from_doc(data.clone(), WeatherSource::Api, Some(now));
+                    }
+                    return expired_cache_or_fallback(
+                        disk_cache.as_ref(),
+                        lat,
+                        lon,
+                        date_ms,
+                        &ctx.time_zone,
+                    );
+                }
+                // Leader was cancelled before completing; loop back to re-acquire under mutex
+                // so only one waiter becomes the new leader.
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -949,7 +1073,7 @@ async fn finish_live_weather_fetch<H: HttpClient>(
     date_ms: i64,
     scope_key: String,
     mut disk_cache: Option<Arc<WeatherCache>>,
-    tx: watch::Sender<Option<WeatherFetchResult>>,
+    in_flight_guard: InFlightGuard,
 ) -> WeatherData {
     let state = weather_state();
     match fetch_live_weather(http, ctx, lat, lon).await {
@@ -963,17 +1087,13 @@ async fn finish_live_weather_fetch<H: HttpClient>(
             if let Err(err) = write_cache(&ctx.paths.cache, lat, lon, now, &data) {
                 log::debug!("Could not write weather cache: {err}");
             }
-            let _ = tx.send(Some(Ok(data.clone())));
+            in_flight_guard.finish(Ok(data.clone()));
             current_from_doc(data, WeatherSource::Api, Some(now))
         }
         Err(err) => {
             log::debug!("Weather API failed: {err}");
-            state
-                .negative_backoff
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(scope_key, Instant::now() + NEGATIVE_BACKOFF);
-            let _ = tx.send(Some(Err(err.to_string())));
+            record_negative_backoff(scope_key, Instant::now() + NEGATIVE_BACKOFF);
+            in_flight_guard.finish(Err(err.to_string()));
             if disk_cache.is_none()
                 && let Ok(Some(cache)) = read_cache(&ctx.paths)
             {
@@ -981,5 +1101,230 @@ async fn finish_live_weather_fetch<H: HttpClient>(
             }
             expired_cache_or_fallback(disk_cache.as_ref(), lat, lon, date_ms, &ctx.time_zone)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::HttpResponse;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    fn sample_open_meteo(cloud_cover: i64) -> Value {
+        json!({
+            "current": {
+                "time": "2026-12-07T06:00",
+                "cloud_cover": cloud_cover,
+                "weather_code": 3,
+                "temperature_2m": 12.4
+            },
+            "hourly": {
+                "time": ["2026-12-07T06:00"],
+                "cloud_cover": [cloud_cover],
+                "weather_code": [3],
+                "temperature_2m": [12.4]
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn cancelled_leader_coalesces_waiters_onto_single_retry_and_preserves_live_generation() {
+        struct ControlledWeatherHttp {
+            calls: AtomicUsize,
+            first_started: Notify,
+            release_retry: Notify,
+        }
+
+        impl HttpClient for ControlledWeatherHttp {
+            async fn get(
+                &self,
+                _url: &str,
+                _headers: &[(&str, &str)],
+            ) -> Result<HttpResponse, DaylightError> {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if call == 1 {
+                    self.first_started.notify_one();
+                    std::future::pending::<()>().await;
+                    unreachable!();
+                }
+                self.release_retry.notified().await;
+                Ok(HttpResponse {
+                    status: 200,
+                    status_text: "OK".into(),
+                    body: sample_open_meteo(42).to_string(),
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = WeatherContext::new(WeatherCachePaths::new(&dir.path().join("config"), None));
+        let http = Arc::new(ControlledWeatherHttp {
+            calls: AtomicUsize::new(0),
+            first_started: Notify::new(),
+            release_retry: Notify::new(),
+        });
+        let now = Timestamp::now();
+
+        let leader = tokio::spawn({
+            let http = Arc::clone(&http);
+            let ctx = ctx.clone();
+            async move { get_weather_data(&*http, &ctx, 37.8, -122.4, now).await }
+        });
+
+        http.first_started.notified().await;
+
+        let waiter1 = tokio::spawn({
+            let http = Arc::clone(&http);
+            let ctx = ctx.clone();
+            async move { get_weather_data(&*http, &ctx, 37.8, -122.4, now).await }
+        });
+        let waiter2 = tokio::spawn({
+            let http = Arc::clone(&http);
+            let ctx = ctx.clone();
+            async move { get_weather_data(&*http, &ctx, 37.8, -122.4, now).await }
+        });
+
+        // Give both waiters a chance to subscribe to the leader's watch channel.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(http.calls.load(Ordering::SeqCst), 1);
+
+        // Cancel/drop the leader mid-flight.
+        leader.abort();
+        let _ = leader.await;
+
+        // Wait briefly for one waiter to become the sole retry leader.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while http.calls.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Must coalesce onto 1 retry (1 cancelled leader + 1 retry = 2 total, NOT 3).
+        assert_eq!(http.calls.load(Ordering::SeqCst), 2);
+
+        // Dropping a stale guard from generation 0 must NOT evict the live retry entry.
+        let scope_key = weather_scope_key(&ctx.paths.cache, 37.8, -122.4);
+        let (stale_tx, _stale_rx) = watch::channel(None::<WeatherFetchResult>);
+        let stale_guard = InFlightGuard {
+            key: scope_key.clone(),
+            generation: 0,
+            tx: Some(stale_tx),
+        };
+        drop(stale_guard);
+        assert!(
+            weather_state()
+                .in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .contains_key(&scope_key)
+        );
+
+        http.release_retry.notify_waiters();
+        let (r1, r2) = tokio::join!(waiter1, waiter2);
+        let r1 = r1.unwrap();
+        let r2 = r2.unwrap();
+        assert!((r1.cloud_cover - 0.42).abs() < 1e-9);
+        assert!((r2.cloud_cover - 0.42).abs() < 1e-9);
+        assert_eq!(http.calls.load(Ordering::SeqCst), 2);
+        assert!(
+            !weather_state()
+                .in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .contains_key(&scope_key)
+        );
+    }
+
+    #[tokio::test]
+    async fn same_size_racy_mtime_external_edit_invalidates_weather_cache() {
+        struct StaticWeatherHttp {
+            calls: AtomicUsize,
+        }
+        impl HttpClient for StaticWeatherHttp {
+            async fn get(
+                &self,
+                _url: &str,
+                _headers: &[(&str, &str)],
+            ) -> Result<HttpResponse, DaylightError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(HttpResponse {
+                    status: 200,
+                    status_text: "OK".into(),
+                    body: sample_open_meteo(65).to_string(),
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = WeatherContext::new(WeatherCachePaths::new(&dir.path().join("config"), None));
+        let http = StaticWeatherHttp {
+            calls: AtomicUsize::new(0),
+        };
+        let now = Timestamp::now();
+        let first = get_weather_data(&http, &ctx, 37.8, -122.4, now).await;
+        assert!((first.cloud_cover - 0.65).abs() < 1e-9);
+
+        // Overwrite immediately in-place with the EXACT same byte length (65 -> 25).
+        let before = std::fs::read_to_string(&ctx.paths.cache).unwrap();
+        let replaced = before
+            .replace("\"cloud_cover\":65", "\"cloud_cover\":25")
+            .replace("[65]", "[25]");
+        assert_eq!(before.len(), replaced.len());
+        std::fs::write(&ctx.paths.cache, replaced).unwrap();
+
+        let second = get_weather_data(&http, &ctx, 37.8, -122.4, now).await;
+        assert_eq!(second.source, WeatherSource::Cache);
+        assert!((second.cloud_cover - 0.25).abs() < 1e-9);
+        assert_eq!(http.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn disk_cache_and_negative_backoff_enforce_hard_size_cap() {
+        let now = Instant::now();
+        let sample = Arc::new(WeatherCache {
+            lat: 37.8,
+            lon: -122.4,
+            timestamp: Timestamp::now().as_millisecond(),
+            data: sample_open_meteo(50),
+        });
+        for i in 0..(MAX_CACHE_ENTRIES + 20) {
+            insert_disk_cache(
+                PathBuf::from(format!("/tmp/weather-cap-test-{i}.json")),
+                DiskCacheEntry {
+                    sig: FileSignature {
+                        ino: Some(i as u64),
+                        modified: Some(SystemTime::now()),
+                        len: 100,
+                    },
+                    racy: false,
+                    last_used: now + Duration::from_millis(i as u64),
+                    cache: Arc::clone(&sample),
+                },
+            );
+            record_negative_backoff(
+                format!("cap-test-scope-{i}"),
+                now + Duration::from_secs(60 + i as u64),
+            );
+        }
+        let state = weather_state();
+        assert!(
+            state
+                .disk_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len()
+                <= MAX_CACHE_ENTRIES
+        );
+        assert!(
+            state
+                .negative_backoff
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len()
+                <= MAX_CACHE_ENTRIES
+        );
     }
 }

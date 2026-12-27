@@ -42,7 +42,8 @@ describe('startup footprint', () => {
 
   it('does not load ws, geoip-lite, lightControl, discovery, or suncalc on default CLI startup', () => {
     const script = `
-      import { createRequire, registerHooks } from 'node:module';
+      import * as nodeModule from 'node:module';
+      const { createRequire, registerHooks } = nodeModule;
       const esmLoaded = [];
       if (typeof registerHooks === 'function') {
         registerHooks({

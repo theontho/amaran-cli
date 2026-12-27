@@ -32,6 +32,12 @@ pub const PUBLIC_IP_URL: &str = "https://api.ipify.org?format=json";
 /// GeoIP disk & memory cache TTL (4 hours, matching TypeScript).
 pub const GEOIP_CACHE_TTL_MS: i64 = 4 * 60 * 60 * 1000;
 const GEOIP_NEGATIVE_BACKOFF: Duration = Duration::from_secs(120);
+/// Hard cap on in-memory cache maps to prevent unbounded growth in long-running daemons.
+const MAX_CACHE_ENTRIES: usize = 64;
+/// Racy-mtime window when filesystem timestamp has zero sub-second component (1 s tick).
+const RACY_MTIME_COARSE: Duration = Duration::from_millis(1_100);
+/// Racy-mtime window when filesystem timestamp has sub-second precision.
+const RACY_MTIME_FINE: Duration = Duration::from_millis(25);
 
 /// Disk cache path inside `config_dir` (`geoipCachePath()`).
 pub fn geoip_cache_path(config_dir: &Path) -> PathBuf {
@@ -50,20 +56,38 @@ struct GeoIpCacheDocument {
     entries: HashMap<String, GeoIpCacheEntry>,
 }
 
-#[derive(Clone)]
-struct DiskGeoIpCache {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileSignature {
+    ino: Option<u64>,
     modified: Option<SystemTime>,
     len: u64,
+}
+
+#[derive(Clone)]
+struct DiskGeoIpCache {
+    sig: FileSignature,
+    racy: bool,
+    last_used: Instant,
     entries: HashMap<String, GeoIpCacheEntry>,
 }
 
 type GeoIpFetchResult = Result<Option<Location>, String>;
-type GeoIpInFlightMap = HashMap<String, watch::Receiver<Option<GeoIpFetchResult>>>;
+
+struct GeoIpInFlightEntry {
+    generation: u64,
+    rx: watch::Receiver<Option<GeoIpFetchResult>>,
+}
+
+#[derive(Default)]
+struct GeoIpInFlightState {
+    next_generation: u64,
+    entries: HashMap<String, GeoIpInFlightEntry>,
+}
 
 struct GeoIpMemoryState {
     disk_cache: Mutex<HashMap<PathBuf, DiskGeoIpCache>>,
     fallback_memory: Mutex<HashMap<String, GeoIpCacheEntry>>,
-    in_flight: Mutex<GeoIpInFlightMap>,
+    in_flight: Mutex<GeoIpInFlightState>,
     negative_backoff: Mutex<HashMap<String, Instant>>,
 }
 
@@ -72,7 +96,7 @@ fn geoip_state() -> &'static GeoIpMemoryState {
     STATE.get_or_init(|| GeoIpMemoryState {
         disk_cache: Mutex::new(HashMap::new()),
         fallback_memory: Mutex::new(HashMap::new()),
-        in_flight: Mutex::new(HashMap::new()),
+        in_flight: Mutex::new(GeoIpInFlightState::default()),
         negative_backoff: Mutex::new(HashMap::new()),
     })
 }
@@ -95,6 +119,7 @@ pub fn reset_geoip_cache() {
         .in_flight
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .entries
         .clear();
     state
         .negative_backoff
@@ -105,26 +130,142 @@ pub fn reset_geoip_cache() {
 
 struct GeoIpInFlightGuard {
     key: String,
+    generation: u64,
+    tx: Option<watch::Sender<Option<GeoIpFetchResult>>>,
+}
+
+impl GeoIpInFlightGuard {
+    fn remove_if_current(&self) {
+        let mut guard = geoip_state()
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard
+            .entries
+            .get(&self.key)
+            .is_some_and(|entry| entry.generation == self.generation)
+        {
+            guard.entries.remove(&self.key);
+        }
+    }
+
+    fn finish(mut self, result: GeoIpFetchResult) {
+        self.remove_if_current();
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result));
+        }
+    }
 }
 
 impl Drop for GeoIpInFlightGuard {
     fn drop(&mut self) {
-        geoip_state()
-            .in_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.key);
+        if self.tx.is_some() {
+            // Remove our entry before dropping `tx` so woken waiters immediately elect one new leader.
+            self.remove_if_current();
+            drop(self.tx.take());
+        }
     }
 }
 
-fn file_signature(path: &Path) -> Option<(Option<SystemTime>, u64)> {
+fn file_signature(path: &Path) -> Option<FileSignature> {
     let meta = std::fs::metadata(path).ok()?;
-    Some((meta.modified().ok(), meta.len()))
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        Some(meta.ino())
+    };
+    #[cfg(not(unix))]
+    let ino = None;
+    Some(FileSignature {
+        ino,
+        modified: meta.modified().ok(),
+        len: meta.len(),
+    })
+}
+
+fn is_racy_mtime(modified: Option<SystemTime>, observed_at: SystemTime) -> bool {
+    let Some(mtime) = modified else {
+        return true;
+    };
+    let subsec = mtime
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let guard = if subsec == 0 {
+        RACY_MTIME_COARSE
+    } else {
+        RACY_MTIME_FINE
+    };
+    match observed_at.duration_since(mtime) {
+        Ok(age) => age < guard,
+        Err(_) => true,
+    }
+}
+
+fn prune_geoip_entries(entries: &mut HashMap<String, GeoIpCacheEntry>, now_ms: i64) {
+    entries.retain(|_, entry| now_ms.saturating_sub(entry.timestamp) < GEOIP_CACHE_TTL_MS);
+    while entries.len() > MAX_CACHE_ENTRIES {
+        let oldest = entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.timestamp)
+            .map(|(k, _)| k.clone());
+        let Some(key) = oldest else {
+            break;
+        };
+        entries.remove(&key);
+    }
+}
+
+fn insert_disk_cache(path: PathBuf, entry: DiskGeoIpCache) {
+    let mut guard = geoip_state()
+        .disk_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.insert(path, entry);
+    while guard.len() > MAX_CACHE_ENTRIES {
+        let oldest = guard
+            .iter()
+            .min_by_key(|(_, cached)| cached.last_used)
+            .map(|(k, _)| k.clone());
+        let Some(key) = oldest else {
+            break;
+        };
+        guard.remove(&key);
+    }
+}
+
+fn insert_fallback_memory(scope_key: String, entry: GeoIpCacheEntry, now_ms: i64) {
+    let mut guard = geoip_state()
+        .fallback_memory
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.insert(scope_key, entry);
+    prune_geoip_entries(&mut guard, now_ms);
+}
+
+fn record_negative_backoff(scope_key: String, until: Instant) {
+    let mut guard = geoip_state()
+        .negative_backoff
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    guard.retain(|_, &mut exp| exp > now);
+    guard.insert(scope_key, until);
+    while guard.len() > MAX_CACHE_ENTRIES {
+        let earliest = guard
+            .iter()
+            .min_by_key(|(_, exp)| **exp)
+            .map(|(k, _)| k.clone());
+        let Some(key) = earliest else {
+            break;
+        };
+        guard.remove(&key);
+    }
 }
 
 fn read_geoip_cache_entries(path: &Path) -> HashMap<String, GeoIpCacheEntry> {
     let state = geoip_state();
-    let Some((modified, len)) = file_signature(path) else {
+    let Some(sig) = file_signature(path) else {
         state
             .disk_cache
             .lock()
@@ -132,12 +273,15 @@ fn read_geoip_cache_entries(path: &Path) -> HashMap<String, GeoIpCacheEntry> {
             .remove(path);
         return HashMap::new();
     };
+    let observed_at = SystemTime::now();
     {
-        let guard = state.disk_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = guard.get(path)
-            && cached.modified == modified
-            && cached.len == len
+        let mut guard = state.disk_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.get_mut(path)
+            && cached.sig == sig
+            && !cached.racy
+            && !is_racy_mtime(sig.modified, observed_at)
         {
+            cached.last_used = Instant::now();
             return cached.entries.clone();
         }
     }
@@ -147,7 +291,7 @@ fn read_geoip_cache_entries(path: &Path) -> HashMap<String, GeoIpCacheEntry> {
     let Ok(doc) = serde_json::from_str::<GeoIpCacheDocument>(&raw) else {
         return HashMap::new();
     };
-    let valid: HashMap<String, GeoIpCacheEntry> = doc
+    let mut valid: HashMap<String, GeoIpCacheEntry> = doc
         .entries
         .into_iter()
         .filter(|(_, entry)| {
@@ -156,18 +300,16 @@ fn read_geoip_cache_entries(path: &Path) -> HashMap<String, GeoIpCacheEntry> {
             })
         })
         .collect();
-    state
-        .disk_cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(
-            path.to_path_buf(),
-            DiskGeoIpCache {
-                modified,
-                len,
-                entries: valid.clone(),
-            },
-        );
+    prune_geoip_entries(&mut valid, Timestamp::now().as_millisecond());
+    insert_disk_cache(
+        path.to_path_buf(),
+        DiskGeoIpCache {
+            sig,
+            racy: is_racy_mtime(sig.modified, observed_at),
+            last_used: Instant::now(),
+            entries: valid.clone(),
+        },
+    );
     valid
 }
 
@@ -180,21 +322,17 @@ fn write_geoip_cache_entry(
 ) {
     let state = geoip_state();
     let Some(file) = cache_file else {
-        state
-            .fallback_memory
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                scope_key.to_owned(),
-                GeoIpCacheEntry {
-                    timestamp: now_ms,
-                    location: location.clone(),
-                },
-            );
+        insert_fallback_memory(
+            scope_key.to_owned(),
+            GeoIpCacheEntry {
+                timestamp: now_ms,
+                location: location.clone(),
+            },
+            now_ms,
+        );
         return;
     };
     let mut entries = read_geoip_cache_entries(file);
-    entries.retain(|_, entry| now_ms.saturating_sub(entry.timestamp) < GEOIP_CACHE_TTL_MS);
     entries.insert(
         entry_key.to_owned(),
         GeoIpCacheEntry {
@@ -202,6 +340,7 @@ fn write_geoip_cache_entry(
             location: location.clone(),
         },
     );
+    prune_geoip_entries(&mut entries, now_ms);
     let doc = GeoIpCacheDocument {
         entries: entries.clone(),
     };
@@ -213,19 +352,17 @@ fn write_geoip_cache_entry(
         std::fs::write(file, body)
     })();
     if wrote.is_ok() {
-        if let Some((modified, len)) = file_signature(file) {
-            state
-                .disk_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(
-                    file.to_path_buf(),
-                    DiskGeoIpCache {
-                        modified,
-                        len,
-                        entries,
-                    },
-                );
+        if let Some(sig) = file_signature(file) {
+            let observed_at = SystemTime::now();
+            insert_disk_cache(
+                file.to_path_buf(),
+                DiskGeoIpCache {
+                    sig,
+                    racy: is_racy_mtime(sig.modified, observed_at),
+                    last_used: Instant::now(),
+                    entries,
+                },
+            );
         }
         state
             .fallback_memory
@@ -233,17 +370,14 @@ fn write_geoip_cache_entry(
             .unwrap_or_else(|e| e.into_inner())
             .remove(scope_key);
     } else {
-        state
-            .fallback_memory
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                scope_key.to_owned(),
-                GeoIpCacheEntry {
-                    timestamp: now_ms,
-                    location: location.clone(),
-                },
-            );
+        insert_fallback_memory(
+            scope_key.to_owned(),
+            GeoIpCacheEntry {
+                timestamp: now_ms,
+                location: location.clone(),
+            },
+            now_ms,
+        );
     }
 }
 
@@ -334,19 +468,22 @@ pub async fn lookup_location_cached<H: HttpClient>(
         }
     }
     {
-        let fallback = state
+        let mut fallback = state
             .fallback_memory
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = fallback.get(&scope_key)
-            && now_ms.saturating_sub(entry.timestamp) < GEOIP_CACHE_TTL_MS
-        {
-            state
-                .negative_backoff
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&scope_key);
-            return Ok(Some(entry.location.clone()));
+        if let Some(entry) = fallback.get(&scope_key) {
+            if now_ms.saturating_sub(entry.timestamp) < GEOIP_CACHE_TTL_MS {
+                let loc = entry.location.clone();
+                drop(fallback);
+                state
+                    .negative_backoff
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&scope_key);
+                return Ok(Some(loc));
+            }
+            fallback.remove(&scope_key);
         }
     }
 
@@ -365,60 +502,53 @@ pub async fn lookup_location_cached<H: HttpClient>(
     }
 
     // Coalesce concurrent requests for the same scope key.
-    let (tx, existing_rx) = {
-        let mut guard = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(rx) = guard.get(&scope_key).cloned() {
-            (None, Some(rx))
-        } else {
-            let (tx, rx) = watch::channel(None::<GeoIpFetchResult>);
-            guard.insert(scope_key.clone(), rx);
-            (Some(tx), None)
-        }
-    };
-    if let Some(mut rx) = existing_rx {
-        if let Ok(result_ref) = rx.wait_for(|v| v.is_some()).await
-            && let Some(res) = result_ref.as_ref()
-        {
-            return match res {
-                Ok(loc) => Ok(loc.clone()),
-                Err(msg) => Err(DaylightError::Http(msg.clone())),
-            };
-        }
-        let (retry_tx, retry_rx) = watch::channel(None::<GeoIpFetchResult>);
-        state
-            .in_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(scope_key.clone(), retry_rx);
-        let _in_flight_guard = GeoIpInFlightGuard {
-            key: scope_key.clone(),
+    loop {
+        let leader_or_waiter = {
+            let mut guard = state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.entries.get(&scope_key) {
+                Err(entry.rx.clone())
+            } else {
+                guard.next_generation = guard.next_generation.wrapping_add(1);
+                let generation = guard.next_generation;
+                let (tx, rx) = watch::channel(None::<GeoIpFetchResult>);
+                guard
+                    .entries
+                    .insert(scope_key.clone(), GeoIpInFlightEntry { generation, rx });
+                Ok(GeoIpInFlightGuard {
+                    key: scope_key.clone(),
+                    generation,
+                    tx: Some(tx),
+                })
+            }
         };
-        return finish_geoip_fetch(
-            http,
-            explicit_ip,
-            cache_file.as_deref(),
-            &scope_key,
-            entry_key,
-            timeout,
-            retry_tx,
-        )
-        .await;
-    }
 
-    let tx = tx.expect("leader always creates watch sender");
-    let _in_flight_guard = GeoIpInFlightGuard {
-        key: scope_key.clone(),
-    };
-    finish_geoip_fetch(
-        http,
-        explicit_ip,
-        cache_file.as_deref(),
-        &scope_key,
-        entry_key,
-        timeout,
-        tx,
-    )
-    .await
+        match leader_or_waiter {
+            Ok(in_flight_guard) => {
+                return finish_geoip_fetch(
+                    http,
+                    explicit_ip,
+                    cache_file.as_deref(),
+                    &scope_key,
+                    entry_key,
+                    timeout,
+                    in_flight_guard,
+                )
+                .await;
+            }
+            Err(mut rx) => {
+                if let Ok(result_ref) = rx.wait_for(|v| v.is_some()).await
+                    && let Some(res) = result_ref.as_ref()
+                {
+                    return match res {
+                        Ok(loc) => Ok(loc.clone()),
+                        Err(msg) => Err(DaylightError::Http(msg.clone())),
+                    };
+                }
+                // Leader was cancelled before completing; loop back to re-acquire under mutex
+                // so only one waiter becomes the new leader.
+            }
+        }
+    }
 }
 
 async fn finish_geoip_fetch<H: HttpClient>(
@@ -428,7 +558,7 @@ async fn finish_geoip_fetch<H: HttpClient>(
     scope_key: &str,
     entry_key: &str,
     timeout: Duration,
-    tx: watch::Sender<Option<GeoIpFetchResult>>,
+    in_flight_guard: GeoIpInFlightGuard,
 ) -> Result<Option<Location>, DaylightError> {
     let state = geoip_state();
     let url = ipwhois_url(explicit_ip);
@@ -454,28 +584,20 @@ async fn finish_geoip_fetch<H: HttpClient>(
                     loc,
                 );
             } else {
-                state
-                    .negative_backoff
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(
-                        scope_key.to_owned(),
-                        Instant::now() + GEOIP_NEGATIVE_BACKOFF,
-                    );
-            }
-            let _ = tx.send(Some(Ok(parsed.clone())));
-            Ok(parsed)
-        }
-        Err(err) => {
-            state
-                .negative_backoff
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(
+                record_negative_backoff(
                     scope_key.to_owned(),
                     Instant::now() + GEOIP_NEGATIVE_BACKOFF,
                 );
-            let _ = tx.send(Some(Err(err.to_string())));
+            }
+            in_flight_guard.finish(Ok(parsed.clone()));
+            Ok(parsed)
+        }
+        Err(err) => {
+            record_negative_backoff(
+                scope_key.to_owned(),
+                Instant::now() + GEOIP_NEGATIVE_BACKOFF,
+            );
+            in_flight_guard.finish(Err(err.to_string()));
             Err(err)
         }
     }
@@ -655,5 +777,240 @@ mod tests {
             None
         );
         assert_eq!(http.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelled_leader_coalesces_waiters_onto_single_retry_and_preserves_live_generation() {
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        struct ControlledGeoHttp {
+            calls: AtomicUsize,
+            first_started: Notify,
+            release_retry: Notify,
+        }
+
+        impl HttpClient for ControlledGeoHttp {
+            async fn get(
+                &self,
+                _url: &str,
+                _headers: &[(&str, &str)],
+            ) -> Result<HttpResponse, DaylightError> {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if call == 1 {
+                    self.first_started.notify_one();
+                    std::future::pending::<()>().await;
+                    unreachable!();
+                }
+                self.release_retry.notified().await;
+                Ok(HttpResponse {
+                    status: 200,
+                    status_text: "OK".into(),
+                    body: json!({
+                        "success": true,
+                        "ip": "203.0.113.99",
+                        "city": "Seattle",
+                        "country_code": "US",
+                        "latitude": 47.6062,
+                        "longitude": -122.3321
+                    })
+                    .to_string(),
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let dir_path = dir.path().to_path_buf();
+        let http = Arc::new(ControlledGeoHttp {
+            calls: AtomicUsize::new(0),
+            first_started: Notify::new(),
+            release_retry: Notify::new(),
+        });
+
+        let leader = tokio::spawn({
+            let http = Arc::clone(&http);
+            let dir_path = dir_path.clone();
+            async move {
+                lookup_location_cached(&*http, None, Some(&dir_path), Duration::from_secs(2)).await
+            }
+        });
+
+        http.first_started.notified().await;
+
+        let waiter1 = tokio::spawn({
+            let http = Arc::clone(&http);
+            let dir_path = dir_path.clone();
+            async move {
+                lookup_location_cached(&*http, None, Some(&dir_path), Duration::from_secs(2)).await
+            }
+        });
+        let waiter2 = tokio::spawn({
+            let http = Arc::clone(&http);
+            let dir_path = dir_path.clone();
+            async move {
+                lookup_location_cached(&*http, None, Some(&dir_path), Duration::from_secs(2)).await
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(http.calls.load(Ordering::SeqCst), 1);
+
+        // Cancel/drop leader mid-flight.
+        leader.abort();
+        let _ = leader.await;
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while http.calls.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Waiters must coalesce onto a single retry (1 cancelled leader + 1 retry = 2, NOT 3).
+        assert_eq!(http.calls.load(Ordering::SeqCst), 2);
+
+        // Dropping a stale guard with generation 0 must NOT remove the live retry entry.
+        let scope_key = format!("{}:self", geoip_cache_path(&dir_path).display());
+        let (stale_tx, _stale_rx) = watch::channel(None::<GeoIpFetchResult>);
+        let stale_guard = GeoIpInFlightGuard {
+            key: scope_key.clone(),
+            generation: 0,
+            tx: Some(stale_tx),
+        };
+        drop(stale_guard);
+        assert!(
+            geoip_state()
+                .in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .contains_key(&scope_key)
+        );
+
+        http.release_retry.notify_waiters();
+        let (r1, r2) = tokio::join!(waiter1, waiter2);
+        let l1 = r1.unwrap().unwrap().unwrap();
+        let l2 = r2.unwrap().unwrap().unwrap();
+        assert_eq!(l1.ll, Some((47.6062, -122.3321)));
+        assert_eq!(l2.ll, Some((47.6062, -122.3321)));
+        assert_eq!(http.calls.load(Ordering::SeqCst), 2);
+        assert!(
+            !geoip_state()
+                .in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .contains_key(&scope_key)
+        );
+    }
+
+    #[tokio::test]
+    async fn same_size_racy_mtime_external_edit_invalidates_geoip_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let http = FakeGeoHttp::new(
+            "https://ipwho.is/",
+            json!({
+                "success": true,
+                "ip": "203.0.113.42",
+                "city": "San Francisco",
+                "region": "California",
+                "country_code": "US",
+                "latitude": 37.7749,
+                "longitude": -122.4194
+            }),
+        );
+
+        let first = lookup_location_cached(&http, None, Some(dir.path()), Duration::from_secs(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.ll, Some((37.7749, -122.4194)));
+
+        // Overwrite immediately in-place with the EXACT same byte length (37.7749 -> 47.7749).
+        let cache_file = geoip_cache_path(dir.path());
+        let before = std::fs::read_to_string(&cache_file).unwrap();
+        let replaced = before.replace("37.7749", "47.7749");
+        assert_eq!(before.len(), replaced.len());
+        std::fs::write(&cache_file, replaced).unwrap();
+
+        let second = lookup_location_cached(&http, None, Some(dir.path()), Duration::from_secs(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.ll, Some((47.7749, -122.4194)));
+        assert_eq!(http.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn geoip_caches_enforce_hard_size_cap() {
+        let now_ms = Timestamp::now().as_millisecond();
+        let now = Instant::now();
+        let loc = Location {
+            city: Some("Test".into()),
+            region: None,
+            country: Some("US".into()),
+            ll: Some((37.0, -122.0)),
+            ip: None,
+        };
+        let mut entries = HashMap::new();
+        for i in 0..(MAX_CACHE_ENTRIES + 20) {
+            entries.insert(
+                format!("198.51.100.{i}"),
+                GeoIpCacheEntry {
+                    timestamp: now_ms - ((MAX_CACHE_ENTRIES + 20 - i) as i64 * 1_000),
+                    location: loc.clone(),
+                },
+            );
+            insert_disk_cache(
+                PathBuf::from(format!("/tmp/geoip-cap-test-{i}.json")),
+                DiskGeoIpCache {
+                    sig: FileSignature {
+                        ino: Some(i as u64),
+                        modified: Some(SystemTime::now()),
+                        len: 100,
+                    },
+                    racy: false,
+                    last_used: now + Duration::from_millis(i as u64),
+                    entries: HashMap::new(),
+                },
+            );
+            insert_fallback_memory(
+                format!("mem:198.51.100.{i}"),
+                GeoIpCacheEntry {
+                    timestamp: now_ms - ((MAX_CACHE_ENTRIES + 20 - i) as i64 * 1_000),
+                    location: loc.clone(),
+                },
+                now_ms,
+            );
+            record_negative_backoff(
+                format!("backoff:198.51.100.{i}"),
+                now + Duration::from_secs(60 + i as u64),
+            );
+        }
+        prune_geoip_entries(&mut entries, now_ms);
+        assert!(entries.len() <= MAX_CACHE_ENTRIES);
+        let state = geoip_state();
+        assert!(
+            state
+                .disk_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len()
+                <= MAX_CACHE_ENTRIES
+        );
+        assert!(
+            state
+                .fallback_memory
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len()
+                <= MAX_CACHE_ENTRIES
+        );
+        assert!(
+            state
+                .negative_backoff
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len()
+                <= MAX_CACHE_ENTRIES
+        );
     }
 }

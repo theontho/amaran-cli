@@ -1155,6 +1155,20 @@ export default class BleHttpController {
               finishReject(new Error(this.formatNodeRequestError(url, err)));
             }
           });
+          res.on('close', () => {
+            if (!settled && !res.complete) {
+              res.socket?.unref();
+              if (timedOut) {
+                finishReject(new Error(`BLE backend request timed out after ${timeoutMs}ms: ${url}`));
+              } else if (aborted) {
+                finishReject(new Error(`BLE backend request aborted: ${url}`));
+              } else {
+                finishReject(
+                  new Error(this.formatNodeRequestError(url, new Error('response stream closed before completion')))
+                );
+              }
+            }
+          });
         }
       );
 
