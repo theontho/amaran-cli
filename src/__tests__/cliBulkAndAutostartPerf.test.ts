@@ -576,6 +576,105 @@ describe('Pure-JS graphSchedule PNG renderer', () => {
       expect(nonWhite).toBeGreaterThan(2000);
     }
   });
+
+  it('normalizes Unicode whitespace (U+202F, U+00A0, U+2009) to ASCII spaces with zero ? fallback glyphs', async () => {
+    const maker = new ScheduleMaker({});
+    const baseSched = await maker.makeSchedule({
+      lat: '40.7',
+      lon: '-74',
+      date: '2025-06-21',
+      intervalMinutes: 60,
+      curves: 'hann',
+      includeSpecialTimes: false,
+      bufferMinutes: 0,
+    });
+
+    const renderWithLabels = async (labelFn: (hour: number) => string, curveName = 'hann') => {
+      const sched = {
+        ...baseSched,
+        curves: [curveName],
+        points: baseSched.points.map((p) => ({
+          ...p,
+          values: new Map([[curveName, p.values.get('hann') ?? { cct: 5000, intensity: 500, lightOutput: 1000 }]]),
+        })),
+      };
+      const spy = vi.spyOn(Date.prototype, 'toLocaleTimeString').mockImplementation(function (this: Date) {
+        return labelFn(this.getHours());
+      });
+      try {
+        return await graphSchedule(sched, { width: 640, height: 320, metrics: 'both' });
+      } finally {
+        spy.mockRestore();
+      }
+    };
+
+    const asciiPng = await renderWithLabels((h) => `${String(h).padStart(2, '0')}:00 AM`, 'hann test curve');
+    const unicodeSpacePng = await renderWithLabels(
+      (h) => `${String(h).padStart(2, '0')}:00${h % 3 === 0 ? '\u202f' : h % 3 === 1 ? '\u00a0' : '\u2009'}AM`,
+      'hann\u202ftest\u00a0curve'
+    );
+    const questionMarkPng = await renderWithLabels((h) => `${String(h).padStart(2, '0')}:00?AM`, 'hann?test?curve');
+
+    expect(unicodeSpacePng).toEqual(asciiPng);
+    expect(unicodeSpacePng).not.toEqual(questionMarkPng);
+  });
+
+  it('clamps fractional positive dimensions to at least 1x1 so PNG IHDR is always valid', async () => {
+    const maker = new ScheduleMaker({});
+    const sched = await maker.makeSchedule({
+      lat: '40.7',
+      lon: '-74',
+      date: '2025-06-21',
+      intervalMinutes: 120,
+      curves: 'hann',
+      includeSpecialTimes: false,
+    });
+
+    const png = await graphSchedule(sched, { width: 0.2, height: 0.2, metrics: 'cct' });
+    expect(png.subarray(0, 8)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    expect(png.subarray(12, 16).toString('ascii')).toBe('IHDR');
+    expect(png.readUInt32BE(16)).toBe(1);
+    expect(png.readUInt32BE(20)).toBe(1);
+  });
+});
+
+describe('ScheduleMaker validation guards', () => {
+  it.each([
+    0,
+    -1,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+  ])('rejects non-positive or non-finite simulationSteps (%s) without hanging', async (badSteps) => {
+    const maker = new ScheduleMaker({});
+    await expect(
+      maker.makeSchedule({
+        lat: '40.7',
+        lon: '-74',
+        date: '2025-06-21',
+        simulationSteps: badSteps,
+        includeSpecialTimes: false,
+      })
+    ).rejects.toThrow(/positive finite/);
+  });
+
+  it.each([
+    0,
+    -5,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+  ])('rejects non-positive or non-finite intervalMinutes (%s) without hanging', async (badInterval) => {
+    const maker = new ScheduleMaker({});
+    await expect(
+      maker.makeSchedule({
+        lat: '40.7',
+        lon: '-74',
+        date: '2025-06-21',
+        intervalMinutes: badInterval,
+        includeSpecialTimes: false,
+      })
+    ).rejects.toThrow(/positive finite/);
+  });
 });
 
 describe('Redundant double-work elimination & service log tail read', () => {

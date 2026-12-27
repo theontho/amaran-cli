@@ -208,7 +208,7 @@ export async function waitForDesktopWebSocket<T>(
   const maxWaitMs = options.maxWaitMs ?? 5000;
   const backoffMs = options.backoffMs ?? [50, 100, 200];
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  const now = options.now ?? (() => Date.now());
+  const now = options.now ?? (() => performance.now());
   const deadline = now() + maxWaitMs;
   let attempt = 0;
 

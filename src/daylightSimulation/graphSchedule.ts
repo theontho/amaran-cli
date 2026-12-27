@@ -33,6 +33,11 @@ const TEXT_COLOR: Rgb = [102, 102, 102];
 const GRID_COLOR: Rgb = [225, 225, 225];
 const AXIS_COLOR: Rgb = [120, 120, 120];
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const UNICODE_SPACE_RE = /[\u00a0\u202f\u2009]/g;
+
+function normalizeText(text: string): string {
+  return text.replace(UNICODE_SPACE_RE, ' ');
+}
 
 // Crisp 5x7 ASCII bitmap font (each glyph is 7 rows of 5-bit masks, MSB on the left).
 const FONT_5X7: Record<string, readonly number[]> = {
@@ -348,16 +353,18 @@ class Canvas2D {
   }
 
   measureText(text: string, scale = 1): number {
-    if (!text) return 0;
-    return text.length * 6 * scale - scale;
+    const normalized = normalizeText(text);
+    if (!normalized) return 0;
+    return normalized.length * 6 * scale - scale;
   }
 
   drawText(text: string, x: number, y: number, color: Rgb, scale = 1): void {
+    const normalized = normalizeText(text);
     const startX = Math.round(x);
     const startY = Math.round(y);
     const [r, g, b] = color;
-    for (let i = 0; i < text.length; i++) {
-      const glyph = FONT_5X7[text[i]] ?? FONT_5X7['?'];
+    for (let i = 0; i < normalized.length; i++) {
+      const glyph = FONT_5X7[normalized[i]] ?? FONT_5X7['?'];
       const gx = startX + i * 6 * scale;
       for (let row = 0; row < 7; row++) {
         const bits = glyph[row];
@@ -377,12 +384,13 @@ class Canvas2D {
   }
 
   drawTextVertical(text: string, centerX: number, centerY: number, color: Rgb, direction: 'ccw' | 'cw'): void {
-    const textW = this.measureText(text, 1);
+    const normalized = normalizeText(text);
+    const textW = this.measureText(normalized, 1);
     const halfW = Math.floor(textW / 2);
     const halfH = 3;
     const [r, g, b] = color;
-    for (let i = 0; i < text.length; i++) {
-      const glyph = FONT_5X7[text[i]] ?? FONT_5X7['?'];
+    for (let i = 0; i < normalized.length; i++) {
+      const glyph = FONT_5X7[normalized[i]] ?? FONT_5X7['?'];
       const localX = i * 6 - halfW;
       for (let row = 0; row < 7; row++) {
         const bits = glyph[row];
@@ -623,14 +631,15 @@ function drawPanel(
 export async function graphSchedule(schedule: Schedule, options: GraphScheduleOptions = {}): Promise<Buffer> {
   const rawWidth = options.width ?? 1200;
   const rawHeight = options.height ?? 600;
-  const width = Number.isFinite(rawWidth) && rawWidth > 0 ? Math.min(16384, Math.round(rawWidth)) : 1200;
-  const height = Number.isFinite(rawHeight) && rawHeight > 0 ? Math.min(16384, Math.round(rawHeight)) : 600;
+  const width = Number.isFinite(rawWidth) && rawWidth > 0 ? Math.max(1, Math.min(16384, Math.round(rawWidth))) : 1200;
+  const height =
+    Number.isFinite(rawHeight) && rawHeight > 0 ? Math.max(1, Math.min(16384, Math.round(rawHeight))) : 600;
   const metrics = options.metrics || 'both';
 
   const series: ChartSeries[] = [];
   const labels: string[] = schedule.points.map((p) => {
     if (p.time.getMinutes() === 0) {
-      return p.time.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+      return normalizeText(p.time.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }));
     }
     return '';
   });

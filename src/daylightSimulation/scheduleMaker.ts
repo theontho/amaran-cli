@@ -151,6 +151,9 @@ export class ScheduleMaker {
     let intervalMs = (options.intervalMinutes ?? 30) * 60 * 1000;
 
     if (options.simulationSteps !== undefined) {
+      if (!Number.isFinite(options.simulationSteps) || options.simulationSteps <= 0) {
+        throw new Error('Simulation steps must be a positive finite number');
+      }
       const nightEnd = times.nightEnd;
       const night = times.night;
       if (!nightEnd || !night || Number.isNaN(nightEnd.getTime()) || Number.isNaN(night.getTime())) {
@@ -172,6 +175,10 @@ export class ScheduleMaker {
 
       if (!genStart) genStart = new Date(minTime - bufferMs);
       if (!genEnd) genEnd = new Date(maxTime + bufferMs);
+    }
+
+    if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
+      throw new Error('Schedule interval must be a positive finite number');
     }
 
     const allTimeStamps = new Set<number>();
