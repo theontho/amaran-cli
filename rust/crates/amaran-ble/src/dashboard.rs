@@ -8,6 +8,7 @@ use std::time::SystemTime;
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use axum::body::Bytes;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
@@ -1067,11 +1068,22 @@ impl DashboardStatus {
     }
 }
 
+#[derive(Serialize)]
+struct OkEnvelope<'a, T: Serialize> {
+    ok: bool,
+    result: &'a T,
+}
+
 #[derive(Debug)]
 struct StoreState {
     settings: DashboardSettings,
     status: Option<DashboardStatus>,
     persisted_status: Option<DashboardStatus>,
+    settings_generation: u64,
+    settings_ok_json: Option<(u64, Bytes)>,
+    status_generation: u64,
+    status_ok_json: Option<(u64, Bytes)>,
+    status_sse_frame: Option<(u64, Bytes)>,
 }
 
 /// Dashboard settings and last status, persisted beside the mesh state.
@@ -1123,6 +1135,11 @@ impl DashboardStore {
                 settings,
                 status,
                 persisted_status,
+                settings_generation: 1,
+                settings_ok_json: None,
+                status_generation: 1,
+                status_ok_json: None,
+                status_sse_frame: None,
             }),
             write_lock: Mutex::new(()),
             settings_file,
@@ -1132,6 +1149,22 @@ impl DashboardStore {
 
     pub fn settings(&self) -> DashboardSettings {
         self.state.read().unwrap().settings.clone()
+    }
+
+    /// Pre-serialized immutable `{"ok":true,"result":...}` payload for `GET /dashboard/settings`.
+    pub fn settings_ok_json(&self) -> Result<Bytes> {
+        let mut state = self.state.lock().unwrap();
+        if let Some((generation, ref bytes)) = state.settings_ok_json
+            && generation == state.settings_generation
+        {
+            return Ok(bytes.clone());
+        }
+        let bytes = Bytes::from(serde_json::to_vec(&OkEnvelope {
+            ok: true,
+            result: &state.settings,
+        })?);
+        state.settings_ok_json = Some((state.settings_generation, bytes.clone()));
+        Ok(bytes)
     }
 
     pub fn update_settings(
@@ -1166,12 +1199,54 @@ impl DashboardStore {
         if let Some(file) = &self.settings_file {
             atomic_json(file, &next)?;
         }
-        self.state.write().unwrap().settings = next.clone();
+        {
+            let mut state = self.state.write().unwrap();
+            state.settings = next.clone();
+            state.settings_generation = state.settings_generation.wrapping_add(1);
+            state.settings_ok_json = None;
+        }
         Ok(next)
     }
 
     pub fn status(&self) -> Option<DashboardStatus> {
         self.state.read().unwrap().status.clone()
+    }
+
+    /// Pre-serialized immutable `{"ok":true,"result":...}` payload for `GET /dashboard/status-cache`.
+    pub fn status_ok_json(&self) -> Result<Option<Bytes>> {
+        let mut state = self.state.lock().unwrap();
+        let Some(status) = state.status.as_ref() else {
+            return Ok(None);
+        };
+        if let Some((generation, ref bytes)) = state.status_ok_json
+            && generation == state.status_generation
+        {
+            return Ok(Some(bytes.clone()));
+        }
+        let bytes = Bytes::from(serde_json::to_vec(&OkEnvelope {
+            ok: true,
+            result: status,
+        })?);
+        state.status_ok_json = Some((state.status_generation, bytes.clone()));
+        Ok(Some(bytes))
+    }
+
+    /// Pre-serialized immutable `event: status\ndata: ...\n\n` SSE frame for `/events`.
+    pub fn status_sse_frame(&self) -> Option<Bytes> {
+        let mut state = self.state.lock().unwrap();
+        let status = state.status.as_ref()?;
+        if let Some((generation, ref bytes)) = state.status_sse_frame
+            && generation == state.status_generation
+        {
+            return Some(bytes.clone());
+        }
+        let mut buf = Vec::with_capacity(256);
+        buf.extend_from_slice(b"event: status\ndata: ");
+        serde_json::to_writer(&mut buf, status).ok()?;
+        buf.extend_from_slice(b"\n\n");
+        let bytes = Bytes::from(buf);
+        state.status_sse_frame = Some((state.status_generation, bytes.clone()));
+        Some(bytes)
     }
 
     pub fn save_status(&self, status: DashboardStatus) -> Result<DashboardStatus> {
@@ -1192,6 +1267,9 @@ impl DashboardStore {
             state.persisted_status = Some(status.clone());
         }
         state.status = Some(status.clone());
+        state.status_generation = state.status_generation.wrapping_add(1);
+        state.status_ok_json = None;
+        state.status_sse_frame = None;
         Ok(status)
     }
 }

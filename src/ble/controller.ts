@@ -245,6 +245,11 @@ export class VerifiedController {
   private readonly disconnected = new Set<string>();
   private cachedLightsRef?: MeshLight[];
   private lightsByKey = new Map<string, MeshLight>();
+  private _healthGeneration = 1;
+
+  get healthGeneration(): number {
+    return this._healthGeneration;
+  }
 
   constructor(
     readonly config: MeshConfig,
@@ -285,6 +290,7 @@ export class VerifiedController {
       const candidate = desktopDeviceKeys(database, this.config);
       const previous = this.config.lights;
       this.config.lights = candidate.lights;
+      this._healthGeneration++;
       try {
         const configuration = this.link.configuration.bind(this.link);
         await mapBounded(candidate.lights, MESH_PIPELINE_WIDTH, (light) =>
@@ -293,6 +299,7 @@ export class VerifiedController {
         persist(this.config);
       } catch (error) {
         this.config.lights = previous;
+        this._healthGeneration++;
         throw error;
       }
       return candidate.lights.length;
@@ -338,6 +345,7 @@ export class VerifiedController {
     if (disconnected) this.disconnected.add(key);
     else this.disconnected.delete(key);
     this.history?.setDisconnected?.(key, disconnected);
+    this._healthGeneration++;
   }
   connectedLightKeys(): string[] {
     return this.config.lights.filter((light) => !this.isDisconnected(light.key)).map((light) => light.key);

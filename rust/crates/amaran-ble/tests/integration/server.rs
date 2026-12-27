@@ -1949,3 +1949,294 @@ async fn auto_cct_batch_endpoint_and_group_all_info_routes() {
     assert!(group_body["result"].get("desk").is_some());
     assert!(group_body["result"].get("back").is_some());
 }
+
+#[tokio::test(start_paused = true)]
+async fn snapshot_caches_invalidate_immediately_on_every_mutation() {
+    use amaran_ble::dashboard::DashboardStatus;
+    use amaran_ble::library::{Collection, ImportEntry, ImportGroup, LibraryEntry, LibraryImport};
+    use indexmap::IndexMap;
+
+    let cfg = config();
+    let link = FakeLink::new(&cfg);
+    let library = Arc::new(LocalLibrary::in_memory());
+    let controller = VerifiedController::new(
+        shared_config(cfg),
+        link.clone() as Arc<dyn MeshLink>,
+        Some(library.clone()),
+    );
+    let server = BleServer::new(
+        controller.clone(),
+        library.clone(),
+        ServerOptions::default(),
+    )
+    .unwrap();
+    let api = Api {
+        router: server.router(),
+        server,
+        link,
+        controller,
+    };
+
+    // Prime all read caches.
+    let h0 = api.get("/health").await.json();
+    assert_eq!(h0["connected"], true);
+    assert_eq!(h0["groups"].as_array().unwrap().len(), 0);
+    assert_eq!(h0["lights"][0]["disconnected"], false);
+    assert_eq!(
+        api.get("/dashboard/settings").await.json()["result"]["title"],
+        "Amaran Control"
+    );
+    assert_eq!(
+        api.get("/library/scenes").await.json()["result"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        api.get("/groups").await.json()["result"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // 1. Dashboard settings update invalidates /dashboard/settings.
+    assert_eq!(
+        api.post("/dashboard/settings", json!({"title": "Studio A"}))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        api.get("/dashboard/settings").await.json()["result"]["title"],
+        "Studio A"
+    );
+
+    // 2. Dashboard status update invalidates /dashboard/status-cache and /events initial frame.
+    let make_status = |intensity: u32, ts: &str| {
+        let mut lighting = IndexMap::new();
+        let mut st = initial_state();
+        st.intensity = intensity;
+        st.observed_at = ts.into();
+        lighting.insert("desk".into(), st);
+        DashboardStatus {
+            version: 1,
+            updated_at: ts.into(),
+            connected: true,
+            lighting,
+            fans: IndexMap::new(),
+            simulated_cct: IndexMap::new(),
+            estimated_lux: IndexMap::new(),
+        }
+    };
+    api.server
+        .dashboard()
+        .save_status(make_status(400, "2026-01-01T12:00:00.000Z"))
+        .unwrap();
+    assert_eq!(
+        api.get("/dashboard/status-cache").await.json()["result"]["lighting"]["desk"]["intensity"],
+        400
+    );
+    api.server
+        .dashboard()
+        .save_status(make_status(750, "2026-01-01T12:00:05.000Z"))
+        .unwrap();
+    assert_eq!(
+        api.get("/dashboard/status-cache").await.json()["result"]["lighting"]["desk"]["intensity"],
+        750
+    );
+    let mut sse_resp = api
+        .router
+        .clone()
+        .oneshot(
+            Request::get("/events")
+                .header("host", "127.0.0.1:2708")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let frame = sse_resp.body_mut().frame().await.unwrap().unwrap();
+    let frame_text = String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap();
+    assert!(frame_text.contains("event: status\n") && frame_text.contains("\"intensity\":750"));
+
+    // 3. Library scene save, delete, and import invalidate /library/scenes.
+    let saved = api
+        .post("/library/scenes", json!({"name": "Evening"}))
+        .await
+        .json();
+    let scene_id = saved["result"]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        api.get("/library/scenes").await.json()["result"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        api.call("DELETE", &format!("/library/scenes/{scene_id}"), None, &[])
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        api.get("/library/scenes").await.json()["result"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // 4. Group create, add member, rename, delete invalidate both /groups and /health.
+    let grp = api.post("/groups", json!({"name": "Studio"})).await.json();
+    let grp_id = grp["result"]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        api.get("/groups").await.json()["result"][0]["name"],
+        "Studio"
+    );
+    assert_eq!(
+        api.get("/health").await.json()["groups"][0]["name"],
+        "Studio"
+    );
+
+    assert_eq!(
+        api.post(
+            &format!("/groups/{grp_id}/members"),
+            json!({"member": "desk"})
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        api.get("/groups").await.json()["result"][0]["members"],
+        json!(["desk"])
+    );
+    assert_eq!(
+        api.get("/health").await.json()["groups"][0]["members"],
+        json!(["desk"])
+    );
+
+    assert_eq!(
+        api.post(
+            &format!("/groups/{grp_id}/rename"),
+            json!({"name": "Stage"})
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        api.get("/groups").await.json()["result"][0]["name"],
+        "Stage"
+    );
+    assert_eq!(
+        api.get("/health").await.json()["groups"][0]["name"],
+        "Stage"
+    );
+
+    assert_eq!(
+        api.call("DELETE", &format!("/groups/{grp_id}"), None, &[])
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        api.get("/groups").await.json()["result"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        api.get("/health").await.json()["groups"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // 5. Library import invalidates /library/scenes, /groups, and /health.
+    let mut imported_states = IndexMap::new();
+    imported_states.insert("desk".into(), initial_state());
+    library
+        .import_library(
+            &LibraryImport {
+                groups: vec![ImportGroup {
+                    id: "group:imported".into(),
+                    name: "Imported Group".into(),
+                    members: vec!["desk".into()],
+                }],
+                entries: vec![ImportEntry {
+                    collection: Collection::Scenes,
+                    entry: LibraryEntry {
+                        id: "scene-imported".into(),
+                        name: "Imported Scene".into(),
+                        states: imported_states,
+                    },
+                }],
+            },
+            true,
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        api.get("/library/scenes").await.json()["result"][0]["name"],
+        "Imported Scene"
+    );
+    assert_eq!(
+        api.get("/groups").await.json()["result"][0]["name"],
+        "Imported Group"
+    );
+    assert_eq!(
+        api.get("/health").await.json()["groups"][0]["name"],
+        "Imported Group"
+    );
+
+    // 6. Light disconnect / reconnect invalidates /health immediately.
+    assert_eq!(
+        api.post("/lights/desk/disconnect", json!({})).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        api.get("/health").await.json()["lights"][0]["disconnected"],
+        true
+    );
+    assert_eq!(
+        api.post("/lights/desk/reconnect", json!({"force": true}))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        api.get("/health").await.json()["lights"][0]["disconnected"],
+        false
+    );
+
+    // 7. BLE connection readiness & connectionStatus changes invalidate /health immediately.
+    api.link.set_ready(false);
+    *api.link.status.lock().unwrap() = Some(ConnectionStatus {
+        state: ConnectionState::Offline,
+        next_retry_at: 42_000,
+        last_error: Some("radio reset".into()),
+        reset_required: false,
+    });
+    let offline = api.get("/health").await.json();
+    assert_eq!(offline["connected"], false);
+    assert_eq!(offline["connection"]["state"], "offline");
+    assert_eq!(offline["connection"]["lastError"], "radio reset");
+
+    api.link.set_ready(true);
+    *api.link.status.lock().unwrap() = Some(ConnectionStatus {
+        state: ConnectionState::Connected,
+        next_retry_at: 0,
+        last_error: None,
+        reset_required: false,
+    });
+    let online = api.get("/health").await.json();
+    assert_eq!(online["connected"], true);
+    assert_eq!(online["connection"]["state"], "connected");
+
+    api.server.stop_monitoring();
+}

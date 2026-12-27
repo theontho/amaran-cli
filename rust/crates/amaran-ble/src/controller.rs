@@ -386,6 +386,7 @@ struct Inner {
     default_manual_override_minutes: Mutex<Option<f64>>,
     automatic_off: Mutex<HashSet<String>>,
     disconnected: Mutex<HashSet<String>>,
+    health_generation: AtomicU64,
     reach: Mutex<Reachability>,
 }
 
@@ -500,6 +501,7 @@ impl VerifiedController {
                 default_manual_override_minutes: Mutex::new(Some(DEFAULT_MANUAL_OVERRIDE_MINUTES)),
                 automatic_off: Mutex::new(HashSet::new()),
                 disconnected: Mutex::new(HashSet::new()),
+                health_generation: AtomicU64::new(1),
                 reach: Mutex::new(Reachability::default()),
             }),
         }
@@ -507,6 +509,11 @@ impl VerifiedController {
 
     pub fn link(&self) -> &Arc<dyn MeshLink> {
         &self.inner.link
+    }
+
+    /// Monotonic counter incremented on mesh config or fixture disconnect changes.
+    pub fn health_generation(&self) -> u64 {
+        self.inner.health_generation.load(Ordering::Acquire)
     }
 
     /// A snapshot of the mesh configuration.
@@ -560,6 +567,7 @@ impl VerifiedController {
         if let Some(history) = &self.inner.history {
             history.set_disconnected(key, disconnected)?;
         }
+        self.inner.health_generation.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
@@ -5380,6 +5388,7 @@ impl VerifiedController {
                 &mut this.inner.config.write().unwrap().lights,
                 candidate.lights.clone(),
             );
+            this.inner.health_generation.fetch_add(1, Ordering::AcqRel);
             let verified = async {
                 let link = this.inner.link.clone();
                 try_map_bounded(candidate.lights.clone(), MESH_PIPELINE_WIDTH, |light| {
@@ -5392,6 +5401,7 @@ impl VerifiedController {
             .await;
             if let Err(error) = verified {
                 this.inner.config.write().unwrap().lights = previous;
+                this.inner.health_generation.fetch_add(1, Ordering::AcqRel);
                 return Err(error);
             }
             Ok(candidate.lights.len())

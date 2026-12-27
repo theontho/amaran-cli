@@ -135,25 +135,45 @@ export class LocalLibrary implements SteadyHistory {
     disconnected: {},
   };
   private readonly filename?: string;
+  private generation = 1;
+  private _healthGeneration = 1;
+  private listJsonCache: Partial<Record<LibraryCollection, { generation: number; buffer: Buffer }>> = {};
+  private groupsJsonCache?: { generation: number; buffer: Buffer };
   constructor(directory?: string) {
     if (directory) {
       this.filename = path.join(directory, 'library.json');
       if (existsSync(this.filename)) this.data = Schema.parse(JSON.parse(readFileSync(this.filename, 'utf8')));
     }
   }
+  get healthGeneration(): number {
+    return this._healthGeneration;
+  }
   private commitStructural(next: z.infer<typeof Schema>): void {
     if (this.filename) atomicJson(this.filename, next);
     this.data = next;
+    this.generation++;
+    this._healthGeneration++;
+    this.listJsonCache = {};
+    this.groupsJsonCache = undefined;
   }
-  private commitRuntime(next: z.infer<typeof Schema>): void {
+  private commitRuntime(next: z.infer<typeof Schema>, disconnectedChanged: boolean): void {
     if (this.filename) atomicJson(this.filename, next);
     this.data = next;
+    if (disconnectedChanged) this._healthGeneration++;
   }
   private assertLimit(items: readonly unknown[]): void {
     if (items.length > MAX_COLLECTION_ENTRIES) CollectionLengthSchema.parse(items);
   }
   list(collection: LibraryCollection): LibraryEntry[] {
     return structuredClone(this.data[collection]);
+  }
+  /** Pre-serialized immutable `{"ok":true,"result":[...]}` JSON payload for `GET /library/<collection>`. */
+  listJson(collection: LibraryCollection): Buffer {
+    const cached = this.listJsonCache[collection];
+    if (cached && cached.generation === this.generation) return cached.buffer;
+    const buffer = Buffer.from(JSON.stringify({ ok: true, result: this.data[collection] }), 'utf8');
+    this.listJsonCache[collection] = { generation: this.generation, buffer };
+    return buffer;
   }
   find(collection: LibraryCollection, key: string): LibraryEntry {
     const entry = this.data[collection].find(
@@ -188,6 +208,15 @@ export class LocalLibrary implements SteadyHistory {
   }
   groups(): z.infer<typeof Group>[] {
     return structuredClone(this.data.groups);
+  }
+  /** Pre-serialized immutable `{"ok":true,"result":[...]}` JSON payload for `GET /groups`. */
+  groupsJson(): Buffer {
+    if (this.groupsJsonCache && this.groupsJsonCache.generation === this.generation) {
+      return this.groupsJsonCache.buffer;
+    }
+    const buffer = Buffer.from(JSON.stringify({ ok: true, result: this.data.groups }), 'utf8');
+    this.groupsJsonCache = { generation: this.generation, buffer };
+    return buffer;
   }
   group(key: string): z.infer<typeof Group> {
     const group = this.data.groups.find((item) => item.id === key || item.name.toLowerCase() === key.toLowerCase());
@@ -384,13 +413,16 @@ export class LocalLibrary implements SteadyHistory {
     }
 
     if (!steady && !overrides && !automaticOff && !disconnected) return;
-    this.commitRuntime({
-      ...this.data,
-      ...(steady ? { steady } : {}),
-      ...(overrides ? { overrides } : {}),
-      ...(automaticOff ? { automaticOff } : {}),
-      ...(disconnected ? { disconnected } : {}),
-    });
+    this.commitRuntime(
+      {
+        ...this.data,
+        ...(steady ? { steady } : {}),
+        ...(overrides ? { overrides } : {}),
+        ...(automaticOff ? { automaticOff } : {}),
+        ...(disconnected ? { disconnected } : {}),
+      },
+      !!disconnected
+    );
   }
   saveSteady(key: string, state: FixtureState): void {
     this.updateRuntime({ steady: { [key]: state } });

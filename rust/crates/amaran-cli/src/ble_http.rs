@@ -99,6 +99,18 @@ fn error_or(value: &Value, fallback: &str) -> String {
     }
 }
 
+fn is_plain_http_loopback(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    parsed.host_str().is_some_and(|host| {
+        host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
+    })
+}
+
 pub struct BleHttp {
     base_url: String,
     api_key: Option<String>,
@@ -110,17 +122,21 @@ pub struct BleHttp {
 
 impl BleHttp {
     pub fn new(base_url: &str, api_key: Option<String>) -> Self {
-        // The daemon is plain HTTP on loopback; TLS only matters if bleUrl points at https.
+        let base_url = trim_trailing_slashes(base_url).to_string();
+        // The daemon is plain HTTP on loopback; TLS only matters for https or non-loopback
+        // http:// reverse proxies that may redirect to https://.
         // ring keeps the binary small and builds without a C toolchain (aws-lc-rs needs one).
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         // Node's fetch ignores proxy environment variables; so does this client.
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        // Skip system TLS root loading only for plain-HTTP loopback URLs.
+        let mut builder = reqwest::Client::builder().no_proxy();
+        if is_plain_http_loopback(&base_url) {
+            builder = builder.tls_certs_only([]);
+        }
+        let client = builder.build().unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            base_url: trim_trailing_slashes(base_url).to_string(),
+            base_url,
             api_key,
             client,
             devices: Vec::new(),
@@ -1853,5 +1869,42 @@ mod tests {
         assert_eq!(record["work_mode"], json!("effect"));
         assert_eq!(record["effect_type"], json!("fire"));
         assert!(state_record(Some(&json!({"sleep": false}))).is_err());
+    }
+
+    #[test]
+    fn detects_plain_http_loopback_urls() {
+        for loopback in [
+            "http://localhost",
+            "http://localhost:2708",
+            "HTTP://LOCALHOST:2708/api",
+            "  http://127.0.0.1:2708 ",
+            "http://127.0.0.1",
+            "http://[::1]",
+            "http://[::1]:2708",
+            "http://[0:0:0:0:0:0:0:1]:2708",
+        ] {
+            assert!(
+                is_plain_http_loopback(loopback),
+                "expected loopback for {loopback}"
+            );
+        }
+        for non_loopback in [
+            "https://localhost:2708",
+            "HTTPS://127.0.0.1:2708",
+            "https://[::1]:2708",
+            "http://proxy.example.com",
+            "http://proxy.example.com:2708",
+            "http://192.168.1.50:2708",
+            "http://localhost.example.com:2708",
+            "http://127.0.0.1.example.com:2708",
+            "http://localhost@evil.example.com:2708",
+            "not-a-url",
+            "",
+        ] {
+            assert!(
+                !is_plain_http_loopback(non_loopback),
+                "expected non-loopback for {non_loopback}"
+            );
+        }
     }
 }

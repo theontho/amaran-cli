@@ -94,9 +94,10 @@ export async function serveBle(port = 2708, debug = false, dashboardDir?: string
     if (stopping) return;
     stopping = true;
     clearInterval(recovery);
-    await circadian.stop();
     server.stopMonitoring();
+    await circadian.stop();
     await server.stopPrograms();
+    server.closeStreams();
     server.close();
     server.closeIdleConnections();
     await controller.stop();

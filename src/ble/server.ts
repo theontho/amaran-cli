@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { DEFAULT_MAX_LUX_BY_MODEL, type MaxLuxCalibration, modifierLuxFor } from '../config.js';
 import type { CircadianDashboardStatus, CircadianScheduleTable } from '../daylightSimulation/dashboardStatus.js';
 import { DeadlineError, deadline } from './async.js';
-import { BleUnavailableError } from './availability.js';
+import { BleUnavailableError, type ConnectionStatus } from './availability.js';
 import {
   capabilities,
   MAX_OVERRIDE_MINUTES,
@@ -26,18 +26,167 @@ import { Programs } from './programs.js';
 import type { MeshConfig } from './storage.js';
 import { parseFanMode, validateFanRpm } from './telink.js';
 
-async function bodyOf(request: IncomingMessage, maximum = 4096): Promise<Record<string, unknown>> {
-  let size = 0;
-  const chunks: Buffer[] = [];
-  for await (const chunk of request) {
-    size += chunk.length;
-    if (size > maximum) throw new Error(`Request body exceeds ${maximum} bytes`);
-    chunks.push(Buffer.from(chunk));
-  }
-  const raw = Buffer.concat(chunks).toString('utf8');
-  const value: unknown = raw ? JSON.parse(raw) : {};
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Expected a JSON object');
-  return value as Record<string, unknown>;
+export function bodyOf(request: IncomingMessage, maximum = 4096): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    let first: Buffer | undefined;
+    let chunks: Buffer[] | undefined;
+    let settled = false;
+
+    const cleanup = () => {
+      request.removeListener('data', onData);
+      request.removeListener('end', onEnd);
+      request.removeListener('error', onError);
+      request.removeListener('aborted', onAborted);
+      request.removeListener('close', onClose);
+    };
+
+    const fail = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+
+    const onData = (chunk: Buffer | string) => {
+      if (settled) return;
+      const buffer = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+      size += buffer.length;
+      if (size > maximum) {
+        fail(new Error(`Request body exceeds ${maximum} bytes`));
+        return;
+      }
+      if (first === undefined) {
+        first = buffer;
+      } else {
+        if (!chunks) chunks = [first];
+        chunks.push(buffer);
+      }
+    };
+
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try {
+        const raw =
+          size === 0 ? '' : chunks ? Buffer.concat(chunks, size).toString('utf8') : (first?.toString('utf8') ?? '');
+        const value: unknown = raw ? JSON.parse(raw) : {};
+        if (!value || typeof value !== 'object' || Array.isArray(value)) {
+          reject(new Error('Expected a JSON object'));
+          return;
+        }
+        resolve(value as Record<string, unknown>);
+      } catch (error) {
+        reject(error);
+      }
+    };
+
+    const onError = (error: Error) => fail(error);
+    const onAborted = () => fail(new Error('Request aborted'));
+    const onClose = () => {
+      if (!request.complete) fail(new Error('Request aborted'));
+    };
+
+    if (request.destroyed && !request.complete) {
+      fail(new Error('Request aborted'));
+      return;
+    }
+
+    request.on('data', onData);
+    request.once('end', onEnd);
+    request.once('error', onError);
+    request.once('aborted', onAborted);
+    request.once('close', onClose);
+  });
+}
+
+const TargetsSchema = z.union([z.literal('all'), z.array(z.string()).min(1)]);
+const DashboardAuthBodySchema = z.object({ apiKey: z.string() }).strict();
+const DesktopImportBodySchema = z
+  .object({
+    database: z.string(),
+    prefix: z.string().optional(),
+    apply: z.boolean().default(false),
+    replace: z.boolean().default(false),
+    allowPartial: z.boolean().default(false),
+  })
+  .strict();
+const MeshKeysBodySchema = z.object({ database: z.string() }).strict();
+const OverridesBodySchema = z
+  .object({
+    targets: TargetsSchema,
+    minutes: z.union([z.number().min(0).max(MAX_OVERRIDE_MINUTES), z.literal('never'), z.null()]).optional(),
+  })
+  .strict();
+const TransitionBodySchema = z
+  .object({
+    targets: TargetsSchema,
+    action: z.enum(['cct', 'hsi', 'brightness']),
+    args: z.record(z.unknown()),
+    seconds: z.number().min(0.5).max(20),
+  })
+  .strict();
+const EmptyObjectBodySchema = z.object({}).strict();
+const ReconnectBodySchema = z.object({ force: z.boolean().optional() }).strict();
+const FansBodySchema = z
+  .object({
+    targets: TargetsSchema,
+    mode: z.union([z.string(), z.number()]).optional(),
+    rpm: z.number().int().min(0).max(65535).optional(),
+  })
+  .strict();
+const BatchBodySchema = z
+  .object({
+    targets: TargetsSchema,
+    action: z.string(),
+    args: z.record(z.unknown()),
+    broadcast: z.boolean().optional(),
+  })
+  .strict();
+const FadeBodySchema = z
+  .object({
+    targets: TargetsSchema,
+    brightness: z.number().min(0).max(100),
+    seconds: z.number().min(0.5).max(20),
+  })
+  .strict();
+const LibraryRecallBodySchema = z
+  .object({ target: z.string().optional(), seconds: z.number().min(0.5).max(20).optional() })
+  .strict();
+const LibrarySaveBodySchema = z
+  .object({
+    name: z.string().optional(),
+    keys: TargetsSchema.optional(),
+  })
+  .strict();
+const GroupNativeBodySchema = z
+  .object({
+    action: z.enum(['enable', 'sync', 'disable']),
+    address: z.number().int().min(0xc000).max(0xfeff).optional(),
+  })
+  .strict();
+const GroupMembersBodySchema = z.object({ member: z.string(), remove: z.boolean().optional() }).strict();
+const GroupNameBodySchema = z.object({ name: z.string() }).strict();
+const LightFanBodySchema = z
+  .object({
+    mode: z.union([z.string(), z.number()]).optional(),
+    rpm: z.number().int().min(0).max(65535).optional(),
+  })
+  .strict();
+
+const SSE_CONNECTED_FRAME = Buffer.from(': connected\n\n', 'utf8');
+const SSE_KEEPALIVE_FRAME = Buffer.from(': keepalive\n\n', 'utf8');
+
+function sameConnectionStatus(a: ConnectionStatus | undefined, b: ConnectionStatus | undefined): boolean {
+  if (a === undefined && b === undefined) return true;
+  if (a === undefined || b === undefined) return false;
+  return (
+    a.state === b.state &&
+    a.nextRetryAt === b.nextRetryAt &&
+    a.lastError === b.lastError &&
+    a.resetRequired === b.resetRequired
+  );
 }
 
 const SESSION_COOKIE = 'amaran_session';
@@ -167,6 +316,7 @@ export function createBleServer(
     ];
   };
   const programs = new Programs(controller, fanTargets);
+  let streamsClosed = false;
   const readyListeners = new Set<() => void>();
   const notifyReadyListeners = () => {
     for (const listener of [...readyListeners]) listener();
@@ -177,7 +327,7 @@ export function createBleServer(
     if (!ready) onLinkDisconnected?.();
   });
   const waitForReady = async (waitMs: number, signal?: AbortSignal): Promise<void> => {
-    if (waitMs <= 0 || controller.link.ready || signal?.aborted) return;
+    if (waitMs <= 0 || controller.link.ready || streamsClosed || signal?.aborted) return;
     await new Promise<void>((resolve) => {
       let settled = false;
       let fallback: ReturnType<typeof setInterval> | undefined;
@@ -191,7 +341,7 @@ export function createBleServer(
         resolve();
       };
       const check = () => {
-        if (controller.link.ready || signal?.aborted) finish();
+        if (controller.link.ready || streamsClosed || signal?.aborted) finish();
       };
       const timer = setTimeout(finish, waitMs);
       readyListeners.add(check);
@@ -203,24 +353,38 @@ export function createBleServer(
       check();
     });
   };
-  const sseClients = new Set<ServerResponse>();
+  const sseClients = new Map<ServerResponse, NodeJS.Timeout>();
   const sseBufferedBytes = (client: ServerResponse) => client.writableLength + (client.socket?.writableLength ?? 0);
   const evictStalledSse = (client: ServerResponse): boolean => {
     if (client.destroyed || client.writableEnded || sseBufferedBytes(client) > MAX_SSE_BUFFER_BYTES) {
+      const keepalive = sseClients.get(client);
+      if (keepalive) clearInterval(keepalive);
       sseClients.delete(client);
       if (!client.destroyed) client.destroy();
       return true;
     }
     return false;
   };
-  const broadcastEvent = (event: string, data: unknown) => {
+  const broadcastFrame = (frame: string | Buffer) => {
     if (!sseClients.size) return;
-    const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-    for (const client of [...sseClients]) {
+    for (const [client] of [...sseClients]) {
       if (evictStalledSse(client)) continue;
       client.write(frame);
       evictStalledSse(client);
     }
+  };
+  const broadcastEvent = (event: string, data: unknown) => {
+    if (!sseClients.size) return;
+    broadcastFrame(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+  const closeStreams = () => {
+    streamsClosed = true;
+    notifyReadyListeners();
+    for (const [client, keepalive] of [...sseClients]) {
+      clearInterval(keepalive);
+      if (!client.destroyed && !client.writableEnded) client.end();
+    }
+    sseClients.clear();
   };
   const configuredApiKey = options.apiKey?.trim() ? options.apiKey : undefined;
   const configuredApiKeyBuf = configuredApiKey ? Buffer.from(configuredApiKey, 'utf8') : undefined;
@@ -315,7 +479,9 @@ export function createBleServer(
       });
       lastLiveStatusAt = Date.now();
       hasInitialStatus = true;
-      broadcastEvent('status', saved);
+      const sseFrame = dashboard.getStatusSseFrame();
+      if (sseFrame) broadcastFrame(sseFrame);
+      else broadcastEvent('status', saved);
       notifyReadyListeners();
       return saved;
     })();
@@ -355,16 +521,112 @@ export function createBleServer(
     }
     await programs.cancelTargets(keys);
   };
+  let healthCache:
+    | {
+        connected: boolean;
+        connection: ConnectionStatus | undefined;
+        meshConfig: boolean;
+        lightsRef: MeshConfig['lights'];
+        lightsLen: number;
+        controllerGen: number;
+        libraryGen: number;
+        buffer: Buffer;
+      }
+    | undefined;
+  const getHealthJson = (): Buffer => {
+    const connected = controller.link.ready;
+    const connection = controller.link.connectionStatus;
+    const meshConfig = !!controller.link.configuration;
+    const lightsRef = controller.config.lights;
+    const lightsLen = lightsRef.length;
+    const controllerGen = controller.healthGeneration;
+    const libraryGen = library.healthGeneration;
+    if (
+      healthCache &&
+      healthCache.connected === connected &&
+      healthCache.meshConfig === meshConfig &&
+      healthCache.lightsRef === lightsRef &&
+      healthCache.lightsLen === lightsLen &&
+      healthCache.controllerGen === controllerGen &&
+      healthCache.libraryGen === libraryGen &&
+      sameConnectionStatus(healthCache.connection, connection)
+    ) {
+      return healthCache.buffer;
+    }
+    const payload = {
+      ok: true,
+      daemon: true,
+      protocolVersion: 2,
+      connected,
+      connection,
+      features: {
+        state: true,
+        verifiedCommands: true,
+        toggle: true,
+        gm: true,
+        fan: true,
+        fanTargets: true,
+        fanManualRpm: true,
+        automaticCct: true,
+        automaticCctBatch: true,
+        productInfo: true,
+        transitions: true,
+        effectTrigger: true,
+        meshConfig,
+        desktopImport: true,
+        programs: true,
+        effects: true,
+        color: true,
+        relative: true,
+        batch: true,
+        library: true,
+        fade: true,
+        dashboard: true,
+        dashboardStatus: true,
+        events: true,
+        circadianDashboard: !!options.circadianStatus,
+        circadianTable: !!options.circadianTable,
+        circadianSettings: !!options.updateCircadianSettings,
+        circadianTick: !!options.circadianTick,
+        deviceDisconnect: true,
+        effectAnimationSpeed: true,
+        savedTargetSelection: true,
+      },
+      lights: lightsRef.map((light) => ({
+        key: light.key,
+        name: light.name,
+        mac: light.mac,
+        address: light.address,
+        model: light.model,
+        disconnected: controller.isDisconnected(light.key),
+        capabilities: capabilities(light),
+        luxCalibration: calibrationFor(light.key, light.model),
+      })),
+      groups: library.groups(),
+    };
+    const buffer = Buffer.from(JSON.stringify(payload), 'utf8');
+    healthCache = {
+      connected,
+      connection: connection ? { ...connection } : undefined,
+      meshConfig,
+      lightsRef,
+      lightsLen,
+      controllerGen,
+      libraryGen,
+      buffer,
+    };
+    return buffer;
+  };
   const server = createServer(async (request, response) => {
     const send = (
       status: number,
       contentType: string,
       value: string | Buffer,
       cache = 'no-store',
-      extraHeaders: Record<string, string> = {}
+      extraHeaders?: Record<string, string>
     ) => {
       if (!response.destroyed) {
-        response.writeHead(status, {
+        const headers: Record<string, string | number> = {
           'content-type': contentType,
           'cache-control': cache,
           'content-security-policy': CSP_HEADER,
@@ -372,7 +634,10 @@ export function createBleServer(
           'x-content-type-options': 'nosniff',
           'x-frame-options': 'DENY',
           ...extraHeaders,
-        });
+        };
+        if (Buffer.isBuffer(value)) headers['content-length'] = value.length;
+        if (streamsClosed) headers.connection = 'close';
+        response.writeHead(status, headers);
         response.end(value);
       }
     };
@@ -406,11 +671,9 @@ export function createBleServer(
       }
       send(200, contentType, entry.bytes, cache, headers);
     };
-    const reply = (status: number, value: unknown, extraHeaders?: Record<string, string>) => {
-      const json = JSON.stringify(value);
+    const replyBuffer = (status: number, raw: Buffer, extraHeaders?: Record<string, string>) => {
       const varyHeaders: Record<string, string> = { vary: 'Accept-Encoding', ...extraHeaders };
-      if (acceptsGzip(request.headers['accept-encoding']) && Buffer.byteLength(json) >= GZIP_MIN_BYTES) {
-        const raw = Buffer.from(json, 'utf8');
+      if (acceptsGzip(request.headers['accept-encoding']) && raw.length >= GZIP_MIN_BYTES) {
         const compressed = gzipSync(raw, { level: 1 });
         if (compressed.length < raw.length) {
           send(status, 'application/json', compressed, 'no-store', {
@@ -420,8 +683,10 @@ export function createBleServer(
           return;
         }
       }
-      send(status, 'application/json', json, 'no-store', varyHeaders);
+      send(status, 'application/json', raw, 'no-store', varyHeaders);
     };
+    const reply = (status: number, value: unknown, extraHeaders?: Record<string, string>) =>
+      replyBuffer(status, Buffer.from(JSON.stringify(value), 'utf8'), extraHeaders);
     const cancellation = new AbortController();
     response.on('close', () => {
       if (!response.writableEnded) cancellation.abort(new Error('HTTP client disconnected'));
@@ -495,31 +760,37 @@ export function createBleServer(
         }
       }
       if (request.method === 'GET' && route === '/events') {
-        request.setTimeout(0);
-        response.setTimeout(0);
+        const closing = streamsClosed;
+        if (!closing) {
+          request.setTimeout(0);
+          response.setTimeout(0);
+        }
         response.writeHead(200, {
           'content-type': 'text/event-stream; charset=utf-8',
           'cache-control': 'no-cache',
-          connection: 'keep-alive',
+          connection: closing ? 'close' : 'keep-alive',
           'x-accel-buffering': 'no',
           'content-security-policy': CSP_HEADER,
           'referrer-policy': 'no-referrer',
           'x-content-type-options': 'nosniff',
           'x-frame-options': 'DENY',
         });
-        const cached = dashboard.getStatus();
-        response.write(cached ? `event: status\ndata: ${JSON.stringify(cached)}\n\n` : ': connected\n\n');
-        sseClients.add(response);
+        if (closing) {
+          response.end();
+          return;
+        }
+        response.write(dashboard.getStatusSseFrame() ?? SSE_CONNECTED_FRAME);
         wakeMonitorNow?.(true);
         const keepalive = setInterval(() => {
           if (evictStalledSse(response)) {
             clearInterval(keepalive);
             return;
           }
-          response.write(': keepalive\n\n');
+          response.write(SSE_KEEPALIVE_FRAME);
           if (evictStalledSse(response)) clearInterval(keepalive);
         }, SSE_KEEPALIVE_MS);
         keepalive.unref();
+        sseClients.set(response, keepalive);
         response.on('close', () => {
           clearInterval(keepalive);
           sseClients.delete(response);
@@ -570,7 +841,7 @@ export function createBleServer(
       }
       if (route === '/dashboard/settings') {
         if (request.method === 'GET') {
-          reply(200, { ok: true, result: dashboard.getSettings() });
+          replyBuffer(200, dashboard.getSettingsJson());
           return;
         }
         if (request.method === 'POST') {
@@ -586,9 +857,9 @@ export function createBleServer(
       }
       if (route === '/dashboard/status-cache' && request.method === 'GET') {
         noteDashboardRead();
-        const cached = dashboard.getStatus();
+        const cached = dashboard.getStatusJson();
         if (!cached) throw new Error('No dashboard status has been observed yet');
-        reply(200, { ok: true, result: cached });
+        replyBuffer(200, cached);
         return;
       }
       if (route === '/dashboard/circadian/table' && request.method === 'GET') {
@@ -649,57 +920,7 @@ export function createBleServer(
             }
           }
         }
-        reply(200, {
-          ok: true,
-          daemon: true,
-          protocolVersion: 2,
-          connected: controller.link.ready,
-          connection: controller.link.connectionStatus,
-          features: {
-            state: true,
-            verifiedCommands: true,
-            toggle: true,
-            gm: true,
-            fan: true,
-            fanTargets: true,
-            fanManualRpm: true,
-            automaticCct: true,
-            automaticCctBatch: true,
-            productInfo: true,
-            transitions: true,
-            effectTrigger: true,
-            meshConfig: !!controller.link.configuration,
-            desktopImport: true,
-            programs: true,
-            effects: true,
-            color: true,
-            relative: true,
-            batch: true,
-            library: true,
-            fade: true,
-            dashboard: true,
-            dashboardStatus: true,
-            events: true,
-            circadianDashboard: !!options.circadianStatus,
-            circadianTable: !!options.circadianTable,
-            circadianSettings: !!options.updateCircadianSettings,
-            circadianTick: !!options.circadianTick,
-            deviceDisconnect: true,
-            effectAnimationSpeed: true,
-            savedTargetSelection: true,
-          },
-          lights: controller.config.lights.map((light) => ({
-            key: light.key,
-            name: light.name,
-            mac: light.mac,
-            address: light.address,
-            model: light.model,
-            disconnected: controller.isDisconnected(light.key),
-            capabilities: capabilities(light),
-            luxCalibration: calibrationFor(light.key, light.model),
-          })),
-          groups: library.groups(),
-        });
+        replyBuffer(200, getHealthJson());
         return;
       }
       if (route === '/effects' && request.method === 'GET') {
@@ -739,16 +960,7 @@ export function createBleServer(
         }
       }
       if (route === '/desktop/import' && request.method === 'POST') {
-        const body = z
-          .object({
-            database: z.string(),
-            prefix: z.string().optional(),
-            apply: z.boolean().default(false),
-            replace: z.boolean().default(false),
-            allowPartial: z.boolean().default(false),
-          })
-          .strict()
-          .parse(await bodyOf(request));
+        const body = DesktopImportBodySchema.parse(await bodyOf(request));
         const report = planDesktopImport(body.database, controller.config, body.prefix);
         if (body.apply && report.errors.length && !body.allowPartial)
           throw new Error(`Import has unresolved entries: ${report.errors.join('; ')}`);
@@ -772,22 +984,13 @@ export function createBleServer(
       }
       if (route === '/mesh/keys' && request.method === 'POST') {
         if (!options.persistMesh) throw new Error('Private mesh persistence is unavailable');
-        const body = z
-          .object({ database: z.string() })
-          .strict()
-          .parse(await bodyOf(request));
+        const body = MeshKeysBodySchema.parse(await bodyOf(request));
         const imported = await controller.importDeviceKeys(body.database, options.persistMesh);
         reply(200, { ok: true, result: { imported } });
         return;
       }
       if (route === '/overrides' && request.method === 'POST') {
-        const body = z
-          .object({
-            targets: z.union([z.literal('all'), z.array(z.string()).min(1)]),
-            minutes: z.union([z.number().min(0).max(MAX_OVERRIDE_MINUTES), z.literal('never'), z.null()]).optional(),
-          })
-          .strict()
-          .parse(await bodyOf(request));
+        const body = OverridesBodySchema.parse(await bodyOf(request));
         const keys = fanTargets(body.targets, true);
         if (body.minutes !== undefined) await programs.cancelTargets(keys);
         const raw =
@@ -802,15 +1005,7 @@ export function createBleServer(
         return;
       }
       if (route === '/transition' && request.method === 'POST') {
-        const body = z
-          .object({
-            targets: z.union([z.literal('all'), z.array(z.string()).min(1)]),
-            action: z.enum(['cct', 'hsi', 'brightness']),
-            args: z.record(z.unknown()),
-            seconds: z.number().min(0.5).max(20),
-          })
-          .strict()
-          .parse(await bodyOf(request));
+        const body = TransitionBodySchema.parse(await bodyOf(request));
         await manual(fanTargets(body.targets), body.action, body.args);
         const transitionResult = await controller.transition(
           fanTargets(body.targets),
@@ -825,9 +1020,7 @@ export function createBleServer(
       }
       const disconnect = /^\/lights\/([^/]+)\/disconnect$/.exec(route);
       if (disconnect && request.method === 'POST') {
-        z.object({})
-          .strict()
-          .parse(await bodyOf(request));
+        EmptyObjectBodySchema.parse(await bodyOf(request));
         const key = decodeURIComponent(disconnect[1]);
         await programs.cancelTargets([key]);
         const result = controller.disconnectLight(key);
@@ -839,10 +1032,7 @@ export function createBleServer(
       }
       const reconnect = /^\/lights\/([^/]+)\/reconnect$/.exec(route);
       if (reconnect && request.method === 'POST') {
-        const body = z
-          .object({ force: z.boolean().optional() })
-          .strict()
-          .parse(await bodyOf(request));
+        const body = ReconnectBodySchema.parse(await bodyOf(request));
         const key = decodeURIComponent(reconnect[1]);
         const result = await controller.reconnectLight(key, body.force ?? false, cancellation.signal);
         invalidateLiveStatus();
@@ -908,16 +1098,7 @@ export function createBleServer(
       }
       if (route === '/fans' && (request.method === 'GET' || request.method === 'POST')) {
         const body =
-          request.method === 'GET'
-            ? { targets: 'all' as const }
-            : z
-                .object({
-                  targets: z.union([z.literal('all'), z.array(z.string()).min(1)]),
-                  mode: z.union([z.string(), z.number()]).optional(),
-                  rpm: z.number().int().min(0).max(65535).optional(),
-                })
-                .strict()
-                .parse(await bodyOf(request));
+          request.method === 'GET' ? { targets: 'all' as const } : FansBodySchema.parse(await bodyOf(request));
         await stopForFan(
           fanTargets(body.targets),
           'mode' in body ? body.mode : undefined,
@@ -934,15 +1115,7 @@ export function createBleServer(
         return;
       }
       if (route === '/batch' && request.method === 'POST') {
-        const body = z
-          .object({
-            targets: z.union([z.literal('all'), z.array(z.string()).min(1)]),
-            action: z.string(),
-            args: z.record(z.unknown()),
-            broadcast: z.boolean().optional(),
-          })
-          .strict()
-          .parse(await bodyOf(request));
+        const body = BatchBodySchema.parse(await bodyOf(request));
         const keys = fanTargets(body.targets);
         await manual(keys, body.action, body.args);
         const result = await controller.batch(keys, body.action, body.args, body.broadcast, cancellation.signal);
@@ -951,14 +1124,7 @@ export function createBleServer(
         return;
       }
       if (route === '/fade' && request.method === 'POST') {
-        const body = z
-          .object({
-            targets: z.union([z.literal('all'), z.array(z.string()).min(1)]),
-            brightness: z.number().min(0).max(100),
-            seconds: z.number().min(0.5).max(20),
-          })
-          .strict()
-          .parse(await bodyOf(request));
+        const body = FadeBodySchema.parse(await bodyOf(request));
         const keys = fanTargets(body.targets);
         await manual(keys, 'brightness', { value: body.brightness });
         const fadeResult = await controller.fade(keys, body.brightness, body.seconds, cancellation.signal);
@@ -971,7 +1137,8 @@ export function createBleServer(
         const collection = libraryRoute[1] as LibraryCollection;
         const key = libraryRoute[2] ? decodeURIComponent(libraryRoute[2]) : undefined;
         if (request.method === 'GET') {
-          reply(200, { ok: true, result: key ? library.find(collection, key) : library.list(collection) });
+          if (key) reply(200, { ok: true, result: library.find(collection, key) });
+          else replyBuffer(200, library.listJson(collection));
           return;
         }
         if (key && request.method === 'DELETE') {
@@ -981,10 +1148,7 @@ export function createBleServer(
         }
         if (request.method === 'POST') {
           if (key && libraryRoute[3] === 'recall') {
-            const body = z
-              .object({ target: z.string().optional(), seconds: z.number().min(0.5).max(20).optional() })
-              .strict()
-              .parse(await bodyOf(request));
+            const body = LibraryRecallBodySchema.parse(await bodyOf(request));
             const saved = library.find(collection, key);
             if (body.target && (collection !== 'presets' || Object.keys(saved.states).length !== 1))
               throw new Error('Only a single-fixture preset can be retargeted');
@@ -1010,13 +1174,7 @@ export function createBleServer(
             reply(200, { ok: true, verified: true, result });
             return;
           }
-          const body = z
-            .object({
-              name: z.string().optional(),
-              keys: z.union([z.literal('all'), z.array(z.string()).min(1)]).optional(),
-            })
-            .strict()
-            .parse(await bodyOf(request));
+          const body = LibrarySaveBodySchema.parse(await bodyOf(request));
           const existing = key ? library.find(collection, key) : undefined;
           const states = await controller.snapshot(
             body.keys !== undefined ? fanTargets(body.keys) : existing ? Object.keys(existing.states) : undefined
@@ -1031,7 +1189,8 @@ export function createBleServer(
       if (groupRoute) {
         const key = groupRoute[1] ? decodeURIComponent(groupRoute[1]) : undefined;
         if (request.method === 'GET') {
-          reply(200, { ok: true, result: key ? library.group(key) : library.groups() });
+          if (key) reply(200, { ok: true, result: library.group(key) });
+          else replyBuffer(200, library.groupsJson());
           return;
         }
         if (key && request.method === 'DELETE') {
@@ -1042,13 +1201,7 @@ export function createBleServer(
         }
         if (request.method === 'POST') {
           if (key && groupRoute[2] === 'native') {
-            const body = z
-              .object({
-                action: z.enum(['enable', 'sync', 'disable']),
-                address: z.number().int().min(0xc000).max(0xfeff).optional(),
-              })
-              .strict()
-              .parse(await bodyOf(request));
+            const body = GroupNativeBodySchema.parse(await bodyOf(request));
             reply(200, {
               ok: true,
               verified: true,
@@ -1057,10 +1210,7 @@ export function createBleServer(
             return;
           }
           if (key && groupRoute[2] === 'members') {
-            const body = z
-              .object({ member: z.string(), remove: z.boolean().optional() })
-              .strict()
-              .parse(await bodyOf(request));
+            const body = GroupMembersBodySchema.parse(await bodyOf(request));
             if (!controller.config.lights.some((light) => light.key === body.member))
               throw new Error(`Unknown fixture: ${body.member}`);
             if (library.group(key).native)
@@ -1068,10 +1218,7 @@ export function createBleServer(
             else library.updateGroup(key, body.member, body.remove ?? false);
             reply(200, { ok: true, result: library.group(key) });
           } else {
-            const body = z
-              .object({ name: z.string() })
-              .strict()
-              .parse(await bodyOf(request));
+            const body = GroupNameBodySchema.parse(await bodyOf(request));
             if (
               body.name.trim().toLowerCase() === 'all' ||
               controller.config.lights.some((light) =>
@@ -1101,13 +1248,7 @@ export function createBleServer(
       if (!['state', 'fan'].includes(match[2])) await manual(fanTargets([key]), match[2], body);
       let result: unknown;
       if (match[2] === 'fan') {
-        const args = z
-          .object({
-            mode: z.union([z.string(), z.number()]).optional(),
-            rpm: z.number().int().min(0).max(65535).optional(),
-          })
-          .strict()
-          .parse(body);
+        const args = LightFanBodySchema.parse(body);
         await stopForFan(fanTargets([key]), args.mode, args.rpm);
         result = key.startsWith('group:')
           ? { states: await controller.fans(fanTargets([key]), args.mode, cancellation.signal, args.rpm) }
@@ -1199,6 +1340,7 @@ export function createBleServer(
     monitoring = false;
     clearTimeout(monitorTimer);
     monitorTimer = undefined;
+    closeStreams();
   };
   server.on('listening', () => {
     if (options.monitor) {
@@ -1209,11 +1351,7 @@ export function createBleServer(
   server.on('close', () => {
     stopMonitoring();
     unsubscribeLinkReady?.();
-    for (const client of [...sseClients]) {
-      if (!client.destroyed && !client.writableEnded) client.end();
-    }
-    sseClients.clear();
     void programs.close().catch((error) => console.error(`Program shutdown failed: ${(error as Error).message}`));
   });
-  return Object.assign(server, { stopPrograms: () => programs.close(), stopMonitoring });
+  return Object.assign(server, { stopPrograms: () => programs.close(), stopMonitoring, closeStreams });
 }

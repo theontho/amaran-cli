@@ -187,10 +187,47 @@ export function sameDashboardSnapshot(a: DashboardStatus, b: DashboardStatus): b
   );
 }
 
+function cloneFixtureState(state: FixtureState): FixtureState {
+  return state.fan ? { ...state, fan: { ...state.fan } } : { ...state };
+}
+
+function cloneFanState(fan: FanState): FanState {
+  return {
+    ...fan,
+    supported: { ...fan.supported },
+    ...(fan.allowedModes ? { allowedModes: [...fan.allowedModes] } : {}),
+  };
+}
+
+function cloneDashboardStatus(status: DashboardStatus): DashboardStatus {
+  const lighting: Record<string, FixtureState> = {};
+  for (const [key, state] of Object.entries(status.lighting)) {
+    lighting[key] = cloneFixtureState(state);
+  }
+  const fans: Record<string, FanState> = {};
+  for (const [key, fan] of Object.entries(status.fans)) {
+    fans[key] = cloneFanState(fan);
+  }
+  return {
+    version: 1,
+    updatedAt: status.updatedAt,
+    connected: status.connected,
+    lighting,
+    fans,
+    simulatedCct: { ...(status.simulatedCct ?? {}) },
+    estimatedLux: { ...(status.estimatedLux ?? {}) },
+  };
+}
+
 export class DashboardStore {
   private settings: DashboardSettings;
   private status?: DashboardStatus;
   private persistedStatus?: DashboardStatus;
+  private settingsGeneration = 1;
+  private statusGeneration = 1;
+  private settingsJsonCache?: { generation: number; buffer: Buffer };
+  private statusJsonCache?: { generation: number; buffer: Buffer };
+  private statusSseFrameCache?: { generation: number; buffer: Buffer };
   private readonly settingsFile?: string;
   private readonly statusFile?: string;
 
@@ -217,6 +254,16 @@ export class DashboardStore {
     return structuredClone(this.settings);
   }
 
+  /** Pre-serialized immutable `{"ok":true,"result":...}` JSON payload for `GET /dashboard/settings`. */
+  getSettingsJson(): Buffer {
+    if (this.settingsJsonCache && this.settingsJsonCache.generation === this.settingsGeneration) {
+      return this.settingsJsonCache.buffer;
+    }
+    const buffer = Buffer.from(JSON.stringify({ ok: true, result: this.settings }), 'utf8');
+    this.settingsJsonCache = { generation: this.settingsGeneration, buffer };
+    return buffer;
+  }
+
   updateSettings(value: unknown, fixtureKeys: string[]): DashboardSettings {
     const next = DashboardSettingsSchema.parse({ ...this.settings, ...(value as object), version: 1 });
     const allowed = new Set(fixtureKeys);
@@ -226,6 +273,8 @@ export class DashboardStore {
     for (const key of Object.keys(next.fixtureLabels))
       if (!allowed.has(key)) throw new Error(`Fixture label contains unknown key: ${key}`);
     this.settings = this.normalizeOrder(next, fixtureKeys);
+    this.settingsGeneration++;
+    this.settingsJsonCache = undefined;
     if (this.settingsFile) atomicJson(this.settingsFile, this.settings);
     return this.getSettings();
   }
@@ -234,21 +283,45 @@ export class DashboardStore {
     return this.status ? structuredClone(this.status) : undefined;
   }
 
+  /** Pre-serialized immutable `{"ok":true,"result":...}` JSON payload for `GET /dashboard/status-cache`. */
+  getStatusJson(): Buffer | undefined {
+    if (!this.status) return undefined;
+    if (this.statusJsonCache && this.statusJsonCache.generation === this.statusGeneration) {
+      return this.statusJsonCache.buffer;
+    }
+    const buffer = Buffer.from(JSON.stringify({ ok: true, result: this.status }), 'utf8');
+    this.statusJsonCache = { generation: this.statusGeneration, buffer };
+    return buffer;
+  }
+
+  /** Pre-serialized immutable `event: status\ndata: ...\n\n` SSE frame for `/events`. */
+  getStatusSseFrame(): Buffer | undefined {
+    if (!this.status) return undefined;
+    if (this.statusSseFrameCache && this.statusSseFrameCache.generation === this.statusGeneration) {
+      return this.statusSseFrameCache.buffer;
+    }
+    const buffer = Buffer.from(`event: status\ndata: ${JSON.stringify(this.status)}\n\n`, 'utf8');
+    this.statusSseFrameCache = { generation: this.statusGeneration, buffer };
+    return buffer;
+  }
+
   saveStatus(value: DashboardStatus): DashboardStatus {
     if (this.persistedStatus && sameDashboardSnapshot(this.persistedStatus, value)) {
-      const normalized: DashboardStatus = structuredClone({
-        ...value,
-        simulatedCct: value.simulatedCct ?? {},
-        estimatedLux: value.estimatedLux ?? {},
-      });
+      const normalized = cloneDashboardStatus(value);
       this.status = normalized;
-      return structuredClone(normalized);
+      this.statusGeneration++;
+      this.statusJsonCache = undefined;
+      this.statusSseFrameCache = undefined;
+      return cloneDashboardStatus(normalized);
     }
     const parsed = DashboardStatusSchema.parse(value);
     if (this.statusFile) atomicJson(this.statusFile, parsed);
     this.status = parsed;
     this.persistedStatus = parsed;
-    return structuredClone(parsed);
+    this.statusGeneration++;
+    this.statusJsonCache = undefined;
+    this.statusSseFrameCache = undefined;
+    return cloneDashboardStatus(parsed);
   }
 
   private normalizeOrder(settings: DashboardSettings, fixtureKeys: string[]): DashboardSettings {

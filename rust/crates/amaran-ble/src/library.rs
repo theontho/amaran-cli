@@ -7,8 +7,10 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 
+use axum::body::Bytes;
 use indexmap::IndexMap;
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize};
@@ -43,6 +45,13 @@ impl Collection {
             "presets" => Some(Self::Presets),
             "quickshots" => Some(Self::Quickshots),
             _ => None,
+        }
+    }
+    fn index(self) -> usize {
+        match self {
+            Self::Scenes => 0,
+            Self::Presets => 1,
+            Self::Quickshots => 2,
         }
     }
 }
@@ -611,6 +620,27 @@ impl RuntimeUpdate {
     }
 }
 
+#[derive(Serialize)]
+struct OkEnvelope<'a, T: Serialize + ?Sized> {
+    ok: bool,
+    result: &'a T,
+}
+
+#[derive(Debug, Default)]
+struct LibraryJsonCache {
+    generation: u64,
+    collection_json: [Option<(u64, Bytes)>; 3],
+    groups_json: Option<(u64, Bytes)>,
+}
+
+impl LibraryJsonCache {
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.collection_json = [None, None, None];
+        self.groups_json = None;
+    }
+}
+
 /// The local library. All methods are synchronous and persist before returning.
 ///
 /// Concurrent readers share `data`'s `RwLock` and never block on disk commits:
@@ -621,6 +651,8 @@ impl RuntimeUpdate {
 pub struct LocalLibrary {
     data: RwLock<Data>,
     write_lock: Mutex<()>,
+    json_cache: Mutex<LibraryJsonCache>,
+    health_generation: AtomicU64,
     filename: Option<PathBuf>,
 }
 
@@ -636,6 +668,11 @@ impl LocalLibrary {
         Self {
             data: RwLock::new(Data::default()),
             write_lock: Mutex::new(()),
+            json_cache: Mutex::new(LibraryJsonCache {
+                generation: 1,
+                ..LibraryJsonCache::default()
+            }),
+            health_generation: AtomicU64::new(1),
             filename: None,
         }
     }
@@ -653,8 +690,23 @@ impl LocalLibrary {
         Ok(Self {
             data: RwLock::new(data),
             write_lock: Mutex::new(()),
+            json_cache: Mutex::new(LibraryJsonCache {
+                generation: 1,
+                ..LibraryJsonCache::default()
+            }),
+            health_generation: AtomicU64::new(1),
             filename: Some(filename),
         })
+    }
+
+    /// Monotonic counter incremented when groups, collections, or disconnected flags change.
+    pub fn health_generation(&self) -> u64 {
+        self.health_generation.load(Ordering::Acquire)
+    }
+
+    fn invalidate_structural(&self) {
+        self.json_cache.lock().unwrap().invalidate();
+        self.health_generation.fetch_add(1, Ordering::AcqRel);
     }
 
     fn flush_text(&self, text: Option<String>) -> Result<()> {
@@ -666,6 +718,25 @@ impl LocalLibrary {
 
     pub fn list(&self, collection: Collection) -> Vec<LibraryEntry> {
         self.data.read().unwrap().collection(collection).clone()
+    }
+
+    /// Pre-serialized immutable `{"ok":true,"result":[...]}` payload for `GET /library/<collection>`.
+    pub fn list_ok_json(&self, collection: Collection) -> Result<Bytes> {
+        let data = self.data.read().unwrap();
+        let mut cache = self.json_cache.lock().unwrap();
+        let idx = collection.index();
+        let gen = cache.generation;
+        if let Some((cached_gen, ref bytes)) = cache.collection_json[idx]
+            && cached_gen == gen
+        {
+            return Ok(bytes.clone());
+        }
+        let bytes = Bytes::from(serde_json::to_vec(&OkEnvelope {
+            ok: true,
+            result: data.collection(collection).as_slice(),
+        })?);
+        cache.collection_json[idx] = Some((gen, bytes.clone()));
+        Ok(bytes)
     }
 
     fn find_in(data: &Data, collection: Collection, key: &str) -> Result<LibraryEntry> {
@@ -751,10 +822,13 @@ impl LocalLibrary {
         };
         if changed {
             self.flush_text(serialized)?;
-            let mut data = self.data.write().unwrap();
-            let items = data.collection_mut(collection);
-            items.retain(|item| item.id != entry.id);
-            items.push(entry.clone());
+            {
+                let mut data = self.data.write().unwrap();
+                let items = data.collection_mut(collection);
+                items.retain(|item| item.id != entry.id);
+                items.push(entry.clone());
+            }
+            self.invalidate_structural();
         }
         Ok(entry)
     }
@@ -781,14 +855,35 @@ impl LocalLibrary {
             (entry_id, serialized)
         };
         self.flush_text(serialized)?;
-        let mut data = self.data.write().unwrap();
-        data.collection_mut(collection)
-            .retain(|item| item.id != entry_id);
+        {
+            let mut data = self.data.write().unwrap();
+            data.collection_mut(collection)
+                .retain(|item| item.id != entry_id);
+        }
+        self.invalidate_structural();
         Ok(())
     }
 
     pub fn groups(&self) -> Vec<LightingGroup> {
         self.data.read().unwrap().groups.clone()
+    }
+
+    /// Pre-serialized immutable `{"ok":true,"result":[...]}` payload for `GET /groups`.
+    pub fn groups_ok_json(&self) -> Result<Bytes> {
+        let data = self.data.read().unwrap();
+        let mut cache = self.json_cache.lock().unwrap();
+        let gen = cache.generation;
+        if let Some((cached_gen, ref bytes)) = cache.groups_json
+            && cached_gen == gen
+        {
+            return Ok(bytes.clone());
+        }
+        let bytes = Bytes::from(serde_json::to_vec(&OkEnvelope {
+            ok: true,
+            result: data.groups.as_slice(),
+        })?);
+        cache.groups_json = Some((gen, bytes.clone()));
+        Ok(bytes)
     }
 
     fn group_in(data: &Data, key: &str) -> Result<LightingGroup> {
@@ -841,6 +936,7 @@ impl LocalLibrary {
         };
         self.flush_text(serialized)?;
         self.data.write().unwrap().groups.push(group.clone());
+        self.invalidate_structural();
         Ok(group)
     }
 
@@ -873,6 +969,7 @@ impl LocalLibrary {
             .unwrap()
             .groups
             .retain(|item| item.id != group_id);
+        self.invalidate_structural();
         Ok(())
     }
 
@@ -917,8 +1014,11 @@ impl LocalLibrary {
         };
         if changed {
             self.flush_text(serialized)?;
-            let mut data = self.data.write().unwrap();
-            Self::replace_group(&mut data, &group);
+            {
+                let mut data = self.data.write().unwrap();
+                Self::replace_group(&mut data, &group);
+            }
+            self.invalidate_structural();
         }
         Ok(group)
     }
@@ -970,8 +1070,11 @@ impl LocalLibrary {
         };
         if changed {
             self.flush_text(serialized)?;
-            let mut data = self.data.write().unwrap();
-            Self::replace_group(&mut data, &group);
+            {
+                let mut data = self.data.write().unwrap();
+                Self::replace_group(&mut data, &group);
+            }
+            self.invalidate_structural();
         }
         Ok(())
     }
@@ -1007,8 +1110,11 @@ impl LocalLibrary {
         };
         if changed {
             self.flush_text(serialized)?;
-            let mut data = self.data.write().unwrap();
-            Self::replace_group(&mut data, &group);
+            {
+                let mut data = self.data.write().unwrap();
+                Self::replace_group(&mut data, &group);
+            }
+            self.invalidate_structural();
         }
         Ok(group)
     }
@@ -1055,7 +1161,6 @@ impl LocalLibrary {
             }
             prepared_entries.push((*collection, normalized_entry));
         }
-
         let _write = apply.then(|| self.write_lock.lock().unwrap());
         let (counts, next_groups, next_scenes, next_presets, next_quickshots, serialized) = {
             let data = self.data.read().unwrap();
@@ -1174,19 +1279,22 @@ impl LocalLibrary {
 
         if apply && (counts.created > 0 || counts.updated > 0) {
             self.flush_text(serialized)?;
-            let mut data = self.data.write().unwrap();
-            if let Some(groups) = next_groups {
-                data.groups = groups;
+            {
+                let mut data = self.data.write().unwrap();
+                if let Some(groups) = next_groups {
+                    data.groups = groups;
+                }
+                if let Some(scenes) = next_scenes {
+                    data.scenes = scenes;
+                }
+                if let Some(presets) = next_presets {
+                    data.presets = presets;
+                }
+                if let Some(quickshots) = next_quickshots {
+                    data.quickshots = quickshots;
+                }
             }
-            if let Some(scenes) = next_scenes {
-                data.scenes = scenes;
-            }
-            if let Some(presets) = next_presets {
-                data.presets = presets;
-            }
-            if let Some(quickshots) = next_quickshots {
-                data.quickshots = quickshots;
-            }
+            self.invalidate_structural();
         }
 
         Ok(ImportChanges {
@@ -1331,6 +1439,9 @@ impl LocalLibrary {
         }
         if let Some(disconnected) = next_disconnected {
             data.disconnected = disconnected;
+        }
+        if disconnected_changed {
+            self.health_generation.fetch_add(1, Ordering::AcqRel);
         }
         Ok(())
     }
