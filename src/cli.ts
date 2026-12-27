@@ -318,7 +318,7 @@ async function createController(
     }
 
     // Attempt to start the Amaran desktop app
-    const { handleAutostart } = await import('./deviceControl/autostart.js');
+    const { handleAutostart, waitForDesktopWebSocket } = await import('./deviceControl/autostart.js');
     const autostartSuccess = await handleAutostart(debugMode);
 
     if (autostartSuccess && debugMode) {

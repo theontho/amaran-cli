@@ -1,10 +1,12 @@
 import { mkdtempSync, readFileSync, rmSync, statSync, utimesSync } from 'node:fs';
+import http, { type IncomingMessage } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Command } from 'commander';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { BleUnavailableError } from '../ble/availability.js';
+import { BleUnavailableError, type ConnectionStatus } from '../ble/availability.js';
 import { kelvinToHSI } from '../ble/colors.js';
 import { capabilities, type MeshLink, VerifiedController, validateAction } from '../ble/controller.js';
 import { cmac, MeshCrypto } from '../ble/crypto.js';
@@ -12,7 +14,7 @@ import { DashboardStore } from '../ble/dashboard.js';
 import { EFFECTS, effectPacket } from '../ble/effects.js';
 import { LocalLibrary } from '../ble/library.js';
 import { packet } from '../ble/packets.js';
-import { createBleServer } from '../ble/server.js';
+import { bodyOf, createBleServer } from '../ble/server.js';
 import { decodeProductInfo } from '../ble/settings.js';
 import { atomicJson, type MeshConfig, MeshConfigSchema, SequenceStore } from '../ble/storage.js';
 import {

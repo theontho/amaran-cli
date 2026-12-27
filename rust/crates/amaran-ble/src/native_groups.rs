@@ -4,7 +4,6 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use futures::stream::{self, StreamExt};
 use serde::Serialize;
 
 use amaran_mesh::MeshConfig;

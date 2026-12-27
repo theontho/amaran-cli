@@ -167,7 +167,7 @@ const log = (label, value) => {
     logCount--;
   }
   const activity = $('activity');
-  if (!activity || activity.open) flushLog();
+  if (activity?.open !== false) flushLog();
   else logDirty = true;
 };
 function showAuthGate(visible, message = '') {
@@ -2650,6 +2650,7 @@ function markSelectedCards(keys, all, keySet) {
     }
   }
   renderCapabilities(effectiveKeys);
+}
 function renderCapabilities(precomputedKeys) {
   if (!browserUi()) return;
   if (!isPanelVisible('lights') && !isPanelVisible('create')) {

@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::SystemTime;
 
+use axum::body::Bytes;
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use axum::body::Bytes;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
@@ -1153,7 +1153,15 @@ impl DashboardStore {
 
     /// Pre-serialized immutable `{"ok":true,"result":...}` payload for `GET /dashboard/settings`.
     pub fn settings_ok_json(&self) -> Result<Bytes> {
-        let mut state = self.state.lock().unwrap();
+        {
+            let state = self.state.read().unwrap();
+            if let Some((generation, ref bytes)) = state.settings_ok_json
+                && generation == state.settings_generation
+            {
+                return Ok(bytes.clone());
+            }
+        }
+        let mut state = self.state.write().unwrap();
         if let Some((generation, ref bytes)) = state.settings_ok_json
             && generation == state.settings_generation
         {
@@ -1214,7 +1222,19 @@ impl DashboardStore {
 
     /// Pre-serialized immutable `{"ok":true,"result":...}` payload for `GET /dashboard/status-cache`.
     pub fn status_ok_json(&self) -> Result<Option<Bytes>> {
-        let mut state = self.state.lock().unwrap();
+        {
+            let state = self.state.read().unwrap();
+            let Some(status) = state.status.as_ref() else {
+                return Ok(None);
+            };
+            if let Some((generation, ref bytes)) = state.status_ok_json
+                && generation == state.status_generation
+            {
+                return Ok(Some(bytes.clone()));
+            }
+            let _ = status;
+        }
+        let mut state = self.state.write().unwrap();
         let Some(status) = state.status.as_ref() else {
             return Ok(None);
         };
@@ -1233,7 +1253,16 @@ impl DashboardStore {
 
     /// Pre-serialized immutable `event: status\ndata: ...\n\n` SSE frame for `/events`.
     pub fn status_sse_frame(&self) -> Option<Bytes> {
-        let mut state = self.state.lock().unwrap();
+        {
+            let state = self.state.read().unwrap();
+            let _ = state.status.as_ref()?;
+            if let Some((generation, ref bytes)) = state.status_sse_frame
+                && generation == state.status_generation
+            {
+                return Some(bytes.clone());
+            }
+        }
+        let mut state = self.state.write().unwrap();
         let status = state.status.as_ref()?;
         if let Some((generation, ref bytes)) = state.status_sse_frame
             && generation == state.status_generation

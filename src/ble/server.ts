@@ -102,7 +102,6 @@ export function bodyOf(request: IncomingMessage, maximum = 4096): Promise<Record
 }
 
 const TargetsSchema = z.union([z.literal('all'), z.array(z.string()).min(1)]);
-const DashboardAuthBodySchema = z.object({ apiKey: z.string() }).strict();
 const DesktopImportBodySchema = z
   .object({
     database: z.string(),
@@ -890,7 +889,6 @@ export function createBleServer(
           return;
         }
         response.write(dashboard.getStatusSseFrame() ?? SSE_CONNECTED_FRAME);
-        wakeMonitorNow?.(true);
         const keepalive = setInterval(() => {
           if (evictStalledSse(response)) {
             clearInterval(keepalive);
@@ -905,6 +903,7 @@ export function createBleServer(
           clearInterval(keepalive);
           sseClients.delete(response);
         });
+        wakeMonitorNow?.(true);
         return;
       }
       if (
@@ -974,12 +973,12 @@ export function createBleServer(
       }
       if (route === '/dashboard/circadian/table' && request.method === 'GET') {
         if (!options.circadianTable) throw new Error('Circadian schedule table is unavailable');
-        send(200, 'application/json', await getCircadianTableEnvelope(parsedUrl.searchParams));
+        replyBuffer(200, await getCircadianTableEnvelope(parsedUrl.searchParams));
         return;
       }
       if (route === '/dashboard/circadian' && request.method === 'GET') {
         if (!options.circadianStatus) throw new Error('Circadian dashboard status is unavailable');
-        send(200, 'application/json', await getCircadianStatusEnvelope());
+        replyBuffer(200, await getCircadianStatusEnvelope());
         return;
       }
       if (route === '/dashboard/circadian/settings' && request.method === 'POST') {

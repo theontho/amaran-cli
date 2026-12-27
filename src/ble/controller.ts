@@ -1956,6 +1956,7 @@ export class VerifiedController {
       }
     }
     await this.ensureLinkReady();
+    const initialFans = new Map<string, FanState>();
     const observedFans = await mapBounded(
       lights,
       MESH_PIPELINE_WIDTH,

@@ -1651,7 +1651,7 @@ describe('DashboardStore', () => {
 
     // Total ring buffer stays bounded at <= 200 entries and <= 256 KB.
     new Script('for (let i = 0; i < 250; i++) log("Item " + i, { payload: "y".repeat(2000) });').runInContext(context);
-    expect(new Script('logEntries.length').runInContext(context)).toBeLessThanOrEqual(200);
+    expect(new Script('logCount').runInContext(context)).toBeLessThanOrEqual(200);
     expect(logText.length).toBeLessThanOrEqual(256 * 1024 + 512);
     expect(logText).toContain('Item 249');
     expect(logText).not.toContain('Item 0\n');
@@ -1659,7 +1659,7 @@ describe('DashboardStore', () => {
     // Clear resets buffer and DOM text.
     (getElement('clear-log').onclick as () => void)();
     expect(logText).toBe('');
-    expect(new Script('logEntries.length').runInContext(context)).toBe(0);
+    expect(new Script('logCount').runInContext(context)).toBe(0);
   });
 
   it('flushes #log immediately when #activity is absent in minimal/headless DOMs', () => {
@@ -1869,7 +1869,6 @@ describe('DashboardStore', () => {
     ]);
   });
 });
-
 
 describe('built-in lux photometrics', () => {
   it('covers every fixture model with its own curve', () => {

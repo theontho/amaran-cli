@@ -725,9 +725,9 @@ impl LocalLibrary {
         let data = self.data.read().unwrap();
         let mut cache = self.json_cache.lock().unwrap();
         let idx = collection.index();
-        let gen = cache.generation;
+        let generation = cache.generation;
         if let Some((cached_gen, ref bytes)) = cache.collection_json[idx]
-            && cached_gen == gen
+            && cached_gen == generation
         {
             return Ok(bytes.clone());
         }
@@ -735,7 +735,7 @@ impl LocalLibrary {
             ok: true,
             result: data.collection(collection).as_slice(),
         })?);
-        cache.collection_json[idx] = Some((gen, bytes.clone()));
+        cache.collection_json[idx] = Some((generation, bytes.clone()));
         Ok(bytes)
     }
 
@@ -872,9 +872,9 @@ impl LocalLibrary {
     pub fn groups_ok_json(&self) -> Result<Bytes> {
         let data = self.data.read().unwrap();
         let mut cache = self.json_cache.lock().unwrap();
-        let gen = cache.generation;
+        let generation = cache.generation;
         if let Some((cached_gen, ref bytes)) = cache.groups_json
-            && cached_gen == gen
+            && cached_gen == generation
         {
             return Ok(bytes.clone());
         }
@@ -882,7 +882,7 @@ impl LocalLibrary {
             ok: true,
             result: data.groups.as_slice(),
         })?);
-        cache.groups_json = Some((gen, bytes.clone()));
+        cache.groups_json = Some((generation, bytes.clone()));
         Ok(bytes)
     }
 
@@ -1437,6 +1437,7 @@ impl LocalLibrary {
         if let Some(automatic_off) = next_automatic_off {
             data.automatic_off = automatic_off;
         }
+        let disconnected_changed = next_disconnected.is_some();
         if let Some(disconnected) = next_disconnected {
             data.disconnected = disconnected;
         }

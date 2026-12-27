@@ -25,7 +25,7 @@ use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use indexmap::IndexMap;
 use serde::Serialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast, watch};
 
 use amaran_mesh::capabilities::{Capabilities, capabilities, validate_action};
@@ -766,10 +766,6 @@ async fn maybe_compress_json(response: Response, client_accepts_gzip: bool) -> R
         }
     }
     Response::from_parts(parts, Body::from(bytes))
-}
-
-fn respond(status: StatusCode, content_type: &str, body: String, cache: &str) -> Response {
-    respond_bytes(status, content_type, body.into_bytes(), cache)
 }
 
 fn respond_bytes(

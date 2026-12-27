@@ -33,9 +33,7 @@ use amaran_mesh::util::js_round;
 use amaran_mesh::{FanMode, FanState, FixtureState, MeshConfig, MeshLight, Mode};
 
 use crate::SharedConfig;
-use crate::clock::{
-    MESH_PIPELINE_WIDTH, Signal, check, map_bounded, monotonic_ms, now_ms, sleep, try_map_bounded,
-};
+use crate::clock::{Signal, check, map_bounded, monotonic_ms, now_ms, sleep, try_map_bounded};
 use crate::error::{BleError, Result};
 use crate::library::{LightingGroup, LocalLibrary, RuntimeUpdate, validate_fan_setting};
 use crate::link::{MeshLink, UnprovisionedDevice};
@@ -3249,7 +3247,8 @@ impl VerifiedController {
             .into_iter()
             .collect::<Result<Vec<_>>>()?;
 
-        for (light, fan) in lights.iter().zip(observed_fans.iter()) {
+        let mut initial_fans: HashMap<String, FanState> = HashMap::new();
+        for (light, fan) in lights.iter().zip(observed_fans) {
             let (from, to) = (&starts[&light.key], &targets[&light.key]);
             if fan.high_temperature {
                 return Err(thermal(light));
@@ -3262,8 +3261,8 @@ impl VerifiedController {
                     light.name, target_fan.mode
                 )));
             }
-            let cooling_stopped = fan_mode_code(fan, FanMode::Off)
-                || (fan_mode_code(fan, FanMode::Manual) && fan.speed == 0);
+            let cooling_stopped = fan_mode_code(&fan, FanMode::Off)
+                || (fan_mode_code(&fan, FanMode::Manual) && fan.speed == 0);
             let emitting = (!from.sleep && from.intensity > 0) || (!to.sleep && to.intensity > 0);
             let target_stops = to.fan.as_ref().is_none_or(|f| stopped_fan(f.mode, f.rpm));
             if cooling_stopped && emitting && target_stops {
@@ -4832,7 +4831,6 @@ impl VerifiedController {
         outcomes.extend(batch_outcomes);
         Ok(outcomes)
     }
-
 
     /// Applies circadian targets across multiple fixtures in a single serialized
     /// turn: pipelined state/fan reads (`W=6`), burst-sent writes with one shared
