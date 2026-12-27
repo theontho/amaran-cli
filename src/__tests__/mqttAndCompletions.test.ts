@@ -750,6 +750,241 @@ describe('MQTT bridge SSE streaming and resilience', () => {
       await broker.close();
     }
   });
+
+  it('does not swallow immediate external changed events after failed local MQTT commands', async () => {
+    const startInjectBroker = async () => {
+      const published: Array<{ topic: string; payload: string }> = [];
+      const listeners = new Set<(msg: { topic: string; payload: string }) => void>();
+      const sockets = new Set<net.Socket>();
+      const server = net.createServer((socket) => {
+        sockets.add(socket);
+        let rx: Buffer = Buffer.alloc(0);
+        socket.on('data', (chunk: Buffer) => {
+          rx = Buffer.concat([rx, chunk]);
+          const { packets, rest } = decodeMqttPackets(rx);
+          rx = rest;
+          for (const pkt of packets) {
+            if (pkt.type === 1) {
+              socket.write(Buffer.from([0x20, 0x02, 0x00, 0x00]));
+            } else if (pkt.type === 3) {
+              const msg = parsePublishBody(pkt.flags, pkt.body);
+              published.push(msg);
+              for (const fn of [...listeners]) fn(msg);
+            } else if (pkt.type === 8) {
+              const pid = pkt.body.readUInt16BE(0);
+              socket.write(Buffer.from([0x90, 0x03, (pid >> 8) & 0xff, pid & 0xff, 0x00]));
+            } else if (pkt.type === 12) {
+              socket.write(Buffer.from([0xd0, 0x00]));
+            } else if (pkt.type === 14) {
+              socket.end();
+            }
+          }
+        });
+        socket.on('close', () => sockets.delete(socket));
+        socket.on('error', () => sockets.delete(socket));
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const { port } = server.address() as net.AddressInfo;
+      return {
+        port,
+        published,
+        inject(topic: string, payload: string) {
+          const frame = encodePublishPacket(topic, payload, false);
+          for (const s of [...sockets]) if (!s.destroyed) s.write(frame);
+        },
+        waitForPublish(predicate: (m: { topic: string; payload: string }) => boolean, timeoutMs = 3000) {
+          const existing = published.find(predicate);
+          if (existing) return Promise.resolve(existing);
+          return new Promise<{ topic: string; payload: string }>((resolve, reject) => {
+            const timer = setTimeout(() => {
+              listeners.delete(onMsg);
+              reject(new Error('Timed out waiting for MQTT publish'));
+            }, timeoutMs);
+            const onMsg = (msg: { topic: string; payload: string }) => {
+              if (predicate(msg)) {
+                clearTimeout(timer);
+                listeners.delete(onMsg);
+                resolve(msg);
+              }
+            };
+            listeners.add(onMsg);
+          });
+        },
+        async close() {
+          for (const s of sockets) s.destroy();
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+        },
+      };
+    };
+
+    const lights = Array.from({ length: 4 }, (_, i) => ({
+      key: `light-${i}`,
+      name: `Light ${i}`,
+      model: '200x-s',
+      capabilities: { cct_min: 2700, cct_max: 6500, hsi_support: false },
+    }));
+    const lighting: Record<string, Record<string, unknown>> = Object.fromEntries(
+      lights.map((l) => [l.key, { sleep: false, intensity: 500, mode: 'cct', cct: 4500 }])
+    );
+    const sseClients = new Set<http.ServerResponse>();
+    const sockets = new Set<net.Socket>();
+    const stats = {
+      status: 0,
+      single: 0,
+      batch: 0,
+      inFlight: 0,
+      mode: 'single_error' as 'single_error' | 'unavailable' | 'pre_delivery_fail',
+    };
+    const emitChanged = () => {
+      const frame = `event: changed\ndata: ${JSON.stringify({ topic: 'status' })}\n\n`;
+      for (const c of [...sseClients]) if (!c.destroyed) c.write(frame);
+    };
+    const waitUntil = async (cond: () => boolean, timeoutMs = 3000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (!cond()) {
+        if (Date.now() > deadline) throw new Error('Timed out waiting for daemon condition');
+        await delay(5);
+      }
+    };
+
+    const daemon = http.createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (req.method === 'GET' && url.pathname === '/health') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            connected: true,
+            features: { verifiedCommands: true, events: true, batch: true },
+            lights,
+          })
+        );
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/events') {
+        res.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache',
+          connection: 'keep-alive',
+        });
+        res.write(
+          `event: status\ndata: ${JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), connected: true, lighting, fans: {} })}\n\n`
+        );
+        sseClients.add(res);
+        req.on('close', () => sseClients.delete(res));
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/dashboard/status') {
+        stats.status++;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            verified: true,
+            result: { version: 1, updatedAt: new Date().toISOString(), connected: true, lighting, fans: {} },
+          })
+        );
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/batch') {
+        stats.batch++;
+        stats.inFlight++;
+        req.resume();
+        req.on('end', () => {
+          if (stats.mode === 'pre_delivery_fail') {
+            res.writeHead(400, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'Fixture light-1 is marked disconnected (away)' }));
+          } else {
+            res.writeHead(503, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'Bluetooth is offline' }));
+          }
+          stats.inFlight--;
+        });
+        return;
+      }
+      if (req.method === 'POST' && url.pathname.startsWith('/lights/')) {
+        stats.single++;
+        stats.inFlight++;
+        req.resume();
+        req.on('end', () => {
+          if (stats.mode === 'pre_delivery_fail') {
+            res.writeHead(400, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'Fixture is marked disconnected (away)' }));
+          } else {
+            res.writeHead(503, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'Bluetooth is offline' }));
+          }
+          stats.inFlight--;
+        });
+        return;
+      }
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'not found' }));
+    });
+    daemon.on('connection', (s) => {
+      sockets.add(s);
+      s.on('close', () => sockets.delete(s));
+    });
+    await new Promise<void>((resolve) => daemon.listen(0, '127.0.0.1', resolve));
+    const daemonPort = (daemon.address() as net.AddressInfo).port;
+    const broker = await startInjectBroker();
+    const ac = new AbortController();
+    const bridgeDone = runMqttBridge({
+      broker: `127.0.0.1:${broker.port}`,
+      bleUrl: `http://127.0.0.1:${daemonPort}`,
+      pollSeconds: 60,
+      signal: ac.signal,
+    });
+
+    try {
+      await broker.waitForPublish((m) => m.topic === 'amaran/light-3/state');
+      expect(stats.status).toBe(0);
+
+      // 1. Single-command 503 failure -> external `changed` arriving within 50ms MUST trigger /dashboard/status sync.
+      stats.mode = 'single_error';
+      broker.published.length = 0;
+      broker.inject('amaran/light-0/set', JSON.stringify({ brightness: 33 }));
+      await waitUntil(() => stats.single >= 1 && stats.inFlight === 0);
+      await delay(15);
+      lighting['light-2'].intensity = 770;
+      emitChanged();
+      await broker.waitForPublish((m) => m.topic === 'amaran/light-2/state' && JSON.parse(m.payload).brightness === 77);
+      expect(stats.status).toBe(1);
+
+      // 2. Batch 503 Unavailable failure -> external `changed` arriving within 50ms MUST trigger /dashboard/status sync.
+      stats.mode = 'unavailable';
+      const batchBefore = stats.batch;
+      broker.published.length = 0;
+      broker.inject('amaran/light-0/set', JSON.stringify({ state: 'OFF' }));
+      broker.inject('amaran/light-1/set', JSON.stringify({ state: 'OFF' }));
+      await waitUntil(() => stats.batch > batchBefore && stats.inFlight === 0);
+      await delay(15);
+      lighting['light-2'].intensity = 660;
+      emitChanged();
+      await broker.waitForPublish((m) => m.topic === 'amaran/light-2/state' && JSON.parse(m.payload).brightness === 66);
+      expect(stats.status).toBe(2);
+
+      // 3. Batch 400 PreDelivery failure + failing fallbacks -> external `changed` within 50ms MUST trigger sync.
+      stats.mode = 'pre_delivery_fail';
+      const singlesBefore = stats.single;
+      broker.published.length = 0;
+      broker.inject('amaran/light-0/set', JSON.stringify({ brightness: 44 }));
+      broker.inject('amaran/light-1/set', JSON.stringify({ brightness: 44 }));
+      await waitUntil(() => stats.single >= singlesBefore + 2 && stats.inFlight === 0);
+      await delay(15);
+      lighting['light-2'].intensity = 580;
+      emitChanged();
+      await broker.waitForPublish((m) => m.topic === 'amaran/light-2/state' && JSON.parse(m.payload).brightness === 58);
+      expect(stats.status).toBe(3);
+    } finally {
+      ac.abort();
+      await bridgeDone;
+      for (const c of [...sseClients]) c.destroy();
+      for (const s of [...sockets]) s.destroy();
+      await new Promise<void>((resolve) => daemon.close(() => resolve()));
+      await broker.close();
+    }
+  });
 });
 
 describe('shell completions', () => {

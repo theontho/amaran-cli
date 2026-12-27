@@ -8,9 +8,8 @@
 //! `ServiceDataAdvertisement` and `RssiUpdate` events are used. Peripheral
 //! handles are kept only for proxies seen in the latest scan.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -64,6 +63,7 @@ enum ServiceDataAction {
 /// repeated `RssiUpdate` ticks from foreign BLE devices and already-known proxies.
 struct ScanEventFilter<Id> {
     rejected: HashSet<Id>,
+    rejected_order: VecDeque<Id>,
     matched: HashMap<Id, Advertisement>,
     max_peers: usize,
 }
@@ -72,8 +72,17 @@ impl<Id: Eq + Hash + Clone> ScanEventFilter<Id> {
     fn new(max_peers: usize) -> Self {
         Self {
             rejected: HashSet::new(),
+            rejected_order: VecDeque::new(),
             matched: HashMap::new(),
             max_peers,
+        }
+    }
+
+    fn remove_rejected(&mut self, id: &Id) {
+        if self.rejected.remove(id)
+            && let Some(pos) = self.rejected_order.iter().position(|x| x == id)
+        {
+            self.rejected_order.remove(pos);
         }
     }
 
@@ -90,7 +99,7 @@ impl<Id: Eq + Hash + Clone> ScanEventFilter<Id> {
 
     fn on_service_data(&mut self, id: &Id, updates: &[(u16, Vec<u8>)]) -> ServiceDataAction {
         // A matching service-data advertisement always overrides any prior rejection.
-        self.rejected.remove(id);
+        self.remove_rejected(id);
         if let Some(cached) = self.matched.get_mut(id) {
             for (short, data) in updates {
                 if let Some((_, existing)) =
@@ -107,14 +116,21 @@ impl<Id: Eq + Hash + Clone> ScanEventFilter<Id> {
     }
 
     fn record_rejected(&mut self, id: Id) {
-        if self.rejected.len() < MAX_REJECTED {
-            self.rejected.insert(id);
+        if self.rejected.contains(&id) {
+            return;
         }
+        if self.rejected.len() >= MAX_REJECTED
+            && let Some(oldest) = self.rejected_order.pop_front()
+        {
+            self.rejected.remove(&oldest);
+        }
+        self.rejected_order.push_back(id.clone());
+        self.rejected.insert(id);
     }
 
     fn record_matched(&mut self, id: Id, adv: Advertisement) -> bool {
         if self.matched.len() < self.max_peers || self.matched.contains_key(&id) {
-            self.rejected.remove(&id);
+            self.remove_rejected(&id);
             self.matched.insert(id, adv);
             true
         } else {
@@ -145,6 +161,11 @@ impl ScanState {
             task.abort();
         }
     }
+
+    fn bump_generation(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
 }
 
 type AdapterInit = Shared<BoxFuture<'static, Result<Adapter>>>;
@@ -155,7 +176,6 @@ pub struct BtleplugAdapter {
     adapter: OnceCell<Adapter>,
     init: Arc<Mutex<Option<AdapterInit>>>,
     scan: Arc<Mutex<ScanState>>,
-    scans: AtomicU64,
 }
 
 impl Drop for BtleplugAdapter {
@@ -273,13 +293,12 @@ impl BleAdapter for BtleplugAdapter {
 
     async fn start_scan(&self, service: u16) -> Result<mpsc::UnboundedReceiver<Advertisement>> {
         let adapter = self.adapter().await?.clone();
-        let generation = self.scans.fetch_add(1, Ordering::SeqCst) + 1;
-        {
+        let generation = {
             let mut scan = self.scan.lock().unwrap();
             scan.abort_task();
-            scan.generation = generation;
             scan.peers.clear();
-        }
+            scan.bump_generation()
+        };
         let mut events = adapter.events().await.map_err(ble)?;
         let uuid = uuid_from_u16(service);
         adapter
@@ -378,7 +397,7 @@ impl BleAdapter for BtleplugAdapter {
     async fn stop_scan(&self) -> Result<()> {
         {
             let mut scan = self.scan.lock().unwrap();
-            scan.generation = self.scans.fetch_add(1, Ordering::SeqCst) + 1;
+            scan.bump_generation();
             scan.abort_task();
         }
         match self.adapter.get() {
@@ -683,9 +702,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn scan_event_filter_evicts_oldest_rejected_fifo_above_max_rejected() {
+        let mut filter = ScanEventFilter::<u32>::new(SCAN_PEERS);
+        let total = (MAX_REJECTED as u32) + 500;
+
+        for dev in 0..total {
+            assert_eq!(
+                filter.on_rssi_update(&dev, -85),
+                RssiAction::QueryProperties
+            );
+            filter.record_rejected(dev);
+        }
+
+        assert_eq!(filter.rejected.len(), MAX_REJECTED);
+        assert_eq!(filter.rejected_order.len(), MAX_REJECTED);
+
+        // Rotating random BLE IDs beyond MAX_REJECTED remain filtered (no degradation to QueryProperties).
+        for dev in (MAX_REJECTED as u32)..total {
+            assert_eq!(
+                filter.on_rssi_update(&dev, -82),
+                RssiAction::Skip,
+                "foreign ID {dev} above MAX_REJECTED should still be filtered"
+            );
+        }
+        // Recent pre-wrap foreign IDs are still retained in the bounded FIFO window.
+        assert_eq!(
+            filter.on_rssi_update(&(total - 1000), -80),
+            RssiAction::Skip
+        );
+        // Oldest IDs were evicted to keep memory strictly O(1).
+        assert_eq!(filter.on_rssi_update(&0, -80), RssiAction::QueryProperties);
+    }
+
     #[tokio::test]
     async fn scan_state_aborts_spawned_scan_task_cleanly_on_stop_or_restart() {
         let mut state = ScanState::default();
+        assert_eq!(state.bump_generation(), 1);
+        assert_eq!(state.bump_generation(), 2);
         let handle = tokio::spawn(std::future::pending::<()>());
         state.task = Some(handle.abort_handle());
         assert!(!handle.is_finished());

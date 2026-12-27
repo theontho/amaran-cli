@@ -492,11 +492,12 @@ export async function runMqttBridge(opts: MqttBridgeOptions): Promise<void> {
     inFlightLocalCommands++;
     expectedSelfChanged++;
   };
-  const endLocalCommand = (reconcileAfterError = false) => {
+  const endLocalCommand = (failed = false) => {
     inFlightLocalCommands = Math.max(0, inFlightLocalCommands - 1);
-    lastLocalCommandDoneAt = Date.now();
-    if (reconcileAfterError && expectedSelfChanged > 0) {
-      expectedSelfChanged--;
+    if (failed) {
+      if (expectedSelfChanged > 0) expectedSelfChanged--;
+    } else {
+      lastLocalCommandDoneAt = Date.now();
     }
   };
   const consumeSelfChanged = (): boolean => {
@@ -735,7 +736,7 @@ export async function runMqttBridge(opts: MqttBridgeOptions): Promise<void> {
       endLocalCommand(false);
       publishVerifiedState(key, verified, Date.now());
     } catch (error) {
-      endLocalCommand(false);
+      endLocalCommand(true);
       console.error(`MQTT command failed for ${key}: ${(error as Error).message}`);
     }
   };
@@ -815,13 +816,13 @@ export async function runMqttBridge(opts: MqttBridgeOptions): Promise<void> {
             !msg.includes('BLE command queue is full')
           ) {
             // Pre-delivery rejection (e.g. one fixture disconnected or unsupported): fall back per-light.
-            endLocalCommand(false);
+            endLocalCommand(true);
             for (const item of items) {
               if (stopped || socket.destroyed) break;
               await executeSingleCommand(item.key, item.cmd);
             }
           } else {
-            endLocalCommand(false);
+            endLocalCommand(true);
             console.error(`MQTT batch command failed for ${keys.join(',')}: ${msg}`);
           }
         }

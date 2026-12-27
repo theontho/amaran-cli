@@ -394,12 +394,13 @@ impl SelfChangedTracker {
         st.expected += 1;
     }
 
-    fn end(&self, reconcile_after_error: bool) {
+    fn end(&self, failed: bool) {
         let mut st = self.0.lock().unwrap();
         st.in_flight = st.in_flight.saturating_sub(1);
-        st.last_done_at = Some(Instant::now());
-        if reconcile_after_error {
+        if failed {
             st.expected = st.expected.saturating_sub(1);
+        } else {
+            st.last_done_at = Some(Instant::now());
         }
     }
 
@@ -856,7 +857,7 @@ where
                     publisher.self_changed.end(false);
                 }
                 Err(err) => {
-                    publisher.self_changed.end(false);
+                    publisher.self_changed.end(true);
                     eprintln!("MQTT command failed for {key}: {err}");
                 }
             }
@@ -947,7 +948,7 @@ where
                         publisher.changed_notify.notify_one();
                     }
                     Err(BatchPostError::PreDelivery(_)) => {
-                        publisher.self_changed.end(false);
+                        publisher.self_changed.end(true);
                         for (k, cmd) in items {
                             if *stop.borrow() {
                                 break;
@@ -956,7 +957,7 @@ where
                         }
                     }
                     Err(BatchPostError::Unavailable(err)) => {
-                        publisher.self_changed.end(false);
+                        publisher.self_changed.end(true);
                         eprintln!("MQTT batch command failed for {}: {err}", keys.join(","));
                     }
                 }
@@ -1737,12 +1738,21 @@ mod tests {
                                 })
                                 .to_string(),
                             )
-                        } else if mode == "disconnected" {
+                        } else if mode == "disconnected" || mode == "pre_delivery_fail" {
                             (
                                 "400 Bad Request",
                                 json!({
                                     "ok": false,
                                     "error": "Fixture light-1 is marked disconnected (away)"
+                                })
+                                .to_string(),
+                            )
+                        } else if mode == "unavailable" {
+                            (
+                                "503 Service Unavailable",
+                                json!({
+                                    "ok": false,
+                                    "error": "Bluetooth is offline"
                                 })
                                 .to_string(),
                             )
@@ -1813,12 +1823,23 @@ mod tests {
                             tokio::time::sleep(*delay).await;
                         }
                         let mode = state.batch_failure_mode.lock().unwrap().clone();
-                        let (status_line, body) = if mode == "disconnected" && key == "light-1" {
+                        let (status_line, body) = if (mode == "disconnected" && key == "light-1")
+                            || mode == "pre_delivery_fail"
+                        {
                             (
                                 "400 Bad Request",
                                 json!({
                                     "ok": false,
-                                    "error": "Fixture light-1 is marked disconnected (away)"
+                                    "error": format!("Fixture {key} is marked disconnected (away)")
+                                })
+                                .to_string(),
+                            )
+                        } else if mode == "single_error" {
+                            (
+                                "503 Service Unavailable",
+                                json!({
+                                    "ok": false,
+                                    "error": "Bluetooth is offline"
                                 })
                                 .to_string(),
                             )
@@ -2220,6 +2241,145 @@ mod tests {
                 Duration::from_secs(5),
             )
             .await;
+
+        let _ = stop_tx.send(());
+        bridge.await.unwrap().unwrap();
+        daemon_task.abort();
+    }
+
+    #[test]
+    fn self_changed_tracker_drops_credit_and_preserves_grace_on_failure() {
+        let tracker = SelfChangedTracker::default();
+        tracker.begin();
+        tracker.end(true);
+        assert!(
+            !tracker.consume(),
+            "failed command must not leave a phantom suppression credit"
+        );
+
+        // A concurrent failure alongside a succeeding command must leave only 1 credit.
+        tracker.begin();
+        tracker.begin();
+        tracker.end(true);
+        tracker.end(false);
+        assert!(tracker.consume());
+        assert!(!tracker.consume());
+    }
+
+    #[tokio::test]
+    async fn mqtt_bridge_syncs_external_changed_immediately_after_failed_commands() {
+        let mut broker = MockBroker::start().await;
+        let mut raw = Arc::try_unwrap(MockDaemonState::new(4, true)).ok().unwrap();
+        raw.support_batch = true;
+        raw.emit_changed_on_post = true;
+        let state = Arc::new(raw);
+        let (daemon_port, daemon_task) = spawn_mock_daemon(state.clone()).await;
+
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let opts = MqttBridgeOptions {
+            broker: format!("127.0.0.1:{}", broker.port),
+            username: None,
+            password: None,
+            client_id: "test-fail-sync".into(),
+            topic_prefix: "amaran".into(),
+            discovery_prefix: "homeassistant".into(),
+            poll_seconds: 60,
+            ble_url: format!("http://127.0.0.1:{daemon_port}"),
+            ble_api_key: None,
+        };
+        let bridge = tokio::spawn(run_mqtt_bridge_until(opts, async move {
+            let _ = stop_rx.await;
+        }));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while broker.sub_count.load(Ordering::SeqCst) < 4 {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut init_seen = HashSet::new();
+        while init_seen.len() < 4 {
+            let (topic, _) = broker
+                .wait_publish(|t, _| t.ends_with("/state"), Duration::from_secs(5))
+                .await;
+            init_seen.insert(topic);
+        }
+        assert_eq!(state.status_calls.load(Ordering::SeqCst), 0);
+
+        // 1. Single-command HTTP 503 failure -> external `changed` within 50ms MUST sync.
+        *state.batch_failure_mode.lock().unwrap() = "single_error".into();
+        broker.send_publish("amaran/light-0/set", r#"{"brightness":33}"#);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while state.single_calls.load(Ordering::SeqCst) < 1
+            || state.in_flight.load(Ordering::SeqCst) > 0
+        {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        {
+            let mut map = state.lighting.lock().await;
+            map["light-2"]["intensity"] = json!(770);
+        }
+        state.emit_changed();
+        broker
+            .wait_publish(
+                |t, p| t == "amaran/light-2/state" && p.contains("\"brightness\":77"),
+                Duration::from_secs(3),
+            )
+            .await;
+        assert_eq!(state.status_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Batch `Unavailable` (503) failure -> external `changed` within 50ms MUST sync.
+        let batches_before = state.batch_calls.load(Ordering::SeqCst);
+        *state.batch_failure_mode.lock().unwrap() = "unavailable".into();
+        broker.send_publish("amaran/light-0/set", r#"{"state":"OFF"}"#);
+        broker.send_publish("amaran/light-1/set", r#"{"state":"OFF"}"#);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while state.batch_calls.load(Ordering::SeqCst) <= batches_before
+            || state.in_flight.load(Ordering::SeqCst) > 0
+        {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        {
+            let mut map = state.lighting.lock().await;
+            map["light-2"]["intensity"] = json!(660);
+        }
+        state.emit_changed();
+        broker
+            .wait_publish(
+                |t, p| t == "amaran/light-2/state" && p.contains("\"brightness\":66"),
+                Duration::from_secs(3),
+            )
+            .await;
+        assert_eq!(state.status_calls.load(Ordering::SeqCst), 2);
+
+        // 3. Batch `PreDelivery` (400) failure with failing per-light fallbacks -> external `changed` within 50ms MUST sync.
+        let singles_before = state.single_calls.load(Ordering::SeqCst);
+        *state.batch_failure_mode.lock().unwrap() = "pre_delivery_fail".into();
+        broker.send_publish("amaran/light-0/set", r#"{"brightness":44}"#);
+        broker.send_publish("amaran/light-1/set", r#"{"brightness":44}"#);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while state.single_calls.load(Ordering::SeqCst) < singles_before + 2
+            || state.in_flight.load(Ordering::SeqCst) > 0
+        {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        {
+            let mut map = state.lighting.lock().await;
+            map["light-2"]["intensity"] = json!(580);
+        }
+        state.emit_changed();
+        broker
+            .wait_publish(
+                |t, p| t == "amaran/light-2/state" && p.contains("\"brightness\":58"),
+                Duration::from_secs(3),
+            )
+            .await;
+        assert_eq!(state.status_calls.load(Ordering::SeqCst), 3);
 
         let _ = stop_tx.send(());
         bridge.await.unwrap().unwrap();
