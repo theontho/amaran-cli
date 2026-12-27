@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { BleUnavailableError } from '../ble/availability.js';
 import { CircadianScheduler, type CircadianSchedulerDeps } from '../ble/circadianScheduler.js';
 import type { MeshLight } from '../ble/storage.js';
 import type { Config } from '../config.js';
@@ -177,5 +178,63 @@ describe('CircadianScheduler', () => {
     expect(timers[2].ms).toBe(90_000);
     expect(automaticCct).toHaveBeenCalledTimes(2);
     expect(log).toHaveBeenLastCalledWith('Circadian run failed: Failed to load config: Unexpected end of JSON input');
+  });
+
+  it('orders reachable lights first, skips cooling lights, re-probes after cooldown, and preserves config order', async () => {
+    const orderKeys = vi.fn(() => ['back', 'desk']);
+    let deskCooling = true;
+    let deskWasSilent = true;
+    const automaticCct = vi.fn(async (key: string) => {
+      if (key === 'desk') {
+        deskWasSilent = false;
+      }
+      return { skipped: false as const, strategy: 'cct' };
+    });
+    const { scheduler, log } = harness(
+      { circadianDaemon: { enabled: true } },
+      {
+        controller: {
+          automaticCct,
+          orderKeys,
+          isCooling: (key) => key === 'desk' && deskCooling,
+          wasSilent: (key) => key === 'desk' && deskWasSilent,
+        },
+      }
+    );
+
+    // Tick 1: desk is cooling -> skipped without probing BLE, back updated first, results stay in config order [desk, back].
+    await scheduler.runOnce();
+    expect(automaticCct.mock.calls.map(([k]) => k)).toEqual(['back']);
+    expect(scheduler.state().lastLights?.map((l) => [l.key, l.outcome])).toEqual([
+      ['desk', 'skipped (unreachable-cooldown)'],
+      ['back', 'cct'],
+    ]);
+    expect(log).toHaveBeenLastCalledWith('Circadian: 2400K at 40% → desk skipped (unreachable-cooldown), back cct');
+
+    // Tick 2: cooldown expired -> back probed first, then desk re-probed and recovers!
+    deskCooling = false;
+    automaticCct.mockClear();
+    await scheduler.runOnce();
+    expect(automaticCct.mock.calls.map(([k]) => k)).toEqual(['back', 'desk']);
+    expect(scheduler.state().lastLights?.map((l) => [l.key, l.outcome])).toEqual([
+      ['desk', 'cct'],
+      ['back', 'cct'],
+    ]);
+  });
+
+  it('breaks early when BLE reports unavailable without probing remaining lights', async () => {
+    const automaticCct = vi.fn().mockRejectedValueOnce(new BleUnavailableError('Bluetooth adapter is off', 5000));
+    const { scheduler } = harness({ circadianDaemon: { enabled: true } }, { controller: { automaticCct } });
+
+    await scheduler.runOnce();
+
+    expect(automaticCct).toHaveBeenCalledTimes(1);
+    expect(scheduler.state()).toMatchObject({
+      lastError: 'desk: Bluetooth adapter is off',
+      lastLights: [
+        { key: 'desk', outcome: 'failed (Bluetooth adapter is off)' },
+        { key: 'back', outcome: 'skipped (ble-unavailable)' },
+      ],
+    });
   });
 });

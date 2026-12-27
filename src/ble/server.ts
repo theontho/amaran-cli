@@ -204,11 +204,12 @@ export function createBleServer(
   let statusRefresh: Promise<ReturnType<DashboardStore['saveStatus']>> | undefined;
   const refreshStatus = () => {
     if (statusRefresh) return statusRefresh;
-    const signal = AbortSignal.timeout(8000);
+    const signal = AbortSignal.timeout(15_000);
     const keys = controller.connectedLightKeys();
     const refresh = (async () => {
-      const lighting = keys.length ? await controller.snapshot(keys, false, signal) : {};
-      const fans = keys.length ? await controller.fans(keys, undefined, signal) : {};
+      const { lighting, fans } = keys.length
+        ? await controller.dashboardSnapshot(keys, signal)
+        : { lighting: {}, fans: {} };
       const simulatedCct = Object.fromEntries(
         controller.config.lights.map((light) => {
           const caps = capabilities(light);

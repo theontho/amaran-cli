@@ -4,7 +4,7 @@ import { CURVE_HELP_TEXT, DEFAULT_CURVE } from '../../daylightSimulation/constan
 import { calculateCurrentCCT } from '../../daylightSimulation/currentCct.js';
 import { formatLocation } from '../../daylightSimulation/privacyUtil.js';
 import type { WeatherOptions } from '../../daylightSimulation/types.js';
-import { DEVICE_DEFAULTS } from '../../deviceControl/constants.js';
+import { commandThrottleDelayMs } from '../../deviceControl/constants.js';
 import type { CommandDeps } from '../../deviceControl/types.js';
 import { commandCallbackPromise, isLightDevice } from '../cmdUtils.js';
 import { parseStrictNumber } from '../parseUtils.js';
@@ -204,7 +204,7 @@ function handleAutoCct(deps: CommandDeps) {
       return;
     }
 
-    const waitMs = DEVICE_DEFAULTS.statusCheckDelay;
+    const waitMs = commandThrottleDelayMs();
     const offDevices: LightDevice[] = [];
     const activeDevices: LightDevice[] = [];
 
@@ -348,7 +348,7 @@ function handleAutoCct(deps: CommandDeps) {
           callback(ok, message, data);
         })
       );
-      if (i < activeDevices.length - 1) {
+      if (i < activeDevices.length - 1 && device.backend !== 'ble' && waitMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, waitMs));
       }
     }

@@ -30,7 +30,7 @@ use crate::style::{blue, green, red, yellow};
 
 /// `DEVICE_DEFAULTS.commandThrottleDelay`.
 const COMMAND_THROTTLE: Duration = Duration::from_millis(250);
-fn command_throttle() -> Duration {
+pub(crate) fn command_throttle() -> Duration {
     std::env::var("AMARAN_DESKTOP_THROTTLE_MS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())

@@ -369,7 +369,7 @@ impl BleHttp {
         if !self.supports_command(command) {
             return Err(UNSUPPORTED_MESSAGE.into());
         }
-        if self.has("batch") && command != "toggle" {
+        if self.has("batch") {
             return self.batch(json!("all"), command, body, false).await;
         }
         let targets: Vec<(String, String)> = self

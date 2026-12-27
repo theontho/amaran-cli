@@ -39,6 +39,9 @@ struct FakeController {
     signals: Mutex<Vec<Signal>>,
     script: Mutex<VecDeque<Reply>>,
     hang: bool,
+    order: Mutex<Option<Vec<String>>>,
+    cooling: Mutex<Vec<String>>,
+    silent: Mutex<Vec<String>>,
 }
 
 impl FakeController {
@@ -70,6 +73,22 @@ impl AutomaticCct for FakeController {
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| Ok(AutomaticOutcome::Applied("cct".into())))
+    }
+
+    fn order_keys(&self, keys: &[String]) -> Vec<String> {
+        self.order
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| keys.to_vec())
+    }
+
+    fn is_cooling(&self, key: &str) -> bool {
+        self.cooling.lock().unwrap().iter().any(|k| k == key)
+    }
+
+    fn was_silent(&self, key: &str) -> bool {
+        self.silent.lock().unwrap().iter().any(|k| k == key)
     }
 }
 
@@ -488,5 +507,116 @@ async fn runs_first_after_five_seconds_then_on_the_interval_with_real_timers() {
         controller.calls().len(),
         4,
         "a stopped scheduler never runs again"
+    );
+}
+
+#[tokio::test]
+async fn orders_reachable_lights_first_skips_cooling_and_recovers_after_cooldown() {
+    let controller = FakeController::default();
+    *controller.order.lock().unwrap() = Some(vec!["back".into(), "desk".into()]);
+    controller.cooling.lock().unwrap().push("desk".into());
+    controller.silent.lock().unwrap().push("desk".into());
+    let h = harness(
+        config(json!({ "circadianDaemon": { "enabled": true } })),
+        Overrides {
+            controller: Some(controller),
+            ..none()
+        },
+    );
+
+    h.scheduler.run_once().await;
+    let called: Vec<String> = h
+        .controller
+        .calls()
+        .into_iter()
+        .map(|(k, _, _)| k)
+        .collect();
+    assert_eq!(called, vec!["back".to_string()]);
+    let outcomes: Vec<_> = h
+        .scheduler
+        .state()
+        .last_lights
+        .unwrap()
+        .into_iter()
+        .map(|l| (l.key, l.outcome))
+        .collect();
+    assert_eq!(
+        outcomes,
+        vec![
+            (
+                "desk".to_string(),
+                "skipped (unreachable-cooldown)".to_string()
+            ),
+            ("back".to_string(), "cct".to_string()),
+        ]
+    );
+
+    // After cooldown expires, back runs first and desk is re-probed and recovers.
+    h.controller.cooling.lock().unwrap().clear();
+    h.controller.calls.lock().unwrap().clear();
+    h.scheduler.run_once().await;
+    let called2: Vec<String> = h
+        .controller
+        .calls()
+        .into_iter()
+        .map(|(k, _, _)| k)
+        .collect();
+    assert_eq!(called2, vec!["back".to_string(), "desk".to_string()]);
+    let outcomes2: Vec<_> = h
+        .scheduler
+        .state()
+        .last_lights
+        .unwrap()
+        .into_iter()
+        .map(|l| (l.key, l.outcome))
+        .collect();
+    assert_eq!(
+        outcomes2,
+        vec![
+            ("desk".to_string(), "cct".to_string()),
+            ("back".to_string(), "cct".to_string()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn breaks_early_when_ble_is_unavailable() {
+    let controller = FakeController::default();
+    controller
+        .script
+        .lock()
+        .unwrap()
+        .push_back(Err(BleError::unavailable("Bluetooth adapter is off", 5000)));
+    let h = harness(
+        config(json!({ "circadianDaemon": { "enabled": true } })),
+        Overrides {
+            controller: Some(controller),
+            ..none()
+        },
+    );
+
+    h.scheduler.run_once().await;
+
+    assert_eq!(h.controller.calls().len(), 1);
+    let state = h.scheduler.state();
+    assert_eq!(
+        state.last_error.as_deref(),
+        Some("desk: Bluetooth adapter is off")
+    );
+    let outcomes: Vec<_> = state
+        .last_lights
+        .unwrap()
+        .into_iter()
+        .map(|l| (l.key, l.outcome))
+        .collect();
+    assert_eq!(
+        outcomes,
+        vec![
+            (
+                "desk".to_string(),
+                "failed (Bluetooth adapter is off)".to_string()
+            ),
+            ("back".to_string(), "skipped (ble-unavailable)".to_string()),
+        ]
     );
 }
