@@ -1,8 +1,7 @@
 //! Ports of `bleHttpControl.test.ts` and `intensityApi.test.ts`, driven through the binary
 //! against an in-process fake daemon.
 
-mod common;
-
+use crate::common;
 use common::{Cli, FakeDaemon, Request, Response, basic_daemon, health};
 use serde_json::{Value, json};
 

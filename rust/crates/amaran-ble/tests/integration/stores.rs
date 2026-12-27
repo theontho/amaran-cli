@@ -1,8 +1,7 @@
 //! Dashboard store and lux estimates (`dashboard.test.ts`), native group
 //! lifecycle (`nativeGroups.test.ts`), local library and mesh import.
 
-mod common;
-
+use crate::common;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

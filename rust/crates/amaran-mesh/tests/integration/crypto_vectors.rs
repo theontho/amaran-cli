@@ -1,7 +1,6 @@
 //! Crypto vectors generated from the TypeScript implementation.
 
-mod common;
-
+use crate::common;
 use amaran_mesh::crypto::{self, Mic, NetworkMessage};
 use amaran_mesh::{Error, MeshCrypto};
 use common::*;

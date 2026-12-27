@@ -5,10 +5,8 @@
 //! Every run sets `autoStartApp: false` and puts a fake `lsof` first on `PATH`, so no test can
 //! start or discover a real Amaran Desktop.
 
-mod common;
-#[path = "common/mock_light_server.rs"]
-mod mock_light_server;
-
+use crate::common;
+use crate::mock_light_server;
 use std::path::PathBuf;
 
 use common::{Cli, Run};

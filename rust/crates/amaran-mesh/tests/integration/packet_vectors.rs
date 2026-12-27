@@ -1,7 +1,6 @@
 //! Telink packet, effect and decoder vectors generated from the TypeScript implementation.
 
-mod common;
-
+use crate::common;
 use amaran_mesh::effects::{self, Effect, EffectOptions, effect_packet};
 use amaran_mesh::fan::describe_fan;
 use amaran_mesh::packets::{packet, packet_bits};

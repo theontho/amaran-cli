@@ -1,8 +1,7 @@
 //! Mesh transport outage recovery (port of `bleTransportRecovery.test.ts`)
 //! plus end-to-end mesh PDU exchanges through the fake Bluetooth adapter.
 
-mod common;
-
+use crate::common;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
