@@ -84,14 +84,13 @@ describe('waitForDaemonReady (/health?wait)', () => {
       requests++;
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
       seenWaitParam = url.searchParams.get('wait');
-      const rawWait = Number(seenWaitParam ?? 0);
-      const waitMs = Number.isFinite(rawWait) ? Math.min(Math.max(0, rawWait), 10_000) : 0;
-      if (waitMs > 0 && !ready) {
+      const hasWait = seenWaitParam !== null && Number(seenWaitParam) > 0;
+      if (hasWait && !ready) {
         await new Promise<void>((resolve) => {
           const t = setTimeout(() => {
             waiters.delete(onReady);
             resolve();
-          }, waitMs);
+          }, 5_000);
           const onReady = () => {
             clearTimeout(t);
             resolve();

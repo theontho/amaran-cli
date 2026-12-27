@@ -204,6 +204,9 @@ export function createBleServer(
   let statusRefresh: Promise<ReturnType<DashboardStore['saveStatus']>> | undefined;
   let lastLiveStatusAt = 0;
   const DASHBOARD_FRESH_STATUS_MS = 15_000;
+  const invalidateLiveStatus = () => {
+    lastLiveStatusAt = 0;
+  };
   const refreshStatus = () => {
     if (statusRefresh) return statusRefresh;
     const signal = AbortSignal.timeout(15_000);
@@ -589,6 +592,7 @@ export function createBleServer(
         }
         if (request.method === 'POST') {
           reply(202, { ok: true, result: await programs.start(await bodyOf(request, 65536)) });
+          invalidateLiveStatus();
           return;
         }
       }
@@ -606,6 +610,7 @@ export function createBleServer(
         }
         if (request.method === 'DELETE') {
           reply(200, { ok: true, result: await programs.stop(decodeURIComponent(program[1])) });
+          invalidateLiveStatus();
           return;
         }
       }
@@ -683,17 +688,15 @@ export function createBleServer(
           .strict()
           .parse(await bodyOf(request));
         await manual(fanTargets(body.targets), body.action, body.args);
-        reply(200, {
-          ok: true,
-          verified: true,
-          result: await controller.transition(
-            fanTargets(body.targets),
-            body.action,
-            body.args,
-            body.seconds,
-            cancellation.signal
-          ),
-        });
+        const transitionResult = await controller.transition(
+          fanTargets(body.targets),
+          body.action,
+          body.args,
+          body.seconds,
+          cancellation.signal
+        );
+        invalidateLiveStatus();
+        reply(200, { ok: true, verified: true, result: transitionResult });
         return;
       }
       const disconnect = /^\/lights\/([^/]+)\/disconnect$/.exec(route);
@@ -704,6 +707,7 @@ export function createBleServer(
         const key = decodeURIComponent(disconnect[1]);
         await programs.cancelTargets([key]);
         const result = controller.disconnectLight(key);
+        invalidateLiveStatus();
         broadcastEvent('changed', { topic: 'metadata' });
         broadcastEvent('changed', { topic: 'status' });
         reply(200, { ok: true, result });
@@ -717,6 +721,7 @@ export function createBleServer(
           .parse(await bodyOf(request));
         const key = decodeURIComponent(reconnect[1]);
         const result = await controller.reconnectLight(key, body.force ?? false, cancellation.signal);
+        invalidateLiveStatus();
         broadcastEvent('changed', { topic: 'metadata' });
         broadcastEvent('changed', { topic: 'status' });
         reply(200, { ok: true, verified: result.verified, result });
@@ -729,6 +734,7 @@ export function createBleServer(
           await bodyOf(request),
           cancellation.signal
         );
+        if (!result.skipped) invalidateLiveStatus();
         reply(200, { ok: true, verified: !result.skipped, result });
         return;
       }
@@ -773,6 +779,7 @@ export function createBleServer(
           cancellation.signal,
           'rpm' in body ? body.rpm : undefined
         );
+        if (request.method === 'POST') invalidateLiveStatus();
         reply(200, { ok: true, verified: true, result: { states } });
         return;
       }
@@ -789,6 +796,7 @@ export function createBleServer(
         const keys = fanTargets(body.targets);
         await manual(keys, body.action, body.args);
         const result = await controller.batch(keys, body.action, body.args, body.broadcast, cancellation.signal);
+        invalidateLiveStatus();
         reply(200, { ok: true, verified: true, result });
         return;
       }
@@ -803,11 +811,9 @@ export function createBleServer(
           .parse(await bodyOf(request));
         const keys = fanTargets(body.targets);
         await manual(keys, 'brightness', { value: body.brightness });
-        reply(200, {
-          ok: true,
-          verified: true,
-          result: await controller.fade(keys, body.brightness, body.seconds, cancellation.signal),
-        });
+        const fadeResult = await controller.fade(keys, body.brightness, body.seconds, cancellation.signal);
+        invalidateLiveStatus();
+        reply(200, { ok: true, verified: true, result: fadeResult });
         return;
       }
       const libraryRoute = /^\/library\/(scenes|presets|quickshots)(?:\/([^/]+)(?:\/(recall))?)?$/.exec(route);
@@ -850,6 +856,7 @@ export function createBleServer(
               body.seconds === undefined
                 ? await controller.restore(states, cancellation.signal)
                 : await controller.transitionScene(states, body.seconds, cancellation.signal);
+            invalidateLiveStatus();
             reply(200, { ok: true, verified: true, result });
             return;
           }
@@ -969,7 +976,10 @@ export function createBleServer(
             group.native?.status === 'ready' ? group.native.address : undefined
           );
       } else result = await controller.execute(key, match[2], body, cancellation.signal);
-      if (request.method === 'POST') broadcastEvent('changed', { topic: 'status' });
+      if (request.method === 'POST') {
+        invalidateLiveStatus();
+        broadcastEvent('changed', { topic: 'status' });
+      }
       reply(200, { ok: true, verified: true, result });
     } catch (error) {
       console.error(`BLE API request failed: ${(error as Error).message}`);

@@ -256,5 +256,38 @@ describe('bounded media programs', () => {
     expect(arg?.back).toBe(0);
     expect(arg?.desk).toBeGreaterThan(9);
     await heteroJobs.close();
+
+    // Preserves indefinite (null) overrides for single-target and all-indefinite restorations.
+    const singleIndefControl = {
+      ...uniformControl,
+      overrideStatus: () => ({ desk: Number.MAX_SAFE_INTEGER }),
+      override: vi.fn(async () => ({ desk: Number.MAX_SAFE_INTEGER })),
+    };
+    const singleIndefJobs = new Programs(singleIndefControl, () => ['desk'], { timeScale: FAST_TIME_SCALE });
+    const job3 = await singleIndefJobs.start({
+      kind: 'timeline',
+      targets: ['desk'],
+      duration: 1,
+      steps: [{ at: 0, action: 'brightness', args: { value: 20 } }],
+    });
+    await waitFor(() => singleIndefJobs.get(job3.id).state === 'completed');
+    expect(singleIndefControl.override).toHaveBeenCalledExactlyOnceWith(['desk'], null);
+    await singleIndefJobs.close();
+
+    const allIndefControl = {
+      ...uniformControl,
+      overrideStatus: () => ({ desk: Number.MAX_SAFE_INTEGER, back: Number.MAX_SAFE_INTEGER }),
+      override: vi.fn(async () => ({ desk: Number.MAX_SAFE_INTEGER, back: Number.MAX_SAFE_INTEGER })),
+    };
+    const allIndefJobs = new Programs(allIndefControl, () => ['desk', 'back'], { timeScale: FAST_TIME_SCALE });
+    const job4 = await allIndefJobs.start({
+      kind: 'timeline',
+      targets: 'all',
+      duration: 1,
+      steps: [{ at: 0, action: 'brightness', args: { value: 20 } }],
+    });
+    await waitFor(() => allIndefJobs.get(job4.id).state === 'completed');
+    expect(allIndefControl.override).toHaveBeenCalledExactlyOnceWith(['desk', 'back'], null);
+    await allIndefJobs.close();
   });
 });

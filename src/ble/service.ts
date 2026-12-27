@@ -85,8 +85,9 @@ export async function waitForDaemonReady(hint: string, options: WaitForDaemonRea
 
   while (Date.now() < deadline) {
     const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) break;
     const waitMs = Math.max(1, Math.min(remainingMs, maxChunkWaitMs));
-    const fetchTimeoutMs = Math.min(remainingMs + 2_000, waitMs + 5_000);
+    const fetchTimeoutMs = Math.min(remainingMs, waitMs + 5_000);
     const reqStart = Date.now();
     let shouldBackoff = true;
     try {
@@ -99,6 +100,10 @@ export async function waitForDaemonReady(hint: string, options: WaitForDaemonRea
         lights?: unknown[];
       };
       if (response.ok && health.connected && health.features?.verifiedCommands) {
+        if (Date.now() > deadline) {
+          error = new Error('Timed out waiting for BLE daemon readiness');
+          break;
+        }
         console.log(`BLE service is running with verified control for ${health.lights?.length ?? 0} fixtures.`);
         return;
       }

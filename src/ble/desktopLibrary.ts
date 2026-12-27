@@ -431,8 +431,18 @@ function parseMemberIndexFast(
     }
     if (ok) return index;
   }
-  fallbackSchema.parse(raw);
-  return new Map();
+  const rows = fallbackSchema.parse(raw);
+  const index = new Map<string, string[]>();
+  for (const row of rows as Array<Record<string, string>>) {
+    const owner = row[ownerField];
+    let list = index.get(owner);
+    if (!list) {
+      list = [];
+      index.set(owner, list);
+    }
+    list.push(row.node_name);
+  }
+  return index;
 }
 
 function parseGroupsFast(raw: unknown[]): ParsedGroup[] {
@@ -498,8 +508,17 @@ function parseShotDetailsIndexFast(raw: unknown[]): Map<string, ParsedShotDetail
     }
     if (ok) return index;
   }
-  ShotDetailRowsSchema.parse(raw);
-  return new Map();
+  const rows = ShotDetailRowsSchema.parse(raw);
+  const index = new Map<string, ParsedShotDetail[]>();
+  for (const row of rows) {
+    let list = index.get(row.quick_shot_id);
+    if (!list) {
+      list = [];
+      index.set(row.quick_shot_id, list);
+    }
+    list.push(row);
+  }
+  return index;
 }
 
 function parsePresetsFast(raw: unknown[]): ParsedPreset[] {

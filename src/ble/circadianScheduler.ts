@@ -45,6 +45,7 @@ export class CircadianScheduler {
   private abort: AbortController | undefined;
   private stopped = false;
   private lastSummary: string | undefined;
+  private silentCursor = 0;
   private readonly status: DaemonCircadianState = {
     enabled: false,
     intervalSeconds: DAEMON_CIRCADIAN_DEFAULT_INTERVAL_SECONDS,
@@ -134,9 +135,18 @@ export class CircadianScheduler {
         ? this.deps.controller.orderKeys(this.deps.lights.map((light) => light.key))
         : this.deps.lights.map((light) => light.key);
       const lightsByKey = new Map(this.deps.lights.map((light) => [light.key, light]));
-      const orderedLights = orderedKeys
+      const rawOrdered = orderedKeys
         .map((key) => lightsByKey.get(key))
         .filter((light): light is MeshLight => light !== undefined);
+      const isCoolingKey = (key: string) => this.deps.controller.isCooling?.(key) ?? false;
+      const wasSilentKey = (key: string) => this.deps.controller.wasSilent?.(key) ?? false;
+      const nonSilent = rawOrdered.filter((light) => !wasSilentKey(light.key));
+      const expiredSilent = rawOrdered.filter((light) => wasSilentKey(light.key) && !isCoolingKey(light.key));
+      const coolingSilent = rawOrdered.filter((light) => isCoolingKey(light.key));
+      const offset = expiredSilent.length > 0 ? this.silentCursor % expiredSilent.length : 0;
+      const rotatedExpired =
+        offset > 0 ? [...expiredSilent.slice(offset), ...expiredSilent.slice(0, offset)] : expiredSilent;
+      const orderedLights = [...nonSilent, ...rotatedExpired, ...coolingSilent];
       const resultsByKey = new Map<string, CircadianLightResult>();
       const failures: string[] = [];
       let anyAnswered = false;
@@ -197,6 +207,9 @@ export class CircadianScheduler {
             reprobedSilentFailed = true;
           }
         }
+      }
+      if (reprobedSilentFailed) {
+        this.silentCursor += 1;
       }
       const results: CircadianLightResult[] = this.deps.lights
         .map((light) => resultsByKey.get(light.key))

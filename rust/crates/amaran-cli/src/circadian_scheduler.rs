@@ -226,6 +226,7 @@ struct State {
     abort: Option<(u64, Signal)>,
     runs: u64,
     stopped: bool,
+    silent_cursor: usize,
     last_summary: Option<String>,
     status: DaemonCircadianState,
 }
@@ -451,9 +452,31 @@ impl Inner {
             .iter()
             .map(|light| (light.key.as_str(), light))
             .collect();
-        let ordered_lights: Vec<&MeshLight> = ordered_keys
+        let raw_ordered: Vec<&MeshLight> = ordered_keys
             .iter()
             .filter_map(|key| lights_by_key.get(key.as_str()).copied())
+            .collect();
+        let silent_cursor = self.state.lock().unwrap().silent_cursor;
+        let mut non_silent = Vec::with_capacity(raw_ordered.len());
+        let mut expired_silent = Vec::new();
+        let mut cooling_silent = Vec::new();
+        for light in raw_ordered {
+            if !self.deps.controller.was_silent(&light.key) {
+                non_silent.push(light);
+            } else if self.deps.controller.is_cooling(&light.key) {
+                cooling_silent.push(light);
+            } else {
+                expired_silent.push(light);
+            }
+        }
+        if !expired_silent.is_empty() {
+            let offset = silent_cursor % expired_silent.len();
+            expired_silent.rotate_left(offset);
+        }
+        let ordered_lights: Vec<&MeshLight> = non_silent
+            .into_iter()
+            .chain(expired_silent)
+            .chain(cooling_silent)
             .collect();
         let mut results_by_key: std::collections::HashMap<String, CircadianLightResult> =
             std::collections::HashMap::with_capacity(self.deps.lights.len());
@@ -570,6 +593,9 @@ impl Inner {
                 .join(", ")
         );
         let mut state = self.state.lock().unwrap();
+        if reprobed_silent_failed {
+            state.silent_cursor = state.silent_cursor.wrapping_add(1);
+        }
         state.status.last_run_at = Some(iso(now));
         state.status.last_target = Some(target);
         state.status.last_lights = Some(results);

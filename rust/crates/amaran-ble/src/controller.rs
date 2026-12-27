@@ -676,21 +676,15 @@ impl VerifiedController {
         };
         let mut patch = RuntimeUpdate::default();
         if !steady.is_empty() {
-            let mut steady_map = self.inner.steady.lock().unwrap();
-            for (key, state) in &steady {
-                steady_map.insert(key.clone(), state.clone());
-            }
-            patch.steady = steady;
+            patch.steady = steady.clone();
         }
         if clear_automatic_off {
-            let mut auto_off = self.inner.automatic_off.lock().unwrap();
             for key in keys {
-                auto_off.remove(key);
                 patch.automatic_off.insert(key.clone(), false);
             }
         }
         {
-            let mut overrides = self.inner.overrides.lock().unwrap();
+            let overrides = self.inner.overrides.lock().unwrap();
             for key in keys {
                 let current = self
                     .inner
@@ -700,12 +694,30 @@ impl VerifiedController {
                     .or_else(|| overrides.get(key).copied())
                     .unwrap_or(0);
                 let expires = if replace { until } else { until.max(current) };
-                overrides.insert(key.clone(), expires);
                 patch.overrides.insert(key.clone(), expires);
             }
         }
+        let next_overrides = patch.overrides.clone();
         if let Some(history) = &self.inner.history {
             history.update_runtime(patch)?;
+        }
+        if !steady.is_empty() {
+            let mut steady_map = self.inner.steady.lock().unwrap();
+            for (key, state) in steady {
+                steady_map.insert(key, state);
+            }
+        }
+        if clear_automatic_off {
+            let mut auto_off = self.inner.automatic_off.lock().unwrap();
+            for key in keys {
+                auto_off.remove(key);
+            }
+        }
+        {
+            let mut overrides = self.inner.overrides.lock().unwrap();
+            for (key, expires) in next_overrides {
+                overrides.insert(key, expires);
+            }
         }
         Ok(())
     }
@@ -714,14 +726,13 @@ impl VerifiedController {
         if steady.is_empty() {
             return Ok(());
         }
-        {
-            let mut steady_map = self.inner.steady.lock().unwrap();
-            for (key, state) in &steady {
-                steady_map.insert(key.clone(), state.clone());
-            }
-        }
+        let next_steady = steady.clone();
         if let Some(history) = &self.inner.history {
             history.save_steady_batch(steady)?;
+        }
+        let mut steady_map = self.inner.steady.lock().unwrap();
+        for (key, state) in next_steady {
+            steady_map.insert(key, state);
         }
         Ok(())
     }
@@ -737,16 +748,14 @@ impl VerifiedController {
         if self.is_automatic_off(key) == off {
             return Ok(());
         }
-        {
-            let mut set = self.inner.automatic_off.lock().unwrap();
-            if off {
-                set.insert(key.to_owned());
-            } else {
-                set.remove(key);
-            }
-        }
         if let Some(history) = &self.inner.history {
             history.set_automatic_off(key, off)?;
+        }
+        let mut set = self.inner.automatic_off.lock().unwrap();
+        if off {
+            set.insert(key.to_owned());
+        } else {
+            set.remove(key);
         }
         Ok(())
     }
@@ -828,20 +837,23 @@ impl VerifiedController {
         self.serialize(signal, move |this| async move {
             let now = now_ms();
             let mut patch = RuntimeUpdate::default();
-            {
-                let mut map = this.inner.overrides.lock().unwrap();
-                for (key, minutes) in overrides {
-                    let expires = match minutes {
-                        None => NO_EXPIRY,
-                        Some(0.0) => 0,
-                        Some(m) => now + (m * 60_000.0).round() as i64,
-                    };
-                    map.insert(key.clone(), expires);
-                    patch.overrides.insert(key, expires);
-                }
+            for (key, minutes) in overrides {
+                let expires = match minutes {
+                    None => NO_EXPIRY,
+                    Some(0.0) => 0,
+                    Some(m) => now + (m * 60_000.0).round() as i64,
+                };
+                patch.overrides.insert(key, expires);
             }
+            let next_overrides = patch.overrides.clone();
             if let Some(history) = &this.inner.history {
                 history.update_runtime(patch)?;
+            }
+            {
+                let mut map = this.inner.overrides.lock().unwrap();
+                for (key, expires) in next_overrides {
+                    map.insert(key, expires);
+                }
             }
             this.override_status(&keys)
         })
@@ -1124,6 +1136,7 @@ impl VerifiedController {
         timeout_ms: u64,
         signal: Option<&Signal>,
         read: F,
+        record_miss: bool,
     ) -> Result<T>
     where
         F: FnOnce() -> Fut,
@@ -1145,7 +1158,8 @@ impl VerifiedController {
                 Ok(value)
             }
             Err(error) => {
-                if !signal.is_some_and(Signal::is_aborted)
+                if record_miss
+                    && !signal.is_some_and(Signal::is_aborted)
                     && !error.is_unavailable()
                     && !is_proxy_write_timeout(&error)
                 {
@@ -1175,6 +1189,7 @@ impl VerifiedController {
         let mut last_error: Option<BleError> = None;
         let mut reprobed_silent = false;
         let ordered = self.by_reach(&lights);
+        let can_reconnect_before = ordered.iter().any(|l| self.may_reconnect_for(l.address));
         for light in &ordered {
             check(signal.as_ref())?;
             let was_silent = self.was_silent(light.address);
@@ -1205,7 +1220,7 @@ impl VerifiedController {
                     let link = this.inner.link.clone();
                     let addr = fixture.address;
                     match this
-                        .probe_once(addr, timeout_ms, signal, || link.read_state(addr))
+                        .probe_once(addr, timeout_ms, signal, || link.read_state(addr), true)
                         .await
                     {
                         Ok(mut state) => {
@@ -1214,9 +1229,13 @@ impl VerifiedController {
                             }
                             let link_fan = this.inner.link.clone();
                             let fan = this
-                                .probe_once(addr, 2500, signal, || async {
-                                    Ok(describe_fan(&link_fan.read_fan(addr).await?))
-                                })
+                                .probe_once(
+                                    addr,
+                                    2500,
+                                    signal,
+                                    || async { Ok(describe_fan(&link_fan.read_fan(addr).await?)) },
+                                    false,
+                                )
                                 .await
                                 .ok();
                             Ok(Ok((state, fan)))
@@ -1256,14 +1275,22 @@ impl VerifiedController {
             }
         }
         if lighting.is_empty() {
-            if self.inner.link.ready() && ordered.iter().any(|l| self.may_reconnect_for(l.address))
-            {
-                let ordered_addrs: Vec<u16> = ordered.iter().map(|l| l.address).collect();
+            let can_force_gap = || {
+                let reach = self.inner.reach.lock().unwrap();
+                reach
+                    .forced_at
+                    .is_none_or(|forced| monotonic_ms() - forced >= FORCED_GAP_MS)
+            };
+            if self.inner.link.ready() && can_reconnect_before && can_force_gap() {
                 let _ = self
                     .serialize(signal, move |this| async move {
-                        if this.inner.link.ready()
-                            && ordered_addrs.iter().any(|&a| this.may_reconnect_for(a))
-                        {
+                        let gap_ok = {
+                            let reach = this.inner.reach.lock().unwrap();
+                            reach
+                                .forced_at
+                                .is_none_or(|forced| monotonic_ms() - forced >= FORCED_GAP_MS)
+                        };
+                        if this.inner.link.ready() && can_reconnect_before && gap_ok {
                             this.inner.reach.lock().unwrap().forced(monotonic_ms());
                             this.inner.link.disconnect().await;
                         }
@@ -1354,14 +1381,14 @@ impl VerifiedController {
         if previous.mode == Mode::Effect {
             return Ok(());
         }
+        if let Some(history) = &self.inner.history {
+            history.save_steady(&light.key, previous)?;
+        }
         self.inner
             .steady
             .lock()
             .unwrap()
             .insert(light.key.clone(), previous.clone());
-        if let Some(history) = &self.inner.history {
-            history.save_steady(&light.key, previous)?;
-        }
         Ok(())
     }
 
@@ -2236,11 +2263,15 @@ impl VerifiedController {
         for item in items {
             check(signal)?;
             let final_state = if sent_keys.contains(&item.light.key) {
-                let observed = self.read_state(item.light.address, signal).await?;
-                if item.expected.matches(&observed) {
-                    observed
-                } else {
-                    self.apply(item, signal).await?
+                match self.read_state(item.light.address, signal).await {
+                    Ok(observed) if item.expected.matches(&observed) => observed,
+                    Ok(_) => self.apply(item, signal).await?,
+                    Err(error) => {
+                        if signal.is_some_and(Signal::is_aborted) {
+                            return Err(error);
+                        }
+                        self.apply(item, signal).await?
+                    }
                 }
             } else {
                 self.apply(item, signal).await?
@@ -2868,6 +2899,7 @@ impl VerifiedController {
                 }
             }
             if expected.matches(&state) {
+                this.remember_steady(&light, &state)?;
                 this.set_automatic_off(&key, false)?;
                 return Ok(AutomaticResult::applied(strategy, state));
             }

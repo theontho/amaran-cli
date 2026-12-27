@@ -223,20 +223,45 @@ function handleStatus(deps: CommandDeps) {
             ? await controller.getBulkNodeConfigs(connectedTargets)
             : null;
 
-        const fetched = await Promise.all(
-          targets.map(async (device) => {
-            if (device.disconnected === true) {
-              return { device, disconnected: true as const, config: {} as Record<string, unknown> };
-            }
-            const bulk = bulkConfigs?.get(device.node_id);
-            const config = bulk ?? (await fetchDeviceStatus(device, controller, options, false));
-            return { device, disconnected: false as const, config };
-          })
-        );
+        type StatusEntry =
+          | { device: Device & { node_id: string }; kind: 'disconnected' }
+          | { device: Device & { node_id: string }; kind: 'unreachable' }
+          | { device: Device & { node_id: string }; kind: 'ok'; config: Record<string, unknown> }
+          | { device: Device & { node_id: string }; kind: 'error'; error: Error };
 
+        const readTarget = async (device: Device & { node_id: string }): Promise<StatusEntry> => {
+          if (device.disconnected === true) {
+            return { device, kind: 'disconnected' };
+          }
+          if (bulkConfigs !== null) {
+            const bulk = bulkConfigs.get(device.node_id);
+            return bulk ? { device, kind: 'ok', config: bulk } : { device, kind: 'unreachable' };
+          }
+          try {
+            const config = await fetchDeviceStatus(device, controller, options, false);
+            return { device, kind: 'ok', config };
+          } catch (error) {
+            const err = error instanceof Error ? error : new Error(String(error));
+            return { device, kind: 'error', error: err };
+          }
+        };
+
+        let fetched: StatusEntry[];
+        if (bulkConfigs !== null || !connectedTargets.some((d) => d.backend === 'ble')) {
+          fetched = await Promise.all(targets.map((device) => readTarget(device)));
+        } else {
+          // Serialize per-light fallback reads on BLE daemons without bulk status so large setups
+          // cannot overflow the daemon's 16-entry command queue.
+          fetched = [];
+          for (const device of targets) {
+            fetched.push(await readTarget(device));
+          }
+        }
+
+        let firstError: Error | undefined;
         const jsonEntries: Array<{ device: Device; status: Record<string, unknown> }> = [];
         for (const entry of fetched) {
-          if (entry.disconnected) {
+          if (entry.kind === 'disconnected') {
             if (options.json) {
               jsonEntries.push({ device: entry.device, status: { disconnected: true } });
             } else {
@@ -248,12 +273,36 @@ function handleStatus(deps: CommandDeps) {
             }
             continue;
           }
+          if (entry.kind === 'unreachable') {
+            if (options.json) {
+              jsonEntries.push({ device: entry.device, status: { unreachable: true } });
+            } else {
+              const displayName =
+                entry.device.device_name || entry.device.name || entry.device.id || entry.device.node_id;
+              console.log(chalk.blue(`Status for ${displayName} (${entry.device.node_id}):`));
+              console.log(`  State: ${chalk.yellow('Unreachable (silent/cooling)')}`);
+              console.log('');
+            }
+            continue;
+          }
+          if (entry.kind === 'error') {
+            firstError ??= entry.error;
+            if (!options.json) {
+              const displayName =
+                entry.device.device_name || entry.device.name || entry.device.id || entry.device.node_id;
+              console.error(chalk.red(`✗ Failed to get status for ${displayName}: ${entry.error.message}`));
+            }
+            continue;
+          }
           if (options.json) {
             jsonEntries.push({ device: entry.device, status: entry.config });
           } else {
             printDeviceStatus(entry.device, entry.config as NodeConfig);
             console.log(''); // Newline between devices
           }
+        }
+        if (firstError) {
+          throw firstError;
         }
         if (options.json) {
           console.log(JSON.stringify(jsonEntries, null, 2));

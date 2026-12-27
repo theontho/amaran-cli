@@ -5,7 +5,6 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use futures_util::future::try_join_all;
 use reqwest::Method;
 use serde_json::{Map, Value, json};
 
@@ -370,7 +369,21 @@ impl BleHttp {
             return Err(UNSUPPORTED_MESSAGE.into());
         }
         if self.has("batch") {
-            return self.batch(json!("all"), command, body, false).await;
+            if command != "toggle" {
+                return self.batch(json!("all"), command, body, false).await;
+            }
+            match self.batch(json!("all"), command, body.clone(), false).await {
+                Ok(data) => return Ok(data),
+                Err(message) => {
+                    if message.contains("delivery interrupted")
+                        || message.contains("Partial batch failure")
+                        || message.starts_with("Unable to reach BLE backend")
+                        || message.starts_with("BLE backend request timed out")
+                    {
+                        return Err(message);
+                    }
+                }
+            }
         }
         let targets: Vec<(String, String)> = self
             .devices
@@ -756,7 +769,6 @@ impl BleHttp {
             .and_then(|value| field(value, "lighting"))
             .and_then(Value::as_object);
         let mut configs = HashMap::new();
-        let mut missing = Vec::new();
 
         for device in devices {
             if device.get("disconnected") == Some(&Value::Bool(true)) {
@@ -780,24 +792,6 @@ impl BleHttp {
                     merged.insert(k, v);
                 }
                 configs.insert(node_id.to_string(), merged);
-            } else {
-                missing.push(node_id.to_string());
-            }
-        }
-
-        if !missing.is_empty() {
-            let fetched = try_join_all(missing.iter().map(|id| async move {
-                let data = self.get_node_config(id).await?;
-                let inner = data
-                    .as_ref()
-                    .and_then(|v| field(v, "data"))
-                    .cloned()
-                    .or(data);
-                Ok::<_, String>((id.clone(), obj(inner.unwrap_or(Value::Null))))
-            }))
-            .await?;
-            for (id, map) in fetched {
-                configs.insert(id, map);
             }
         }
 

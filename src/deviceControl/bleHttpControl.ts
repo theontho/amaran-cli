@@ -96,7 +96,6 @@ export default class BleHttpController {
     const result = z.object({ lighting: z.record(z.unknown()).optional() }).parse(response.result ?? {});
     const lighting = result.lighting ?? {};
     const configs = new Map<string, Record<string, unknown>>();
-    const missing: Device[] = [];
 
     for (const device of devices) {
       const nodeId = device.node_id;
@@ -104,32 +103,7 @@ export default class BleHttpController {
       if (Object.hasOwn(lighting, nodeId) && lighting[nodeId] !== undefined && lighting[nodeId] !== null) {
         const capabilities = typeof device.capabilities === 'object' && device.capabilities ? device.capabilities : {};
         configs.set(nodeId, { ...device, ...capabilities, ...this.stateRecord(lighting[nodeId]) });
-      } else {
-        missing.push(device);
       }
-    }
-
-    if (missing.length > 0) {
-      await Promise.all(
-        missing.map(
-          (device) =>
-            new Promise<void>((resolve, reject) => {
-              const nodeId = device.node_id as string;
-              this.getNodeConfig(nodeId, (success, message, data) => {
-                if (!success) {
-                  reject(new Error(message));
-                  return;
-                }
-                const config =
-                  ((data as Record<string, unknown>)?.data as Record<string, unknown>) ||
-                  (data as Record<string, unknown>) ||
-                  {};
-                configs.set(nodeId, config);
-                resolve();
-              });
-            })
-        )
-      );
     }
 
     return configs;
@@ -876,8 +850,29 @@ export default class BleHttpController {
       return;
     }
     if (this.features.batch) {
-      await this.batch('all', command, body, false, callback);
-      return;
+      if (command !== 'toggle') {
+        await this.batch('all', command, body, false, callback);
+        return;
+      }
+      const batchResult = await this.executeCommand('/batch', {
+        targets: 'all',
+        action: command,
+        args: body,
+        broadcast: false,
+      });
+      if (batchResult.success) {
+        callback?.(true, batchResult.message, batchResult.data);
+        return;
+      }
+      if (
+        batchResult.message.includes('delivery interrupted') ||
+        batchResult.message.includes('Partial batch failure') ||
+        batchResult.message.startsWith('Unable to reach BLE backend') ||
+        batchResult.message.startsWith('BLE backend request timed out')
+      ) {
+        callback?.(false, batchResult.message, batchResult.data);
+        return;
+      }
     }
     const targets = this.devices.flatMap((device) => {
       if (device.device_type === 'ble-group' || device.disconnected === true) return [];

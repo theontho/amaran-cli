@@ -174,23 +174,31 @@ pub fn systemd_unit_path(home: &Path, xdg_config_home: Option<&Path>) -> PathBuf
     base.join("systemd").join("user").join(SYSTEMD_UNIT)
 }
 
-fn decode_chunked_body(raw: &str) -> Result<String> {
-    let mut out = String::new();
+fn split_bytes_once<'a>(haystack: &'a [u8], needle: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .map(|pos| (&haystack[..pos], &haystack[pos + needle.len()..]))
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
     let mut rest = raw;
     loop {
-        let (size_line, after_size) = rest
-            .split_once("\r\n")
+        let (size_line, after_size) = split_bytes_once(rest, b"\r\n")
             .ok_or_else(|| BleError::msg("Malformed chunked health response"))?;
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let size_str = std::str::from_utf8(size_line)
+            .map_err(|_| BleError::msg("Invalid chunk size in health response"))?;
+        let size_hex = size_str.split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(size_hex, 16)
             .map_err(|_| BleError::msg("Invalid chunk size in health response"))?;
         if size == 0 {
             break;
         }
-        if after_size.len() < size + 2 {
+        if after_size.len() < size + 2 || &after_size[size..size + 2] != b"\r\n" {
             return Err(BleError::msg("Truncated chunked health response"));
         }
-        out.push_str(&after_size[..size]);
+        out.extend_from_slice(&after_size[..size]);
         rest = &after_size[size + 2..];
     }
     Ok(out)
@@ -218,10 +226,9 @@ pub async fn fetch_health_wait(port: u16, wait_ms: Option<u64>, timeout_ms: u64)
     let response = tokio::time::timeout(Duration::from_millis(timeout_ms), request)
         .await
         .map_err(|_| BleError::msg("Health request timed out"))??;
-    let text = String::from_utf8_lossy(&response);
-    let (head, body) = text
-        .split_once("\r\n\r\n")
+    let (head_bytes, body_bytes) = split_bytes_once(&response, b"\r\n\r\n")
         .ok_or_else(|| BleError::msg("Malformed health response"))?;
+    let head = String::from_utf8_lossy(head_bytes);
     if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
         return Err(BleError::msg("BLE daemon is not ready"));
     }
@@ -229,14 +236,12 @@ pub async fn fetch_health_wait(port: u16, wait_ms: Option<u64>, timeout_ms: u64)
         let lower = line.to_ascii_lowercase();
         lower.starts_with("transfer-encoding:") && lower.contains("chunked")
     });
-    let decoded;
-    let json_body = if is_chunked {
-        decoded = decode_chunked_body(body)?;
-        decoded.as_str()
+    if is_chunked {
+        let decoded = decode_chunked_body(body_bytes)?;
+        Ok(serde_json::from_slice(&decoded)?)
     } else {
-        body
-    };
-    Ok(serde_json::from_str(json_body)?)
+        Ok(serde_json::from_slice(body_bytes)?)
+    }
 }
 
 /// Waits for a loopback BLE daemon to become ready using event-driven `GET /health?wait=<ms>`.
@@ -256,16 +261,24 @@ pub async fn wait_for_daemon_ready(port: u16, timeout_ms: u64, hint: &str) -> Re
             break;
         }
         let chunk_wait_ms = remaining_ms.clamp(1, HEALTH_WAIT_CHUNK_MS);
-        let http_timeout_ms = (chunk_wait_ms + 5_000).min(remaining_ms + 2_000);
+        let http_timeout_ms = remaining_ms.min(chunk_wait_ms + 5_000);
         let req_start = Instant::now();
         let mut should_backoff = true;
 
         match fetch_health_wait(port, Some(chunk_wait_ms), http_timeout_ms).await {
             Ok(health)
-                if health["connected"] == Value::Bool(true)
+                if Instant::now() <= deadline
+                    && health["connected"] == Value::Bool(true)
                     && health["features"]["verifiedCommands"] == Value::Bool(true) =>
             {
                 return Ok(health);
+            }
+            Ok(health)
+                if health["connected"] == Value::Bool(true)
+                    && health["features"]["verifiedCommands"] == Value::Bool(true) =>
+            {
+                last_error = BleError::msg("Health request timed out");
+                break;
             }
             Ok(_) => {
                 last_error = BleError::msg("BLE daemon is not ready");
@@ -714,5 +727,42 @@ mod tests {
         // 50ms + 100ms backoff prevents busy-spinning against legacy daemons.
         assert!(t0.elapsed() >= Duration::from_millis(120));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_health_wait_dechunks_split_multibyte_utf8_without_panic() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let payload = r#"{"ok":true,"connected":true,"features":{"verifiedCommands":true},"lights":[{"name":"Key — Light 😀"}]}"#;
+                let bytes = payload.as_bytes();
+                let split = payload.find("—").unwrap() + 1;
+                let first = &bytes[..split];
+                let second = &bytes[split..];
+                let mut raw = Vec::new();
+                raw.extend_from_slice(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                );
+                raw.extend_from_slice(format!("{:x}\r\n", first.len()).as_bytes());
+                raw.extend_from_slice(first);
+                raw.extend_from_slice(b"\r\n");
+                raw.extend_from_slice(format!("{:x}\r\n", second.len()).as_bytes());
+                raw.extend_from_slice(second);
+                raw.extend_from_slice(b"\r\n0\r\n\r\n");
+                let _ = stream.write_all(&raw).await;
+            }
+        });
+
+        let health = fetch_health(port, 5_000).await.unwrap();
+        assert_eq!(
+            health["lights"][0]["name"],
+            serde_json::json!("Key — Light 😀")
+        );
+        let _ = server.await;
     }
 }

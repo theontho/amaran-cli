@@ -357,7 +357,7 @@ export class Programs {
                 else if (firstMinutes !== minutes) uniform = false;
               }
               if (uniform) {
-                await this.controller.override(Object.keys(targets), firstMinutes ?? 0);
+                await this.controller.override(Object.keys(targets), firstMinutes === undefined ? 0 : firstMinutes);
               } else if (this.controller.restoreOverrides) {
                 await this.controller.restoreOverrides(targets);
               } else {

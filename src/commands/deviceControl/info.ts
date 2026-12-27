@@ -57,15 +57,13 @@ function handleDeviceInfo(deps: CommandDeps) {
           else console.log(chalk.yellow('No devices found.'));
           return;
         }
-        const results = await Promise.all(
-          devices.map(async (device) => ({
-            device,
-            ...(await fetchCapabilities(controller, device.node_id as string)),
-          }))
+        const pending = devices.map((device) =>
+          fetchCapabilities(controller, device.node_id as string).then((result) => ({ device, ...result }))
         );
         const jsonEntries: Array<{ device: Device; capabilities: unknown }> = [];
 
-        for (const { device, success, message, data } of results) {
+        for (const entryPromise of pending) {
+          const { device, success, message, data } = await entryPromise;
           if (success) {
             if (options.json) {
               jsonEntries.push({ device, capabilities: data });

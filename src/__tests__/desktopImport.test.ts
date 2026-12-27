@@ -11,11 +11,30 @@ import type { MeshConfig, MeshLight } from '../ble/storage.js';
 
 const require = createRequire(import.meta.url);
 
+function loadNodeSqliteModule(): { DatabaseSync: typeof import('node:sqlite').DatabaseSync } | null {
+  try {
+    const mod = require('node:sqlite') as Partial<typeof import('node:sqlite')>;
+    return typeof mod.DatabaseSync === 'function'
+      ? (mod as { DatabaseSync: typeof import('node:sqlite').DatabaseSync })
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+const hasSqliteCli = (() => {
+  try {
+    execFileSync('sqlite3', ['--version'], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
 function createSqliteDatabase(filename: string, statements: string[]): void {
-  const [major, minor] = process.versions.node.split('.').map(Number);
-  if (major > 22 || (major === 22 && minor >= 12)) {
-    const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
-    const db = new DatabaseSync(filename);
+  const sqlite = loadNodeSqliteModule();
+  if (sqlite) {
+    const db = new sqlite.DatabaseSync(filename);
     try {
       db.exec('BEGIN');
       for (const sql of statements) db.exec(sql);
@@ -24,6 +43,9 @@ function createSqliteDatabase(filename: string, statements: string[]): void {
       db.close();
     }
     return;
+  }
+  if (!hasSqliteCli) {
+    throw new Error('Neither node:sqlite nor sqlite3 CLI is available in this test environment');
   }
   execFileSync('sqlite3', [filename], {
     input: `${statements.join(';\n')};\n`,
@@ -286,6 +308,7 @@ describe('Desktop library import', () => {
   });
 
   it('imports a real SQLite database over a single connection and matches CLI fallback', () => {
+    if (!loadNodeSqliteModule() && !hasSqliteCli) return;
     const dir = mkdtempSync(path.join(os.tmpdir(), 'amaran-desktop-test-'));
     try {
       const dbPath = path.join(dir, 'desktop.db');
@@ -309,8 +332,10 @@ describe('Desktop library import', () => {
       const multiConfig: MeshConfig = { ...config, lights: [desk, light] };
 
       const directReport = planDesktopImport(dbPath, multiConfig, 'Desktop');
-      const cliReport = planDesktopImport(dbPath, multiConfig, 'Desktop', desktopRowsCli);
-      expect(directReport).toEqual(cliReport);
+      if (hasSqliteCli) {
+        const cliReport = planDesktopImport(dbPath, multiConfig, 'Desktop', desktopRowsCli);
+        expect(directReport).toEqual(cliReport);
+      }
       expect(directReport.errors).toEqual([]);
       expect(directReport.warnings).toHaveLength(3);
       expect(directReport.plan.groups).toHaveLength(2);
@@ -365,6 +390,67 @@ describe('Desktop library import', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('normalizes BLOB JSON cells, large integers outside MAX_SAFE_INTEGER, and quickshot fallback rows', () => {
+    if (loadNodeSqliteModule() || hasSqliteCli) {
+      const dir = mkdtempSync(path.join(os.tmpdir(), 'amaran-desktop-edge-'));
+      try {
+        const dbPath = path.join(dir, 'edge.db');
+        const devKey = 'a'.repeat(32);
+        createSqliteDatabase(dbPath, [
+          SCHEMA_SQL,
+          `INSERT INTO mesh VALUES ('${config.netKey}', '${config.appKey}')`,
+          `INSERT INTO fixtures VALUES ('aa02', '${light.mac}', '400J5', ${light.address}, '${devKey}')`,
+          `INSERT INTO quick_shots VALUES ('dd01', 'BlobShot', 1745000000000)`,
+          `INSERT INTO quickshot_detail VALUES ('dd01', '400J5-123456', 0, CAST('{"cct":3200,"gm":100,"intensity":500,"sleep":false}' AS BLOB), 1745000001000)`,
+          `INSERT INTO presets VALUES ('ee02', 1, 1, 'HugeTimeNonEffect', '{}', 9223372036854775807)`,
+        ]);
+        const report = planDesktopImport(dbPath, config, 'Desktop');
+        expect(report.errors).toEqual([]);
+        expect(report.plan.entries).toHaveLength(1);
+        expect(report.plan.entries[0].entry.states.back).toMatchObject({ cct: 3200, gm: 0, intensity: 500 });
+        expect(report.warnings.some((w) => w.includes('HugeTimeNonEffect'))).toBe(true);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+
+    // Also verify quickshot fallback preserves valid quickshots when another row triggers Zod fallback.
+    const tables: Record<string, unknown[]> = {
+      mesh: [{ net_key: config.netKey, app_key: config.appKey }],
+      fixtures: [{ uuid: 'aa02', mac_address: light.mac, code: '400J5', node_address: light.address }],
+      scenes: [],
+      scene_detail: [],
+      groups: [],
+      group_detail: [],
+      quick_shots: [
+        { uuid: 'dd01', name: 'ValidShot', update_time: 1000 },
+        { uuid: 'dd02', name: 'InfShot', update_time: 1000 },
+      ],
+      quickshot_detail: [
+        {
+          quick_shot_id: 'dd01',
+          node_name: '400J5-123456',
+          light_mode: 0,
+          parameters: '{"cct":4500,"gm":100,"intensity":400,"sleep":false}',
+          update_time: 1000,
+        },
+        {
+          quick_shot_id: 'dd02',
+          node_name: '400J5-123456',
+          light_mode: 0,
+          parameters: '{"cct":3200,"gm":100,"intensity":500,"sleep":false}',
+          update_time: Number.POSITIVE_INFINITY,
+        },
+      ],
+      presets: [],
+    };
+    const fallbackReport = planDesktopImport('/unused/desktop.db', config, 'Desktop', (_db, query) => {
+      const m = /FROM\s+(\w+)/i.exec(query);
+      return m ? (tables[m[1]] ?? []) : [];
+    });
+    expect(fallbackReport.plan.entries.map((e) => e.entry.name)).toContain('Desktop: ValidShot');
   });
 
   it('scales cleanly across many fixtures, quickshots, duplicate preset names, and model deduplication', () => {

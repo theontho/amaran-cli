@@ -2,7 +2,8 @@
 //! (ports of `src/commands/deviceControl/{list,power,intensity,cct,hsi,color,status,info}.ts`).
 
 use anyhow::Result;
-use futures_util::future::{join_all, try_join_all};
+use futures_util::future::join_all;
+use futures_util::stream::{FuturesOrdered, StreamExt};
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -936,11 +937,18 @@ async fn fetch_node_status(
     Ok(config)
 }
 
+enum NodeStatusEntry {
+    Disconnected,
+    Unreachable,
+    Ok(Map<String, Value>),
+    Err(String),
+}
+
 async fn fetch_all_node_statuses(
     controller: &Controller,
     lights: &[Device],
     debug: bool,
-) -> Result<Vec<(Device, Option<Map<String, Value>>)>> {
+) -> Result<Vec<(Device, NodeStatusEntry)>> {
     let targets: Vec<Device> = lights
         .iter()
         .filter(|d| truthy(d.get("node_id")))
@@ -960,22 +968,49 @@ async fn fetch_all_node_statuses(
             .map_err(|message| anyhow::anyhow!(message))?
     };
 
-    try_join_all(targets.into_iter().map(|device| {
-        let bulk_entry = bulk
-            .as_ref()
-            .and_then(|map| map.get(&nid(&device)).cloned());
-        async move {
+    if let Some(bulk_map) = bulk {
+        return Ok(targets
+            .into_iter()
+            .map(|device| {
+                if device.get("disconnected") == Some(&Value::Bool(true)) {
+                    return (device, NodeStatusEntry::Disconnected);
+                }
+                let entry = match bulk_map.get(&nid(&device)) {
+                    Some(config) => NodeStatusEntry::Ok(config.clone()),
+                    None => NodeStatusEntry::Unreachable,
+                };
+                (device, entry)
+            })
+            .collect());
+    }
+
+    if controller.is_ble() {
+        let mut results = Vec::with_capacity(targets.len());
+        for device in targets {
             if device.get("disconnected") == Some(&Value::Bool(true)) {
-                return Ok::<_, anyhow::Error>((device, None));
+                results.push((device, NodeStatusEntry::Disconnected));
+                continue;
             }
-            let config = match bulk_entry {
-                Some(config) => config,
-                None => fetch_node_status(controller, &device, debug, false).await?,
+            let outcome = match fetch_node_status(controller, &device, debug, false).await {
+                Ok(config) => NodeStatusEntry::Ok(config),
+                Err(err) => NodeStatusEntry::Err(err.to_string()),
             };
-            Ok((device, Some(config)))
+            results.push((device, outcome));
         }
+        return Ok(results);
+    }
+
+    Ok(join_all(targets.into_iter().map(|device| async move {
+        if device.get("disconnected") == Some(&Value::Bool(true)) {
+            return (device, NodeStatusEntry::Disconnected);
+        }
+        let outcome = match fetch_node_status(controller, &device, debug, false).await {
+            Ok(config) => NodeStatusEntry::Ok(config),
+            Err(err) => NodeStatusEntry::Err(err.to_string()),
+        };
+        (device, outcome)
     }))
-    .await
+    .await)
 }
 
 async fn node_status(
@@ -1007,16 +1042,24 @@ pub async fn status(args: DeviceArgs) -> Result<()> {
                 Target::All => {
                     let lights = light_devices(controller.devices());
                     let fetched = fetch_all_node_statuses(&controller, &lights, false).await?;
-                    let out: Vec<Value> = fetched
-                        .into_iter()
-                        .map(|(device, config)| match config {
-                            None => json!({
+                    let mut out = Vec::with_capacity(fetched.len());
+                    for (device, entry) in fetched {
+                        match entry {
+                            NodeStatusEntry::Disconnected => out.push(json!({
                                 "device": device,
                                 "status": { "disconnected": true },
-                            }),
-                            Some(config) => json!({ "device": device, "status": config }),
-                        })
-                        .collect();
+                            })),
+                            NodeStatusEntry::Unreachable => out.push(json!({
+                                "device": device,
+                                "status": { "unreachable": true },
+                            })),
+                            NodeStatusEntry::Ok(config) => out.push(json!({
+                                "device": device,
+                                "status": config,
+                            })),
+                            NodeStatusEntry::Err(err) => anyhow::bail!(err),
+                        }
+                    }
                     println!("{}", serde_json::to_string_pretty(&out)?);
                 }
             }
@@ -1032,9 +1075,10 @@ pub async fn status(args: DeviceArgs) -> Result<()> {
                     );
                     let fetched =
                         fetch_all_node_statuses(&controller, &lights, args.std.debug).await?;
-                    for (device, config) in fetched {
-                        match config {
-                            None => {
+                    let mut first_error: Option<String> = None;
+                    for (device, entry) in fetched {
+                        match entry {
+                            NodeStatusEntry::Disconnected => {
                                 println!(
                                     "{}",
                                     blue(&format!(
@@ -1046,11 +1090,38 @@ pub async fn status(args: DeviceArgs) -> Result<()> {
                                 println!("  State: {}", yellow("Disconnected (away)"));
                                 println!();
                             }
-                            Some(config) => {
+                            NodeStatusEntry::Unreachable => {
+                                println!(
+                                    "{}",
+                                    blue(&format!(
+                                        "Status for {} ({}):",
+                                        name(&device),
+                                        nid(&device)
+                                    ))
+                                );
+                                println!("  State: {}", yellow("Unreachable (silent/cooling)"));
+                                println!();
+                            }
+                            NodeStatusEntry::Ok(config) => {
                                 print_device_status(&device, &config);
                                 println!();
                             }
+                            NodeStatusEntry::Err(err) => {
+                                eprintln!(
+                                    "{}",
+                                    red(&format!(
+                                        "✗ Failed to get status for {}: {err}",
+                                        name(&device)
+                                    ))
+                                );
+                                if first_error.is_none() {
+                                    first_error = Some(err);
+                                }
+                            }
                         }
+                    }
+                    if let Some(err) = first_error {
+                        anyhow::bail!(err);
                     }
                 }
             }
@@ -1225,13 +1296,15 @@ pub async fn info(args: DeviceArgs) -> Result<()> {
                 } else {
                     let devices = controller.devices().to_vec();
                     let controller_ref = &controller;
-                    let results = join_all(devices.into_iter().map(|device| async move {
-                        let id = to_js_string(device.get("node_id"));
-                        let res = controller_ref.get_device_capabilities(&id).await;
-                        (device, res)
-                    }))
-                    .await;
-                    for (device, res) in results {
+                    let mut ordered: FuturesOrdered<_> = devices
+                        .into_iter()
+                        .map(|device| async move {
+                            let id = to_js_string(device.get("node_id"));
+                            let res = controller_ref.get_device_capabilities(&id).await;
+                            (device, res)
+                        })
+                        .collect();
+                    while let Some((device, res)) = ordered.next().await {
                         print_info_result(&device, res, true);
                     }
                 }

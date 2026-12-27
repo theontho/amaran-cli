@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use rumqttc::{AsyncClient, Event, Incoming, LastWill, MqttOptions, QoS, Transport};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, Notify, Semaphore, watch};
+use tokio::sync::{Mutex, Notify, Semaphore, mpsc, watch};
 use tokio::time::Instant;
 
 use crate::ble_http::{BleHttp, DEFAULT_BLE_URL, SseConnectError};
@@ -19,6 +19,10 @@ use crate::ble_http::{BleHttp, DEFAULT_BLE_URL, SseConnectError};
 const SSE_RECONNECT_BASE: Duration = Duration::from_millis(500);
 const SSE_RECONNECT_MAX: Duration = Duration::from_secs(5);
 const SSE_INITIAL_RECONCILE_GRACE: Duration = Duration::from_millis(150);
+const SSE_MAX_LINE_BYTES: usize = 1_048_576;
+const SSE_MAX_DATA_LINES: usize = 1024;
+const MQTT_MAX_CONCURRENT_COMMANDS: usize = 12;
+const MQTT_MAX_PENDING_PER_LIGHT: usize = 8;
 
 /// Parsed Server-Sent Event frame from `/events`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,10 +45,21 @@ impl SseParser {
     }
 
     pub fn feed_bytes(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
+        if self.raw.len() + chunk.len() > SSE_MAX_LINE_BYTES && !chunk.contains(&b'\n') {
+            self.raw.clear();
+            self.event_name.clear();
+            self.data_lines.clear();
+            return Vec::new();
+        }
         self.raw.extend_from_slice(chunk);
         let mut events = Vec::new();
         while let Some(nl) = self.raw.iter().position(|&b| b == b'\n') {
             let mut line_bytes = self.raw.drain(..=nl).collect::<Vec<u8>>();
+            if line_bytes.len() > SSE_MAX_LINE_BYTES {
+                self.event_name.clear();
+                self.data_lines.clear();
+                continue;
+            }
             line_bytes.pop(); // trailing '\n'
             if line_bytes.last() == Some(&b'\r') {
                 line_bytes.pop();
@@ -73,9 +88,14 @@ impl SseParser {
             };
             if field == "event" {
                 self.event_name = value.to_owned();
-            } else if field == "data" {
+            } else if field == "data" && self.data_lines.len() < SSE_MAX_DATA_LINES {
                 self.data_lines.push(value.to_owned());
             }
+        }
+        if self.raw.len() > SSE_MAX_LINE_BYTES {
+            self.raw.clear();
+            self.event_name.clear();
+            self.data_lines.clear();
         }
         events
     }
@@ -346,16 +366,28 @@ struct StatePublisher {
     prefix: String,
     lights_by_key: Arc<HashMap<String, BridgeLight>>,
     last_published: Arc<Mutex<HashMap<String, String>>>,
+    last_command_at: Arc<Mutex<HashMap<String, Instant>>>,
     sync_lock: Mutex<()>,
 }
 
 impl StatePublisher {
-    async fn publish_lighting(&self, lighting: &serde_json::Map<String, Value>) {
+    async fn publish_lighting(
+        &self,
+        lighting: &serde_json::Map<String, Value>,
+        observed_after: Instant,
+    ) {
         let mut to_publish = Vec::new();
         {
+            let cmd_times = self.last_command_at.lock().await;
             let mut cache = self.last_published.lock().await;
             for (key, state) in lighting {
                 if !self.lights_by_key.contains_key(key) {
+                    continue;
+                }
+                if cmd_times
+                    .get(key)
+                    .is_some_and(|cmd_at| observed_after < *cmd_at)
+                {
                     continue;
                 }
                 let payload = state_payload(state).to_string();
@@ -373,16 +405,21 @@ impl StatePublisher {
         }
     }
 
-    async fn sync_states(&self) {
+    async fn sync_states(&self) -> bool {
         let _guard = self.sync_lock.lock().await;
+        let started_at = Instant::now();
         match self.daemon.get_dashboard_status().await {
             Ok(Some(status)) => {
                 if let Some(lighting) = status.get("lighting").and_then(Value::as_object) {
-                    self.publish_lighting(lighting).await;
+                    self.publish_lighting(lighting, started_at).await;
                 }
+                true
             }
-            Ok(None) => {}
-            Err(err) => eprintln!("MQTT state poll failed: {err}"),
+            Ok(None) => false,
+            Err(err) => {
+                eprintln!("MQTT state poll failed: {err}");
+                false
+            }
         }
     }
 }
@@ -447,9 +484,11 @@ async fn run_sse_state_loop(
 
     // Single-flight background sync trigger for SSE `changed` events.
     let changed_notify = Arc::new(Notify::new());
+    let synced_on_stream = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let changed_task = {
         let publisher = publisher.clone();
         let notify = changed_notify.clone();
+        let synced_flag = synced_on_stream.clone();
         let mut stop = shutdown_rx.clone();
         tokio::spawn(async move {
             loop {
@@ -464,7 +503,9 @@ async fn run_sse_state_loop(
                         if *stop.borrow() {
                             break;
                         }
-                        publisher.sync_states().await;
+                        if publisher.sync_states().await {
+                            synced_flag.store(true, std::sync::atomic::Ordering::Release);
+                        }
                     }
                 }
             }
@@ -472,10 +513,10 @@ async fn run_sse_state_loop(
     };
 
     while !*shutdown_rx.borrow() {
+        let mut stream_delivered = false;
+        synced_on_stream.store(false, std::sync::atomic::Ordering::Release);
         match publisher.daemon.open_events_stream().await {
             Ok(mut response) => {
-                backoff = SSE_RECONNECT_BASE;
-                last_fallback_poll = Some(Instant::now());
                 let mut parser = SseParser::new();
                 let mut received_initial_status = false;
                 let reconcile_deadline = Instant::now() + SSE_INITIAL_RECONCILE_GRACE;
@@ -511,7 +552,10 @@ async fn run_sse_state_loop(
                                                     received_initial_status = true;
                                                     reconcile_pending = false;
                                                     has_synced_once = true;
-                                                    publisher.publish_lighting(lighting).await;
+                                                    stream_delivered = true;
+                                                    backoff = SSE_RECONNECT_BASE;
+                                                    last_fallback_poll = Some(Instant::now());
+                                                    publisher.publish_lighting(lighting, Instant::now()).await;
                                                 }
                                             }
                                         } else if ev.event == "changed" {
@@ -557,11 +601,18 @@ async fn run_sse_state_loop(
         if *shutdown_rx.borrow() {
             break;
         }
-        let should_poll_now =
-            !has_synced_once || last_fallback_poll.is_none_or(|at| at.elapsed() >= poll_interval);
+        if synced_on_stream.load(std::sync::atomic::Ordering::Acquire) {
+            stream_delivered = true;
+            backoff = SSE_RECONNECT_BASE;
+            last_fallback_poll = Some(Instant::now());
+        }
+        let should_poll_now = !has_synced_once
+            || (!stream_delivered
+                && last_fallback_poll.is_none_or(|at| at.elapsed() >= poll_interval));
         if should_poll_now {
-            publisher.sync_states().await;
-            has_synced_once = true;
+            if publisher.sync_states().await {
+                has_synced_once = true;
+            }
             last_fallback_poll = Some(Instant::now());
         }
         if sleep_or_shutdown(backoff, &mut shutdown_rx).await {
@@ -644,7 +695,10 @@ where
     let (client, mut eventloop) = AsyncClient::new(mqtt_opts, channel_cap);
 
     let last_published: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
-    let cmd_semaphore = Arc::new(Semaphore::new(lights.len().clamp(32, 128)));
+    let last_command_at: Arc<Mutex<HashMap<String, Instant>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let cmd_semaphore = Arc::new(Semaphore::new(MQTT_MAX_CONCURRENT_COMMANDS));
+    let mut per_light_tx: HashMap<String, mpsc::Sender<PlannedDaemonCall>> = HashMap::new();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (connected_tx, connected_rx) = watch::channel(false);
 
@@ -654,6 +708,7 @@ where
         prefix: prefix.clone(),
         lights_by_key: lights_by_key.clone(),
         last_published: last_published.clone(),
+        last_command_at: last_command_at.clone(),
         sync_lock: Mutex::new(()),
     });
 
@@ -702,31 +757,64 @@ where
                         };
                         match plan_daemon_command(&parsed, light) {
                             Ok(call) => {
-                                let daemon = daemon.clone();
-                                let client = client.clone();
-                                let last_published = last_published.clone();
-                                let semaphore = cmd_semaphore.clone();
-                                let key = key.to_owned();
-                                let state_topic = format!("{prefix}/{key}/state");
-                                tokio::spawn(async move {
-                                    let Ok(_permit) = semaphore.acquire_owned().await else {
-                                        return;
-                                    };
-                                    match daemon.post_light_action(&key, call.action, call.body).await {
-                                        Ok(Some(verified)) => {
-                                            let payload = state_payload(&verified).to_string();
+                                let tx = per_light_tx.entry(key.to_owned()).or_insert_with(|| {
+                                    let (tx, mut rx) = mpsc::channel::<PlannedDaemonCall>(
+                                        MQTT_MAX_PENDING_PER_LIGHT,
+                                    );
+                                    let daemon = daemon.clone();
+                                    let client = client.clone();
+                                    let last_published = last_published.clone();
+                                    let last_command_at = last_command_at.clone();
+                                    let semaphore = cmd_semaphore.clone();
+                                    let worker_key = key.to_owned();
+                                    let state_topic = format!("{prefix}/{worker_key}/state");
+                                    tokio::spawn(async move {
+                                        while let Some(cmd) = rx.recv().await {
+                                            let Ok(_permit) = semaphore.clone().acquire_owned().await
+                                            else {
+                                                break;
+                                            };
+                                            match daemon
+                                                .post_light_action(&worker_key, cmd.action, cmd.body)
+                                                .await
                                             {
-                                                let mut cache = last_published.lock().await;
-                                                cache.insert(key, payload.clone());
+                                                Ok(Some(verified)) => {
+                                                    let done_at = Instant::now();
+                                                    let payload =
+                                                        state_payload(&verified).to_string();
+                                                    {
+                                                        let mut times =
+                                                            last_command_at.lock().await;
+                                                        times.insert(worker_key.clone(), done_at);
+                                                    }
+                                                    {
+                                                        let mut cache = last_published.lock().await;
+                                                        cache.insert(
+                                                            worker_key.clone(),
+                                                            payload.clone(),
+                                                        );
+                                                    }
+                                                    let _ = client
+                                                        .publish(
+                                                            &state_topic,
+                                                            QoS::AtLeastOnce,
+                                                            true,
+                                                            payload,
+                                                        )
+                                                        .await;
+                                                }
+                                                Ok(None) => {}
+                                                Err(err) => eprintln!(
+                                                    "MQTT command failed for {worker_key}: {err}"
+                                                ),
                                             }
-                                            let _ = client
-                                                .publish(state_topic, QoS::AtLeastOnce, true, payload)
-                                                .await;
                                         }
-                                        Ok(None) => {}
-                                        Err(err) => eprintln!("MQTT command failed for {key}: {err}"),
-                                    }
+                                    });
+                                    tx
                                 });
+                                if let Err(err) = tx.try_send(call) {
+                                    eprintln!("MQTT command queue full for {key}: {err}");
+                                }
                             }
                             Err(err) => eprintln!("MQTT ignored command for {key}: {err}"),
                         }

@@ -362,18 +362,10 @@ export class VerifiedController {
     const until = minutes === null ? NO_EXPIRY : minutes === 0 ? 0 : Date.now() + Math.round(minutes * 60_000);
     const overrides: Record<string, number> = {};
     const automaticOff: Record<string, boolean> = {};
-    if (steady) {
-      for (const [key, state] of Object.entries(steady)) this.steadyStates.set(key, state);
-    }
     for (const key of keys) {
-      if (clearAutomaticOff) {
-        this.automaticOff.delete(key);
-        automaticOff[key] = false;
-      }
+      if (clearAutomaticOff) automaticOff[key] = false;
       const current = this.history?.getOverride?.(key) ?? this.manualOverrides.get(key) ?? 0;
-      const expires = replace ? until : Math.max(until, current);
-      this.manualOverrides.set(key, expires);
-      overrides[key] = expires;
+      overrides[key] = replace ? until : Math.max(until, current);
     }
     if (this.history?.updateRuntime) {
       this.history.updateRuntime({
@@ -391,23 +383,35 @@ export class VerifiedController {
         this.history?.setOverride?.(key, overrides[key]);
       }
     }
+    if (steady) {
+      for (const [key, state] of Object.entries(steady)) this.steadyStates.set(key, state);
+    }
+    for (const key of keys) {
+      if (clearAutomaticOff) this.automaticOff.delete(key);
+      this.manualOverrides.set(key, overrides[key]);
+    }
   }
   private persistSteadyBatch(steady: Record<string, FixtureState>): void {
     const entries = Object.entries(steady);
     if (!entries.length) return;
-    for (const [key, state] of entries) this.steadyStates.set(key, state);
     if (this.history?.updateRuntime) this.history.updateRuntime({ steady });
     else if (this.history?.saveSteadyBatch) this.history.saveSteadyBatch(steady);
     else for (const [key, state] of entries) this.history?.saveSteady(key, state);
+    for (const [key, state] of entries) this.steadyStates.set(key, state);
   }
   private isAutomaticOff(key: string): boolean {
     return this.history?.getAutomaticOff?.(key) ?? this.automaticOff.has(key);
   }
   private setAutomaticOff(key: string, off: boolean): void {
     if (this.isAutomaticOff(key) === off) return;
+    this.history?.setAutomaticOff?.(key, off);
     if (off) this.automaticOff.add(key);
     else this.automaticOff.delete(key);
-    this.history?.setAutomaticOff?.(key, off);
+  }
+  private rememberSteady(light: MeshLight, previous: FixtureState): void {
+    if (previous.mode === 'effect') return;
+    this.history?.saveSteady(light.key, previous);
+    this.steadyStates.set(light.key, previous);
   }
   overrideStatus(keys: string[]): Record<string, number> {
     for (const key of keys) this.light(key);
@@ -441,14 +445,15 @@ export class VerifiedController {
       const now = Date.now();
       const updates: Record<string, number> = {};
       for (const [key, minutes] of entries) {
-        const expires = minutes === null ? NO_EXPIRY : minutes === 0 ? 0 : now + Math.round(minutes * 60_000);
-        this.manualOverrides.set(key, expires);
-        updates[key] = expires;
+        updates[key] = minutes === null ? NO_EXPIRY : minutes === 0 ? 0 : now + Math.round(minutes * 60_000);
       }
       if (this.history?.updateRuntime) {
         this.history.updateRuntime({ overrides: updates });
       } else {
         for (const [key, expires] of Object.entries(updates)) this.history?.setOverride?.(key, expires);
+      }
+      for (const [key, expires] of Object.entries(updates)) {
+        this.manualOverrides.set(key, expires);
       }
       return this.overrideStatus(entries.map(([key]) => key));
     }, signal);
@@ -533,6 +538,7 @@ export class VerifiedController {
         }
       }
       if (this.matches(state, expected)) {
+        this.rememberSteady(light, state);
         this.setAutomaticOff(key, false);
         return { skipped: false as const, strategy, state };
       }
@@ -888,8 +894,13 @@ export class VerifiedController {
     for (const item of items) {
       signal?.throwIfAborted();
       if (sentKeys.has(item.light.key)) {
-        const observed = await this.readWithReconnect(item.light.address, signal);
-        states[item.light.key] = this.matches(observed, item.expected) ? observed : await this.apply(item, signal);
+        try {
+          const observed = await this.readWithReconnect(item.light.address, signal);
+          states[item.light.key] = this.matches(observed, item.expected) ? observed : await this.apply(item, signal);
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          states[item.light.key] = await this.apply(item, signal);
+        }
       } else {
         states[item.light.key] = await this.apply(item, signal);
       }
@@ -1166,10 +1177,7 @@ export class VerifiedController {
   }
 
   private prepare(light: MeshLight, action: string, body: Record<string, unknown>, previous: FixtureState): Prepared {
-    if (previous.mode !== 'effect') {
-      this.steadyStates.set(light.key, previous);
-      this.history?.saveSteady(light.key, previous);
-    }
+    this.rememberSteady(light, previous);
     return this.preparePacket(light, action, body, previous);
   }
 
@@ -1399,7 +1407,8 @@ export class VerifiedController {
     address: number,
     timeoutMs: number,
     signal: AbortSignal | undefined,
-    read: () => Promise<T>
+    read: () => Promise<T>,
+    recordMiss = true
   ): Promise<T> {
     signal?.throwIfAborted();
     if (!this.link.ready) {
@@ -1418,7 +1427,7 @@ export class VerifiedController {
       this.heard(address);
       return value;
     } catch (error) {
-      if (!signal?.aborted && !(error instanceof BleUnavailableError) && !isProxyWriteTimeout(error)) {
+      if (recordMiss && !signal?.aborted && !(error instanceof BleUnavailableError) && !isProxyWriteTimeout(error)) {
         this.missed(address);
       }
       throw error;
@@ -1442,6 +1451,7 @@ export class VerifiedController {
     let lastError: unknown;
     let reprobedSilent = false;
     const ordered = this.byReach(lights);
+    const canReconnectBefore = ordered.some((light) => this.mayReconnectFor(light.address));
     for (const light of ordered) {
       signal?.throwIfAborted();
       const wasSilent = this.silent.has(light.address);
@@ -1464,8 +1474,12 @@ export class VerifiedController {
             if (this.link.readFan) {
               const readFan = this.link.readFan.bind(this.link);
               try {
-                fan = await this.probeOnce(light.address, 2500, signal, async () =>
-                  describeFan(FanStateSchema.parse(await readFan(light.address)))
+                fan = await this.probeOnce(
+                  light.address,
+                  2500,
+                  signal,
+                  async () => describeFan(FanStateSchema.parse(await readFan(light.address))),
+                  false
                 );
               } catch {
                 // Keep lighting telemetry even when fan readback fails.
@@ -1496,9 +1510,10 @@ export class VerifiedController {
       }
     }
     if (Object.keys(lighting).length === 0) {
-      if (this.link.ready && ordered.some((light) => this.mayReconnectFor(light.address))) {
+      const canForceGap = () => this.forcedAt === undefined || performance.now() - this.forcedAt >= FORCED_GAP_MS;
+      if (this.link.ready && canReconnectBefore && canForceGap()) {
         await this.serialize(async () => {
-          if (this.link.ready && ordered.some((light) => this.mayReconnectFor(light.address))) {
+          if (this.link.ready && canReconnectBefore && canForceGap()) {
             this.forcedAt = performance.now();
             await this.link.disconnect();
           }
