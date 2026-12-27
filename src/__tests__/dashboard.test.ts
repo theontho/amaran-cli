@@ -1045,3 +1045,610 @@ describe('built-in lux photometrics', () => {
     expect(parsed.modifierByLight?.ray).toBe('octa-dome-30');
   });
 });
+
+describe('dashboard rendering optimizations', () => {
+  type DomStats = {
+    innerHTMLWrites: number;
+    textContentWrites: number;
+    querySelectorCalls: number;
+    querySelectorAllCalls: number;
+    setAttributeCalls: number;
+    removeAttributeCalls: number;
+    styleWrites: number;
+  };
+
+  type TestNode = {
+    tag: string;
+    id: string;
+    value: string;
+    checked: boolean;
+    min: string;
+    max: string;
+    step: string;
+    disabled: boolean;
+    hidden: boolean;
+    tabIndex: number;
+    className: string;
+    dataset: Record<string, string>;
+    innerHTML: string;
+    textContent: string;
+    children: TestNode[];
+    options: { value: string; textContent: string }[];
+    attrs: Map<string, string>;
+    style: { setProperty: (name: string, value: string) => void; background?: string; left?: string; top?: string };
+    setAttribute: (name: string, value: string) => void;
+    getAttribute: (name: string) => string | null;
+    removeAttribute: (name: string) => void;
+    hasAttribute: (name: string) => boolean;
+    append: (...nodes: TestNode[]) => void;
+    focus: () => void;
+    click: () => void;
+    addEventListener: (type: string, fn: () => void) => void;
+    querySelector: (selector: string) => TestNode | null;
+    querySelectorAll: (selector: string) => TestNode[];
+    onclick?: () => void;
+  };
+
+  function createDashboardVm(initialTab = 'lights') {
+    const stats: DomStats = {
+      innerHTMLWrites: 0,
+      textContentWrites: 0,
+      querySelectorCalls: 0,
+      querySelectorAllCalls: 0,
+      setAttributeCalls: 0,
+      removeAttributeCalls: 0,
+      styleWrites: 0,
+    };
+    const resetStats = () => {
+      stats.innerHTMLWrites = 0;
+      stats.textContentWrites = 0;
+      stats.querySelectorCalls = 0;
+      stats.querySelectorAllCalls = 0;
+      stats.setAttributeCalls = 0;
+      stats.removeAttributeCalls = 0;
+      stats.styleWrites = 0;
+    };
+
+    const matchSelector = (candidate: TestNode, selector: string): boolean =>
+      selector.split(',').some((part) => {
+        const trimmed = part.trim();
+        if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+          const inner = trimmed.slice(1, -1);
+          const eq = inner.indexOf('=');
+          if (eq === -1) return candidate.hasAttribute(inner);
+          const k = inner.slice(0, eq);
+          const v = inner.slice(eq + 1).replace(/^"|"$/g, '');
+          return candidate.getAttribute(k) === v;
+        }
+        if (trimmed === 'p.on' || trimmed === 'p.off') {
+          return candidate.tag === 'p' && candidate.className === trimmed.slice(2);
+        }
+        if (trimmed.startsWith('.')) return candidate.className.split(/\s+/).includes(trimmed.slice(1));
+        return candidate.tag === trimmed;
+      });
+
+    const queryWalk = (root: TestNode, selector: string, firstOnly: boolean): TestNode[] => {
+      const out: TestNode[] = [];
+      const visit = (parent: TestNode): boolean => {
+        for (const child of parent.children) {
+          if (matchSelector(child, selector)) {
+            out.push(child);
+            if (firstOnly) return true;
+          }
+          if (visit(child) && firstOnly) return true;
+        }
+        return false;
+      };
+      visit(root);
+      return out;
+    };
+
+    const makeNode = (tag: string, attrs: Record<string, string> = {}): TestNode => {
+      const attrMap = new Map(Object.entries(attrs));
+      const dataset: Record<string, string> = {};
+      for (const [k, v] of Object.entries(attrs)) {
+        if (k.startsWith('data-')) {
+          const camel = k.slice(5).replace(/-([a-z])/g, (_, c: string) => c.toUpperCase());
+          dataset[camel] = v;
+        }
+      }
+      let html = '';
+      let text = '';
+      let bg = '';
+      const node: TestNode = {
+        tag,
+        id: attrs.id ?? '',
+        value: attrs.value ?? '',
+        checked: false,
+        min: attrs.min ?? '',
+        max: attrs.max ?? '',
+        step: attrs.step ?? '',
+        disabled: false,
+        hidden: false,
+        tabIndex: 0,
+        className: attrs.class ?? '',
+        dataset,
+        children: [],
+        options: [],
+        attrs: attrMap,
+        style: {
+          setProperty: () => {
+            stats.styleWrites++;
+          },
+          get background() {
+            return bg;
+          },
+          set background(v: string | undefined) {
+            stats.styleWrites++;
+            bg = v ?? '';
+          },
+        },
+        get innerHTML() {
+          return html;
+        },
+        set innerHTML(val: string) {
+          stats.innerHTMLWrites++;
+          html = String(val);
+          if (tag === 'article' && html.includes('data-card-brightness')) {
+            const controls = makeNode('div', { class: 'card-controls' });
+            controls.append(
+              makeNode('input', { 'data-card-brightness': '', min: '0', max: '100', step: '1', value: '0' }),
+              makeNode('output', { 'data-card-brightness-output': '' }),
+              makeNode('input', { 'data-card-lux-target': '', min: '0', max: '1', step: '1', value: '0' }),
+              makeNode('output', { 'data-card-lux-output': '' }),
+              makeNode('input', { 'data-card-kelvin': '', min: '2500', max: '7500', step: '100', value: '3200' }),
+              makeNode('output', { 'data-card-kelvin-output': '' })
+            );
+            const circadianWrap = makeNode('label', { 'data-card-circadian-wrap': '' });
+            circadianWrap.append(
+              makeNode('input', { 'data-card-circadian-follow': '' }),
+              makeNode('span', { 'data-card-circadian-label': '' })
+            );
+            const metrics = makeNode('p', { 'data-card-metrics': '' });
+            metrics.append(makeNode('strong', { 'data-card-lux': '' }), makeNode('span', { 'data-card-fan': '' }));
+            const away = makeNode('div', { 'data-card-away': '' });
+            away.append(
+              makeNode('button', { 'data-card-reconnect': '' }),
+              makeNode('button', { 'data-card-force-reconnect': '' })
+            );
+            const footer = makeNode('div', { 'data-card-footer': '' });
+            footer.append(makeNode('button', { 'data-card-disconnect': '' }));
+            node.children = [
+              makeNode('span', { 'data-card-swatch': '' }),
+              makeNode('h3', { 'data-card-name': '' }),
+              makeNode('p', { 'data-card-meta': '' }),
+              makeNode('button', { 'data-card-power': '' }),
+              makeNode('p', { 'data-card-summary': '' }),
+              metrics,
+              circadianWrap,
+              controls,
+              away,
+              footer,
+            ];
+          }
+        },
+        get textContent() {
+          return text;
+        },
+        set textContent(val: string) {
+          stats.textContentWrites++;
+          text = String(val);
+          if (text === '' && node.id === 'fixture-cards') node.children.length = 0;
+        },
+        setAttribute(name, value) {
+          stats.setAttributeCalls++;
+          attrMap.set(name, String(value));
+        },
+        getAttribute(name) {
+          return attrMap.get(name) ?? null;
+        },
+        removeAttribute(name) {
+          stats.removeAttributeCalls++;
+          attrMap.delete(name);
+        },
+        hasAttribute(name) {
+          return attrMap.has(name);
+        },
+        append(...nodes) {
+          node.children.push(...nodes);
+        },
+        focus: () => undefined,
+        click() {
+          node.onclick?.();
+        },
+        addEventListener: () => undefined,
+        querySelector(selector) {
+          stats.querySelectorCalls++;
+          return queryWalk(node, selector, true)[0] ?? null;
+        },
+        querySelectorAll(selector) {
+          stats.querySelectorAllCalls++;
+          return queryWalk(node, selector, false);
+        },
+      };
+      return node;
+    };
+
+    const elements = new Map<string, TestNode>();
+    const getElement = (id: string) => {
+      let node = elements.get(id);
+      if (!node) {
+        node = makeNode('div', { id });
+        if (id === 'brightness') {
+          node.min = '0';
+          node.max = '100';
+          node.value = '50';
+        } else if (id === 'kelvin' || id === 'kelvin-range') {
+          node.min = '2500';
+          node.max = '7500';
+          node.value = '3200';
+        } else if (id === 'hue' || id === 'hue-range') {
+          node.min = '0';
+          node.max = '360';
+          node.value = '0';
+        } else if (id === 'saturation') {
+          node.value = '100';
+        } else if (id === 'effect') {
+          node.options = [{ value: 'fire', textContent: 'fire' }];
+          node.value = 'fire';
+        } else if (id === 'effect-tint') {
+          node.value = 'white';
+        } else if (id === 'fan-mode') {
+          node.options = [{ value: 'smart', textContent: 'smart' }];
+          node.value = 'smart';
+        }
+        elements.set(id, node);
+      }
+      return node;
+    };
+
+    const tabNames = ['lights', 'circadian', 'create', 'system'];
+    const tabs = Object.fromEntries(tabNames.map((t) => [t, makeNode('button', { 'data-tab': t })])) as Record<
+      string,
+      TestNode
+    >;
+    const panels = ['always', ...tabNames].map((p) => makeNode('section', { 'data-panel': p }));
+    const docRoot = makeNode('html');
+    docRoot.dataset.view = initialTab;
+    const docBody = makeNode('body');
+    docBody.append(...Object.values(tabs), ...panels);
+
+    const storage = new Map([['amaran-tab', initialTab]]);
+    const locationObj = { hash: `#${initialTab}` };
+    const fetch = vi.fn(async (route: string) => {
+      if (route === '/dashboard/auth') {
+        return { ok: true, json: async () => ({ ok: true, result: { authRequired: false } }) };
+      }
+      if (route === '/dashboard/settings') {
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            result: {
+              title: 'Studio',
+              font: 'system',
+              refreshSeconds: 10,
+              defaultTransitionSeconds: 2,
+              fixtureOrder: ['ray', 'desk'],
+              fixtureLabels: {},
+            },
+          }),
+        };
+      }
+      if (route === '/health') {
+        return { ok: true, json: async () => ({ ok: true, connected: true, lights: [], groups: [] }) };
+      }
+      if (route === '/dashboard/status-cache' || route === '/dashboard/status') {
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            result: {
+              version: 1,
+              updatedAt: '2026-06-21T14:00:00.000Z',
+              connected: true,
+              lighting: {},
+              fans: {},
+              simulatedCct: {},
+              estimatedLux: {},
+            },
+          }),
+        };
+      }
+      return { ok: true, json: async () => ({ ok: true, result: null }) };
+    });
+
+    const context = createContext({
+      document: {
+        title: '',
+        documentElement: docRoot,
+        body: docBody,
+        activeElement: null,
+        getElementById: getElement,
+        createElement: (tag: string) => makeNode(tag),
+        querySelectorAll: (selector: string) => {
+          stats.querySelectorAllCalls++;
+          return queryWalk(docBody, selector, false);
+        },
+      },
+      window: { addEventListener: () => undefined },
+      location: locationObj,
+      history: {
+        replaceState(_s: unknown, _t: string, url: string) {
+          locationObj.hash = url;
+        },
+      },
+      localStorage: {
+        getItem: (k: string) => storage.get(k) ?? null,
+        setItem: (k: string, v: string) => storage.set(k, String(v)),
+      },
+      fetch,
+      AbortSignal,
+      URLSearchParams,
+      Date,
+      Intl,
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 1,
+      clearInterval: () => undefined,
+      console,
+    });
+
+    new Script(dashboardJs).runInContext(context);
+    const run = <T = unknown>(code: string): T => new Script(code).runInContext(context) as T;
+    return { context, run, stats, resetStats, getElement, tabs };
+  }
+
+  const sampleHealth = () => ({
+    connected: true,
+    connection: { state: 'connected' },
+    lights: [
+      {
+        key: 'ray',
+        name: 'Ray 120c',
+        model: 'ray-120c',
+        address: 0x0101,
+        capabilities: {
+          cct_min: 2300,
+          cct_max: 10000,
+          cct_step: 100,
+          hsi_support: true,
+          gm_support: true,
+          gm_min: -100,
+          gm_max: 100,
+          effects: ['fire'],
+        },
+        luxCalibration: { 5600: 6520, 2300: 4770 },
+      },
+      {
+        key: 'desk',
+        name: '200x desk',
+        model: '200x-s',
+        address: 0x0102,
+        capabilities: {
+          cct_min: 2700,
+          cct_max: 6500,
+          cct_step: 100,
+          hsi_support: false,
+          gm_support: false,
+          effects: ['fire'],
+        },
+        luxCalibration: { 5600: 6400, 2700: 5200 },
+      },
+    ],
+    groups: [],
+  });
+
+  const sampleStatus = (cct = 4500, intensity = 500, updatedAt = '2026-06-21T14:00:00.000Z', connected = true) => ({
+    version: 1,
+    updatedAt,
+    connected,
+    lighting: {
+      ray: { sleep: false, intensity, mode: 'cct', cct, gm: 0, observedAt: updatedAt },
+      desk: { sleep: false, intensity, mode: 'cct', cct, observedAt: updatedAt },
+    },
+    fans: {
+      ray: { modeName: 'smart', speed: 1200, temperature: 40, supported: { smart: true } },
+      desk: { modeName: 'smart', speed: 1300, temperature: 42, supported: { smart: true } },
+    },
+    simulatedCct: { ray: null, desk: null },
+    estimatedLux: { ray: Math.round((6000 * intensity) / 1000), desk: Math.round((5800 * intensity) / 1000) },
+  });
+
+  const sampleCircadian = (cct = 5600, intensity = 45) => ({
+    generatedAt: '2026-06-21T14:00:00.000Z',
+    service: {
+      installed: true,
+      loaded: true,
+      active: true,
+      healthy: true,
+      intervalSeconds: 60,
+      curve: 'cie-daylight',
+      weatherConfigured: false,
+      lastRunAt: '2026-06-21T13:59:00.000Z',
+      lastTarget: { cct, intensity },
+    },
+    current: { curve: 'cie-daylight', cct, intensity, weatherActive: false },
+    settings: {
+      enabled: true,
+      curve: 'cie-daylight',
+      weather: false,
+      intervalSeconds: 60,
+      cctMin: 2000,
+      cctMax: 6500,
+      extendCctBelowNative: true,
+      extendCctAboveNative: true,
+      intensityMin: 5,
+      intensityMax: 50,
+      latitude: 37.78,
+      longitude: -122.39,
+      manualOverrideMinutes: 30,
+      circadianMaxByLight: {},
+    },
+    schedule: {
+      intensityLimit: 50,
+      points: [
+        { time: '2026-06-21T06:00:00.000Z', cct: 2700, intensity: 10, appliedIntensity: 10, sunlightLux: 5000 },
+        { time: '2026-06-21T12:00:00.000Z', cct: 5600, intensity: 90, appliedIntensity: 50, sunlightLux: 90000 },
+        { time: '2026-06-21T18:00:00.000Z', cct: 3200, intensity: 30, appliedIntensity: 30, sunlightLux: 15000 },
+      ],
+    },
+  });
+
+  it('defers hidden circadian and system tab renders while on lights tab and flushes immediately on tab switch', async () => {
+    const vm = createDashboardVm('lights');
+    await vi.waitFor(() => expect(vm.run('typeof settings')).toBe('object'));
+
+    vm.context.__h = sampleHealth();
+    vm.context.__s = sampleStatus();
+    vm.context.__c = sampleCircadian(5600, 45);
+    vm.run('health = __h; status = __s; circadian = __c; statusLive = true;');
+    vm.run('rebuildTargets(); renderStatus(); renderConnection(); renderCircadian();');
+
+    // Hidden tabs must not have been built while lights tab is active.
+    expect(vm.getElement('circadian-graph').innerHTML).toBe('');
+    expect(vm.getElement('circadian-targets-body').innerHTML).toBe('');
+    expect(vm.getElement('fixtures-info-body').innerHTML).toBe('');
+
+    // Switching to circadian tab flushes graph, summary, and per-light targets immediately.
+    vm.tabs.circadian.onclick?.();
+    expect(vm.getElement('circadian-graph').innerHTML).toContain('<polyline');
+    expect(vm.getElement('circadian-targets-body').innerHTML).toContain('Ray 120c');
+    expect(vm.getElement('circadian-target').textContent).toBe('5600 K · 45%');
+
+    // System tab is still untouched until visited, then renders immediately on switch.
+    expect(vm.getElement('fixtures-info-body').innerHTML).toBe('');
+    vm.tabs.system.onclick?.();
+    expect(vm.getElement('fixtures-info-body').innerHTML).toContain('ray-120c');
+    expect(vm.getElement('fixtures-info-body').innerHTML).toContain('6,520 lx');
+
+    // Returning to lights, going offline, and updating circadian marks circadian dirty;
+    // switching back to circadian renders fresh offline-prefixed applied state.
+    vm.tabs.lights.onclick?.();
+    vm.context.__s = sampleStatus(3200, 200, '2026-06-21T14:01:00.000Z', false);
+    vm.context.__c = sampleCircadian(4800, 35);
+    vm.run('status = __s; circadian = __c; statusLive = false; renderStatus(); renderConnection(); renderCircadian();');
+    expect(vm.getElement('circadian-target').textContent).toBe('5600 K · 45%'); // still deferred while hidden
+    vm.tabs.circadian.onclick?.();
+    expect(vm.getElement('circadian-target').textContent).toBe('4800 K · 35%');
+    expect(vm.getElement('circadian-applied').textContent).toBe('Last known · Applied 3200 K · 20%');
+  });
+
+  it('skips redundant DOM writes on steady-state polls while applying changed state and reconnects immediately', async () => {
+    const vm = createDashboardVm('lights');
+    await vi.waitFor(() => expect(vm.run('typeof settings')).toBe('object'));
+
+    vm.context.__h = sampleHealth();
+    vm.context.__s = sampleStatus(4500, 500, '2026-06-21T14:00:00.000Z', true);
+    vm.context.__c = sampleCircadian();
+    vm.run('health = __h; status = __s; circadian = __c; statusLive = true;');
+    vm.run('rebuildTargets(); renderStatus(); renderConnection(); renderCircadian();');
+
+    // Steady-state poll with fresh deserialized objects and new timestamp performs zero card/table mutations.
+    vm.context.__h = sampleHealth();
+    vm.context.__s = sampleStatus(4500, 500, '2026-06-21T14:00:10.000Z', true);
+    vm.context.__c = sampleCircadian();
+    vm.run('health = __h; status = __s; circadian = __c; statusLive = true;');
+    vm.resetStats();
+    vm.run('rebuildTargets(); renderStatus(); renderConnection(); renderCircadian();');
+    expect(vm.stats.innerHTMLWrites).toBe(0);
+    expect(vm.stats.querySelectorCalls).toBe(0);
+    expect(vm.stats.querySelectorAllCalls).toBe(0);
+    expect(vm.stats.setAttributeCalls).toBe(0);
+    expect(vm.stats.removeAttributeCalls).toBe(0);
+    expect(vm.stats.styleWrites).toBe(0);
+    expect(vm.stats.textContentWrites).toBe(1); // #updated timestamp only
+
+    // Changed state updates cards immediately.
+    vm.context.__s = sampleStatus(5600, 750, '2026-06-21T14:00:20.000Z', true);
+    vm.run('status = __s; statusLive = true; renderStatus(); renderConnection();');
+    const rayCard = vm.getElement('fixture-cards').children[0];
+    expect(rayCard.querySelector('[data-card-summary]')?.textContent).toContain('75% · 5600K');
+    expect(rayCard.querySelector('[data-card-brightness]')?.value).toBe('75');
+
+    // Drop connection -> marks Last known and disables controls; reconnect restores live controls.
+    vm.context.__s = sampleStatus(5600, 750, '2026-06-21T14:00:30.000Z', false);
+    vm.run('status = __s; statusLive = false; renderStatus(); renderConnection();');
+    expect(rayCard.querySelector('[data-card-summary]')?.textContent).toContain('Last known:');
+    expect(rayCard.querySelector('[data-card-brightness]')?.disabled).toBe(true);
+
+    vm.context.__s = sampleStatus(3200, 300, '2026-06-21T14:00:40.000Z', true);
+    vm.run('status = __s; statusLive = true; renderStatus(); renderConnection();');
+    expect(rayCard.querySelector('[data-card-summary]')?.textContent).toBe('ON · 30% · 3200K · G/M 0');
+    expect(rayCard.querySelector('[data-card-brightness]')?.disabled).toBe(false);
+  });
+
+  it('caps the in-DOM #log buffer at 200 entries and clears cleanly', async () => {
+    const vm = createDashboardVm('lights');
+    await vi.waitFor(() => expect(vm.run('typeof settings')).toBe('object'));
+
+    vm.run('for (let i = 0; i < 350; i++) log("Event #" + i, { seq: i });');
+    const entries = vm.getElement('log').textContent.split('\n\n').filter(Boolean);
+    expect(entries).toHaveLength(200);
+    expect(entries[0]).toContain('Event #349');
+    expect(entries[entries.length - 1]).toContain('Event #150');
+    expect(vm.getElement('log').textContent).not.toContain('Event #149');
+
+    vm.getElement('clear-log').onclick?.();
+    expect(vm.getElement('log').textContent).toBe('');
+    vm.run('log("After clear");');
+    const afterClear = vm.getElement('log').textContent.split('\n\n').filter(Boolean);
+    expect(afterClear).toHaveLength(1);
+    expect(afterClear[0]).toContain('After clear');
+  });
+
+  it('matches reference lux interpolation, number formatting, and circadian table rendering', async () => {
+    const vm = createDashboardVm('circadian');
+    await vi.waitFor(() => expect(vm.run('typeof settings')).toBe('object'));
+
+    // Unsorted calibration points should cache and interpolate identically across repeated calls.
+    vm.context.__cal = { 6500: 6370, 2300: 4770, 5600: 6520 };
+    expect(vm.run<number>('interpolateLux(__cal, 2300)')).toBe(4770);
+    expect(vm.run<number>('interpolateLux(__cal, 1000)')).toBe(4770);
+    expect(vm.run<number>('interpolateLux(__cal, 5600)')).toBe(6520);
+    expect(vm.run<number>('interpolateLux(__cal, 10000)')).toBe(6370);
+    expect(Math.round(vm.run<number>('interpolateLux(__cal, 3950)'))).toBe(5645);
+    expect(vm.run<string>('luxLabel(12345)')).toBe(`Est. ${(12345).toLocaleString()} lx`);
+    expect(vm.run<string>('luxLabel(null)')).toBe('Est. lux —');
+
+    // Indexed lightByKey and fixtureOrder stay accurate when health.lights is replaced.
+    vm.context.__h = sampleHealth();
+    vm.run('health = __h;');
+    expect(vm.run<string>('lightByKey("ray")?.model')).toBe('ray-120c');
+    expect(vm.run<string>('lightByKey("desk")?.model')).toBe('200x-s');
+    expect(vm.run<string[]>('fixtureOrder()')).toEqual(['ray', 'desk']);
+
+    // Circadian schedule table formats times and lux values identically to toLocaleString/toLocaleTimeString.
+    const rowTime = '2026-06-21T12:00:00.000Z';
+    const expectedClock = new Date(rowTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const expectedLux = (45123).toLocaleString();
+    vm.context.__table = {
+      date: '2026-06-21',
+      intervalMinutes: 30,
+      activeCurve: 'cie-daylight',
+      location: { label: 'Studio' },
+      weather: { mode: 'clear' },
+      sunTimes: [{ code: 'SN', label: 'Solar Noon', category: 'noon', time: rowTime }],
+      curves: [{ id: 'cie-daylight', label: 'CIE Daylight', shortName: 'CIE' }],
+      rows: [
+        {
+          time: rowTime,
+          isSpecial: true,
+          eventCode: 'SN',
+          eventCategory: 'noon',
+          eventLabel: 'Solar Noon',
+          values: {
+            'cie-daylight': { cct: 5600, intensity: 80, appliedIntensity: 50, lightOutput: 45123 },
+          },
+        },
+      ],
+    };
+    vm.run('renderCircadianTable(__table);');
+    const bodyHtml = vm.getElement('circadian-table-body').innerHTML;
+    expect(bodyHtml).toContain(expectedClock);
+    expect(bodyHtml).toContain(`${expectedLux} lx`);
+    expect(bodyHtml).toContain('5600K');
+    expect(bodyHtml).toContain('→50%');
+    expect(vm.getElement('sun-times-grid').innerHTML).toContain(expectedClock);
+  });
+});
