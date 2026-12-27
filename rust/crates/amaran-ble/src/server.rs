@@ -8,6 +8,7 @@
 //! unknown routes.
 
 use std::convert::Infallible;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,6 +19,8 @@ use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::Response;
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use indexmap::IndexMap;
@@ -33,8 +36,8 @@ use crate::circadian::CircadianService;
 use crate::clock::{Signal, deadline, iso_now};
 use crate::controller::{Args, MAX_OVERRIDE_MINUTES, NO_EXPIRY, NativeAction, VerifiedController};
 use crate::dashboard::{
-    DashboardStatus, DashboardStore, JsNumber, LuxSettings, estimate_lux, read_dashboard_asset,
-    read_dashboard_binary_asset, simulated_cct_for_state,
+    CachedDashboardAsset, DashboardStatus, DashboardStore, JsNumber, LuxSettings, estimate_lux,
+    read_dashboard_asset_entry, read_dashboard_binary_asset_entry, simulated_cct_for_state,
 };
 use crate::desktop_library::plan_desktop_import;
 use crate::error::{BleError, Result};
@@ -42,6 +45,7 @@ use crate::library::{Collection, LocalLibrary, NativeStatus};
 use crate::programs::{Programs, TargetResolver};
 
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+const GZIP_MIN_BYTES: usize = 1024;
 const DASHBOARD_READBACK_TIMEOUT_MS: u64 = 2000;
 const MAX_HEALTH_WAIT_MS: u64 = 60_000;
 /// Maximum age of a live status snapshot served when a `/dashboard/status` poll
@@ -451,6 +455,155 @@ async fn wait_for_ready(state: &AppState, wait_ms: u64) {
             }
         }
     }
+}
+
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    for raw in headers.get_all(header::ACCEPT_ENCODING) {
+        let Ok(text) = raw.to_str() else { continue };
+        for part in text.split(',') {
+            let mut segments = part.trim().split(';');
+            let encoding = segments.next().unwrap_or("").trim();
+            if !encoding.eq_ignore_ascii_case("gzip") && !encoding.eq_ignore_ascii_case("x-gzip") {
+                continue;
+            }
+            let mut q = 1.0f64;
+            let mut valid = true;
+            for param in segments {
+                let param = param.trim();
+                if param.is_empty() {
+                    continue;
+                }
+                let Some((k, v)) = param.split_once('=') else {
+                    continue;
+                };
+                if k.trim().eq_ignore_ascii_case("q") {
+                    match v.trim().parse::<f64>() {
+                        Ok(parsed) if parsed.is_finite() && (0.0..=1.0).contains(&parsed) => {
+                            q = parsed;
+                        }
+                        _ => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if valid && q > 0.0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn strip_weak_prefix(tag: &str) -> &str {
+    tag.strip_prefix("W/")
+        .or_else(|| tag.strip_prefix("w/"))
+        .unwrap_or(tag)
+}
+
+fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
+    let target = strip_weak_prefix(etag);
+    for raw in headers.get_all(header::IF_NONE_MATCH) {
+        let Ok(text) = raw.to_str() else { continue };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "*" {
+            return true;
+        }
+        for candidate in trimmed.split(',').map(str::trim) {
+            if candidate.is_empty() {
+                continue;
+            }
+            if candidate == "*" || strip_weak_prefix(candidate) == target {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn respond_static(
+    request_headers: &HeaderMap,
+    content_type: &str,
+    asset: &CachedDashboardAsset,
+    cache: &str,
+    compressible: bool,
+) -> Response {
+    if etag_matches(request_headers, &asset.etag) {
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = StatusCode::NOT_MODIFIED;
+        let headers = response.headers_mut();
+        let set = |headers: &mut HeaderMap, name: header::HeaderName, value: &str| {
+            if let Ok(value) = HeaderValue::from_str(value) {
+                headers.insert(name, value);
+            }
+        };
+        set(headers, header::CACHE_CONTROL, cache);
+        set(headers, header::ETAG, &asset.etag);
+        if compressible {
+            set(headers, header::VARY, "Accept-Encoding");
+        }
+        set(headers, header::CONTENT_SECURITY_POLICY, CSP);
+        set(headers, header::REFERRER_POLICY, "no-referrer");
+        set(headers, header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+        set(headers, header::X_FRAME_OPTIONS, "DENY");
+        return response;
+    }
+    let use_gzip = compressible && accepts_gzip(request_headers) && asset.gzip.is_some();
+    let body = if use_gzip {
+        asset.gzip.as_ref().unwrap().to_vec()
+    } else {
+        asset.bytes.to_vec()
+    };
+    let mut response = respond_bytes(StatusCode::OK, content_type, body, cache);
+    let headers = response.headers_mut();
+    if let Ok(value) = HeaderValue::from_str(&asset.etag) {
+        headers.insert(header::ETAG, value);
+    }
+    if compressible {
+        headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+    if use_gzip {
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    response
+}
+
+async fn maybe_compress_json(response: Response, client_accepts_gzip: bool) -> Response {
+    let is_json = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("application/json"));
+    if !is_json || response.headers().contains_key(header::CONTENT_ENCODING) {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    parts
+        .headers
+        .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    if !client_accepts_gzip {
+        return Response::from_parts(parts, body);
+    }
+    let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await else {
+        return Response::from_parts(parts, Body::empty());
+    };
+    if bytes.len() >= GZIP_MIN_BYTES {
+        let mut encoder = GzEncoder::new(Vec::with_capacity(bytes.len() / 2), Compression::fast());
+        if encoder.write_all(&bytes).is_ok()
+            && let Ok(compressed) = encoder.finish()
+            && compressed.len() < bytes.len()
+        {
+            parts
+                .headers
+                .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            return Response::from_parts(parts, Body::from(compressed));
+        }
+    }
+    Response::from_parts(parts, Body::from(bytes))
 }
 
 fn respond(status: StatusCode, content_type: &str, body: String, cache: &str) -> Response {
@@ -916,6 +1069,7 @@ fn sse_response(state: &Arc<AppState>) -> Response {
 
 async fn handle(State(state): State<Arc<AppState>>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
+    let client_accepts_gzip = accepts_gzip(&parts.headers);
     let signal = Signal::new();
     let guard = signal.abort_on_drop("HTTP client disconnected");
     let route = parts
@@ -950,6 +1104,7 @@ async fn handle(State(state): State<Arc<AppState>>, request: Request) -> Respons
             response
         }
     };
+    let response = maybe_compress_json(response, client_accepts_gzip).await;
     guard.disarm();
     response
 }
@@ -1082,35 +1237,47 @@ async fn dispatch(
     let accepts_html =
         header_text(header::ACCEPT).is_some_and(|accept| accept.contains("text/html"));
     if get && (route == "/dashboard" || (route == "/" && accepts_html)) {
-        return Ok(respond(
-            StatusCode::OK,
+        let asset =
+            read_dashboard_asset_entry(state.options.dashboard_dir.as_deref(), "dashboard.html")?;
+        return Ok(respond_static(
+            headers,
             "text/html; charset=utf-8",
-            read_dashboard_asset(state.options.dashboard_dir.as_deref(), "dashboard.html")?,
+            &asset,
             "no-store",
+            true,
         ));
     }
     if get && route == "/dashboard.css" {
-        return Ok(respond(
-            StatusCode::OK,
+        let asset =
+            read_dashboard_asset_entry(state.options.dashboard_dir.as_deref(), "dashboard.css")?;
+        return Ok(respond_static(
+            headers,
             "text/css; charset=utf-8",
-            read_dashboard_asset(state.options.dashboard_dir.as_deref(), "dashboard.css")?,
+            &asset,
             "no-store",
+            true,
         ));
     }
     if get && route == "/dashboard.js" {
-        return Ok(respond(
-            StatusCode::OK,
+        let asset =
+            read_dashboard_asset_entry(state.options.dashboard_dir.as_deref(), "dashboard.js")?;
+        return Ok(respond_static(
+            headers,
             "text/javascript; charset=utf-8",
-            read_dashboard_asset(state.options.dashboard_dir.as_deref(), "dashboard.js")?,
+            &asset,
             "no-store",
+            true,
         ));
     }
     if get && route == "/favicon.svg" {
-        return Ok(respond(
-            StatusCode::OK,
+        let asset =
+            read_dashboard_asset_entry(state.options.dashboard_dir.as_deref(), "favicon.svg")?;
+        return Ok(respond_static(
+            headers,
             "image/svg+xml; charset=utf-8",
-            read_dashboard_asset(state.options.dashboard_dir.as_deref(), "favicon.svg")?,
+            &asset,
             "public, max-age=86400",
+            true,
         ));
     }
     if get
@@ -1120,14 +1287,16 @@ async fn dispatch(
                 | "/fonts/atkinson-hyperlegible-next-latin-700.woff2"
         )
     {
-        return Ok(respond_bytes(
-            StatusCode::OK,
+        let asset = read_dashboard_binary_asset_entry(
+            state.options.dashboard_dir.as_deref(),
+            route.trim_start_matches('/'),
+        )?;
+        return Ok(respond_static(
+            headers,
             "font/woff2",
-            read_dashboard_binary_asset(
-                state.options.dashboard_dir.as_deref(),
-                route.trim_start_matches('/'),
-            )?,
+            &asset,
             "public, max-age=31536000, immutable",
+            false,
         ));
     }
     let controller = &state.controller;

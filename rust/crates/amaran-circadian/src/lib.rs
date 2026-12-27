@@ -28,15 +28,15 @@ pub mod weather;
 pub use auto_cct::{
     LightBackend, LightTarget, automatic_cct_for_device, brightness_for_light, light_target,
 };
-pub use cct::calculate_cct;
+pub use cct::{SolarDayCache, SolarPointContext, calculate_cct, calculate_cct_with_solar};
 pub use current::{
     Bounds, CurrentCctDeps, CurrentCctOptions, CurrentCctResult, LiveDeps, WeatherMode,
-    calculate_current_cct,
+    calculate_current_cct, resolve_bounds,
 };
 pub use error::DaylightError;
 pub use geoip::{Location, get_location_from_ip};
 pub use http::{HttpClient, HttpResponse, ReqwestClient};
-pub use math_util::{interpolate_max_lux, parse_max_lux_map};
+pub use math_util::{effective_max_lux, interpolate_max_lux, parse_max_lux_map};
 pub use parse_utils::{CloudCoverInput, parse_cloud_cover, parse_strict_number};
 pub use privacy::{format_coordinate, format_location, format_source};
 pub use schedule::{MakeScheduleOptions, Schedule, SchedulePoint, make_schedule, parse_js_date};

@@ -102,11 +102,27 @@ pub fn number_to_string(x: f64) -> String {
     }
 }
 
-/// `Number.prototype.toFixed(digits)`: exact decimal expansion, ties rounded away from zero.
-pub fn to_fixed(x: f64, digits: usize) -> String {
-    if !x.is_finite() || x.abs() >= 1e21 {
-        return number_to_string(x);
+const POW10_F64: [f64; 7] = [1.0, 10.0, 100.0, 1_000.0, 10_000.0, 100_000.0, 1_000_000.0];
+const POW10_U64: [u64; 7] = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000];
+
+fn format_scaled_u64(negative: bool, rounded: u64, digits: usize) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(24);
+    if negative {
+        out.push('-');
     }
+    if digits == 0 {
+        let _ = write!(out, "{rounded}");
+    } else {
+        let div = POW10_U64[digits];
+        let int_part = rounded / div;
+        let frac_part = rounded % div;
+        let _ = write!(out, "{int_part}.{frac_part:0>digits$}");
+    }
+    out
+}
+
+fn to_fixed_exact(x: f64, digits: usize) -> String {
     let negative = x < 0.0;
     // Rust prints the exact binary value when given enough digits; 1100 covers every f64.
     let exact = format!("{:.1100}", x.abs());
@@ -144,6 +160,43 @@ pub fn to_fixed(x: f64, digits: usize) -> String {
         out.push_str(std::str::from_utf8(&digits_vec[int_len..]).unwrap_or(""));
     }
     out
+}
+
+/// `Number.prototype.toFixed(digits)`: exact decimal expansion, ties rounded away from zero.
+pub fn to_fixed(x: f64, digits: usize) -> String {
+    if !x.is_finite() || x.abs() >= 1e21 {
+        return number_to_string(x);
+    }
+    let negative = x < 0.0;
+    let abs = x.abs();
+    if digits == 0 && abs < 9e15 {
+        let floor = abs.floor();
+        let rounded = if abs - floor >= 0.5 {
+            floor as u64 + 1
+        } else {
+            floor as u64
+        };
+        return format_scaled_u64(negative, rounded, 0);
+    }
+    if digits <= 6 {
+        let scaled = abs * POW10_F64[digits];
+        if scaled < 1e12 {
+            // For scaled < 1e12, 0.5 ULP is < 1e-4, so whenever frac is more than 1e-3 away
+            // from 0.5, the scaled product is strictly on the same side of the half-integer
+            // tie boundary as the exact mathematical decimal expansion.
+            let floor = scaled.floor();
+            let frac = scaled - floor;
+            if (frac - 0.5).abs() > 1e-3 {
+                let rounded = if frac >= 0.5 {
+                    floor as u64 + 1
+                } else {
+                    floor as u64
+                };
+                return format_scaled_u64(negative, rounded, digits);
+            }
+        }
+    }
+    to_fixed_exact(x, digits)
 }
 
 fn is_js_whitespace(c: char) -> bool {
@@ -294,6 +347,70 @@ mod tests {
         assert_eq!(to_fixed(5.0, 1), "5.0");
         assert_eq!(to_fixed(-0.04, 1), "-0.0");
         assert_eq!(to_fixed(-1.25, 1), "-1.3");
+    }
+
+    #[test]
+    fn to_fixed_fast_matches_exact_across_edge_cases() {
+        let specials = [
+            0.0,
+            -0.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            -f64::from_bits(1),
+            0.5,
+            -0.5,
+            1.5,
+            -1.5,
+            2.5,
+            -2.5,
+            0.05,
+            -0.05,
+            -0.04,
+            0.145,
+            0.355,
+            1.005,
+            -1.005,
+            99.95,
+            99.999999,
+            1e11,
+            1e12,
+            1e15,
+            9e15,
+            1e20,
+            1e21,
+            -1e21,
+        ];
+        for &x in &specials {
+            for digits in 0..=8 {
+                let expected = if !x.is_finite() || x.abs() >= 1e21 {
+                    number_to_string(x)
+                } else {
+                    to_fixed_exact(x, digits)
+                };
+                assert_eq!(
+                    to_fixed(x, digits),
+                    expected,
+                    "mismatch for x={x:?}, digits={digits}"
+                );
+            }
+        }
+        // Exhaustive check of all intensity/10 values (0.0..=100.0 in 0.1 steps) and fine steps.
+        for i in -1000..=1000 {
+            let v = (i as f64) / 10.0;
+            for digits in 0..=4 {
+                assert_eq!(to_fixed(v, digits), to_fixed_exact(v, digits));
+            }
+        }
+        for i in 0..=2000 {
+            let v = (i as f64) * 0.005;
+            for digits in 0..=4 {
+                assert_eq!(to_fixed(v, digits), to_fixed_exact(v, digits));
+            }
+        }
     }
 
     #[test]

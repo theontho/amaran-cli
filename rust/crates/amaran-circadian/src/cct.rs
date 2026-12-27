@@ -7,6 +7,112 @@ use crate::math_util::effective_max_lux;
 use crate::sun::{self, SunTimes};
 use crate::types::{CctOptions, CctResult, CurveType, Precipitation, WeatherOptions};
 use jiff::Timestamp;
+use std::cell::Cell;
+
+/// Per-solar-day cached [`SunTimes`] and daily peak altitude (`get_position(solarNoon)`).
+#[derive(Debug, Clone, Copy)]
+pub struct SolarDay {
+    pub times: SunTimes,
+    pub max_altitude: Option<f64>,
+}
+
+/// Per-location cache of [`SolarDay`] keyed by SunCalc's integer Julian solar cycle.
+#[derive(Debug, Clone)]
+pub struct SolarDayCache {
+    lat: f64,
+    lon: f64,
+    // Typically 1-2 solar cycles per day; linear scan beats HashMap overhead.
+    entries: Vec<(i64, SolarDay)>,
+}
+
+impl SolarDayCache {
+    pub fn new(lat: f64, lon: f64) -> Self {
+        Self {
+            lat,
+            lon,
+            entries: Vec::with_capacity(4),
+        }
+    }
+
+    pub fn seed(&mut self, time: Timestamp, times: SunTimes) -> SolarDay {
+        let cycle = sun::solar_cycle(time.as_millisecond(), self.lon);
+        if let Some((_, day)) = self.entries.iter().find(|(c, _)| *c == cycle) {
+            return *day;
+        }
+        let max_altitude = times
+            .ms("solarNoon")
+            .map(|noon| sun::position_ms(noon, self.lat, self.lon).altitude);
+        let day = SolarDay {
+            times,
+            max_altitude,
+        };
+        self.entries.push((cycle, day));
+        day
+    }
+
+    pub fn day_for(&mut self, time: Timestamp) -> SolarDay {
+        let cycle = sun::solar_cycle(time.as_millisecond(), self.lon);
+        if let Some((_, day)) = self.entries.iter().find(|(c, _)| *c == cycle) {
+            return *day;
+        }
+        let times = sun::get_times(time, self.lat, self.lon);
+        let max_altitude = times
+            .ms("solarNoon")
+            .map(|noon| sun::position_ms(noon, self.lat, self.lon).altitude);
+        let day = SolarDay {
+            times,
+            max_altitude,
+        };
+        self.entries.push((cycle, day));
+        day
+    }
+
+    pub fn point_context(&mut self, time: Timestamp) -> SolarPointContext {
+        let day = self.day_for(time);
+        SolarPointContext::new(self.lat, self.lon, time.as_millisecond(), day)
+    }
+}
+
+/// Cached solar context for one timestamp, lazily computing sun altitude at most once across curves.
+#[derive(Debug)]
+pub struct SolarPointContext {
+    lat: f64,
+    lon: f64,
+    t_ms: i64,
+    day: SolarDay,
+    altitude: Cell<Option<f64>>,
+}
+
+impl SolarPointContext {
+    pub fn new(lat: f64, lon: f64, t_ms: i64, day: SolarDay) -> Self {
+        Self {
+            lat,
+            lon,
+            t_ms,
+            day,
+            altitude: Cell::new(None),
+        }
+    }
+
+    pub fn times(&self) -> &SunTimes {
+        &self.day.times
+    }
+
+    pub fn altitude(&self) -> f64 {
+        if let Some(alt) = self.altitude.get() {
+            return alt;
+        }
+        let alt = sun::position_ms(self.t_ms, self.lat, self.lon).altitude;
+        self.altitude.set(Some(alt));
+        alt
+    }
+
+    pub fn max_altitude(&self, noon_ms: i64) -> f64 {
+        self.day
+            .max_altitude
+            .unwrap_or_else(|| sun::position_ms(noon_ms, self.lat, self.lon).altitude)
+    }
+}
 
 fn night_result(min_k: f64, min_intensity: f64) -> CctResult {
     CctResult {
@@ -29,6 +135,7 @@ fn scientific(
     curve: CurveType,
     times: &SunTimes,
     weather: Option<&WeatherOptions>,
+    solar: Option<&SolarPointContext>,
 ) -> CctResult {
     let Some(noon) = times.ms("solarNoon") else {
         return CctResult {
@@ -50,8 +157,14 @@ fn scientific(
         }
     }
 
-    let altitude = sun::position_ms(t, lat, lon).altitude;
-    let max_altitude = sun::position_ms(noon, lat, lon).altitude;
+    let altitude = match solar {
+        Some(ctx) => ctx.altitude(),
+        None => sun::position_ms(t, lat, lon).altitude,
+    };
+    let max_altitude = match solar {
+        Some(ctx) => ctx.max_altitude(noon),
+        None => sun::position_ms(noon, lat, lon).altitude,
+    };
     let f = match curve {
         CurveType::SunAltitude => curves::realistic_sun_altitude(altitude, max_altitude),
         CurveType::CieDaylight => curves::realistic_cie_daylight(altitude, max_altitude),
@@ -79,6 +192,7 @@ fn empirical(
     max_i: f64,
     curve: CurveType,
     times: &SunTimes,
+    solar: Option<&SolarPointContext>,
 ) -> CctResult {
     let curve_fn = curve_function(curve);
     let valid_sun_times = match (
@@ -113,7 +227,10 @@ fn empirical(
     }
 
     // Fallback when night times are not available.
-    let altitude = sun::position_ms(t, lat, lon).altitude;
+    let altitude = match solar {
+        Some(ctx) => ctx.altitude(),
+        None => sun::position_ms(t, lat, lon).altitude,
+    };
     if altitude <= 0.0 {
         return night_result(min_k, min_i);
     }
@@ -174,6 +291,29 @@ pub fn calculate_cct(
     opts: &CctOptions,
     curve: CurveType,
 ) -> CctResult {
+    calculate_cct_inner(lat, lon, time, opts, curve, None)
+}
+
+/// [`calculate_cct`] reusing precomputed solar day boundaries and lazy sun altitude.
+pub fn calculate_cct_with_solar(
+    lat: f64,
+    lon: f64,
+    time: Timestamp,
+    opts: &CctOptions,
+    curve: CurveType,
+    solar: &SolarPointContext,
+) -> CctResult {
+    calculate_cct_inner(lat, lon, time, opts, curve, Some(solar))
+}
+
+fn calculate_cct_inner(
+    lat: f64,
+    lon: f64,
+    time: Timestamp,
+    opts: &CctOptions,
+    curve: CurveType,
+    solar: Option<&SolarPointContext>,
+) -> CctResult {
     let cct_min_k = js::clamp(
         opts.cct_min_k.unwrap_or(cct_defaults::CCT_MIN_K),
         1000.0,
@@ -205,7 +345,14 @@ pub fn calculate_cct(
     let max_intensity = js::round(max_pct * 10.0);
 
     let t = time.as_millisecond();
-    let times = sun::get_times(time, lat, lon);
+    let owned_times;
+    let times = match solar {
+        Some(ctx) => ctx.times(),
+        None => {
+            owned_times = sun::get_times(time, lat, lon);
+            &owned_times
+        }
+    };
     let mut result = if curve.is_scientific() {
         scientific(
             lat,
@@ -216,8 +363,9 @@ pub fn calculate_cct(
             min_intensity,
             max_intensity,
             curve,
-            &times,
+            times,
             opts.weather.as_ref(),
+            solar,
         )
     } else {
         empirical(
@@ -229,7 +377,8 @@ pub fn calculate_cct(
             min_intensity,
             max_intensity,
             curve,
-            &times,
+            times,
+            solar,
         )
     };
 
@@ -260,4 +409,41 @@ pub fn calculate_cct(
     // Final safety: always clamp intensity to the requested bounds.
     result.intensity = js::min(max_intensity, js::max(min_intensity, result.intensity));
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::MaxLux;
+
+    #[test]
+    fn solar_day_cache_matches_uncached_across_all_curves_and_midnight() {
+        let lat = 37.7852;
+        let lon = -122.3874;
+        let opts = CctOptions {
+            intensity_min_pct: Some(5.0),
+            intensity_max_pct: Some(25.0),
+            max_lux: Some(MaxLux::from_pairs(vec![
+                (2700.0, 9500.0),
+                (5600.0, 15000.0),
+                (6500.0, 14630.0),
+            ])),
+            weather: Some(WeatherOptions {
+                cloud_cover: Some(0.35),
+                precipitation: Some(Precipitation::Rain),
+            }),
+            ..CctOptions::default()
+        };
+        let mut cache = SolarDayCache::new(lat, lon);
+        let start: Timestamp = "2026-06-21T00:00:00Z".parse().unwrap();
+        for step in 0..36 {
+            let t = Timestamp::from_millisecond(start.as_millisecond() + step * 3_600_000).unwrap();
+            let ctx = cache.point_context(t);
+            for curve in CurveType::ALL {
+                let cached = calculate_cct_with_solar(lat, lon, t, &opts, curve, &ctx);
+                let direct = calculate_cct(lat, lon, t, &opts, curve);
+                assert_eq!(cached, direct, "mismatch at step={step}, curve={curve:?}");
+            }
+        }
+    }
 }

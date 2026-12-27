@@ -1487,3 +1487,176 @@ async fn serves_bundled_atkinson_hyperlegible_fonts_and_persists_font_setting() 
         assert_eq!(&bytes[..4], b"wOF2", "{path} should be valid WOFF2");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn caches_static_assets_with_etag_304_gzip_live_edits_and_compresses_large_json() {
+    use amaran_mesh::LightModel;
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+
+    let custom = temp_dir();
+    let js_v1 = format!("// v1\n{}", "console.log('hello');\n".repeat(120));
+    std::fs::write(custom.path().join("dashboard.js"), &js_v1).unwrap();
+    std::fs::write(custom.path().join("dashboard.html"), "<!doctype html>v1").unwrap();
+    std::fs::create_dir_all(custom.path().join("fonts")).unwrap();
+    std::fs::write(
+        custom
+            .path()
+            .join("fonts/atkinson-hyperlegible-next-latin-400.woff2"),
+        b"wOF2mockfontbytes",
+    )
+    .unwrap();
+
+    // Huge 200-light config to test large /health JSON gzip compression too.
+    let mut big_cfg = config();
+    big_cfg.lights = (0..200)
+        .map(|i| {
+            light(
+                &format!("light-{i}"),
+                &format!("Studio Light {i}"),
+                10 + i as u16,
+                if i % 3 == 0 {
+                    LightModel::Amaran150c
+                } else if i % 3 == 1 {
+                    LightModel::AmaranRay120c
+                } else {
+                    LightModel::Amaran200xS
+                },
+            )
+        })
+        .collect();
+
+    let api = api_with(
+        big_cfg,
+        ServerOptions {
+            dashboard_dir: Some(custom.path().to_path_buf()),
+            ..ServerOptions::default()
+        },
+    );
+
+    // 1. Plain static asset response includes ETag, Vary, Cache-Control: no-store.
+    let plain = api.get("/dashboard.js").await;
+    assert_eq!(plain.status, StatusCode::OK);
+    assert_eq!(plain.headers["cache-control"], "no-store");
+    assert_eq!(plain.headers["vary"], "Accept-Encoding");
+    assert!(plain.headers.get("content-encoding").is_none());
+    let etag = plain.headers["etag"].to_str().unwrap().to_owned();
+    assert!(etag.starts_with("W/\"") && etag.ends_with('"'));
+    assert_eq!(plain.text, js_v1);
+
+    // 2. If-None-Match (exact, strong, list, wildcard) returns 304 Not Modified with empty body.
+    let strong = etag.trim_start_matches("W/");
+    for inm in [etag.as_str(), strong, &format!("\"other\", {etag}"), "*"] {
+        let hit = api
+            .call("GET", "/dashboard.js", None, &[("if-none-match", inm)])
+            .await;
+        assert_eq!(hit.status, StatusCode::NOT_MODIFIED, "inm={inm}");
+        assert!(hit.text.is_empty());
+        assert_eq!(hit.headers["etag"], etag);
+    }
+
+    // 3. Mismatched or malformed If-None-Match returns 200 OK cleanly.
+    for inm in ["", ",,,", "\"wrong\"", "W/\"0000\"", "not-an-etag"] {
+        let miss = api
+            .call("GET", "/dashboard.js", None, &[("if-none-match", inm)])
+            .await;
+        assert_eq!(miss.status, StatusCode::OK);
+        assert_eq!(miss.text, js_v1);
+    }
+
+    // 4. Accept-Encoding: gzip returns pre-compressed payload; q=0 and garbage return plain.
+    let gz_resp = api
+        .router
+        .clone()
+        .oneshot(
+            Request::get("/dashboard.js")
+                .header("accept-encoding", "br, gzip;q=0.8")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gz_resp.status(), StatusCode::OK);
+    assert_eq!(gz_resp.headers()["content-encoding"], "gzip");
+    let gz_bytes = gz_resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(gz_bytes.len() < js_v1.len());
+    let mut decoded = String::new();
+    GzDecoder::new(gz_bytes.as_ref())
+        .read_to_string(&mut decoded)
+        .unwrap();
+    assert_eq!(decoded, js_v1);
+
+    for bad_ae in ["gzip;q=0", "gzip;q=0.000", "gzip;q=bogus", "br", ";;;"] {
+        let res = api
+            .call("GET", "/dashboard.js", None, &[("accept-encoding", bad_ae)])
+            .await;
+        assert_eq!(res.status, StatusCode::OK);
+        assert!(res.headers.get("content-encoding").is_none());
+        assert_eq!(res.text, js_v1);
+    }
+
+    // 5. Binary font asset is NOT gzipped, still supports ETag & 304.
+    let font = api
+        .router
+        .clone()
+        .oneshot(
+            Request::get("/fonts/atkinson-hyperlegible-next-latin-400.woff2")
+                .header("accept-encoding", "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(font.status(), StatusCode::OK);
+    assert!(font.headers().get("content-encoding").is_none());
+    let font_etag = font.headers()["etag"].to_str().unwrap().to_owned();
+    let font_304 = api
+        .call(
+            "GET",
+            "/fonts/atkinson-hyperlegible-next-latin-400.woff2",
+            None,
+            &[("if-none-match", font_etag.as_str())],
+        )
+        .await;
+    assert_eq!(font_304.status, StatusCode::NOT_MODIFIED);
+
+    // 6. Live edit on disk while server is running invalidates cache & ETag immediately.
+    let js_v2 = format!("// v2\n{}", "console.log('hello');\n".repeat(120));
+    std::fs::write(custom.path().join("dashboard.js"), &js_v2).unwrap();
+    let updated = api
+        .call(
+            "GET",
+            "/dashboard.js",
+            None,
+            &[("if-none-match", etag.as_str())],
+        )
+        .await;
+    assert_eq!(updated.status, StatusCode::OK);
+    assert_ne!(updated.headers["etag"], etag);
+    assert_eq!(updated.text, js_v2);
+
+    // 7. Huge /health JSON (200 lights) compresses cleanly with gzip and stays plain without it.
+    let health_plain = api.get("/health").await;
+    assert!(health_plain.headers.get("content-encoding").is_none());
+    assert_eq!(health_plain.headers["vary"], "Accept-Encoding");
+    let health_gz = api
+        .router
+        .clone()
+        .oneshot(
+            Request::get("/health")
+                .header("accept-encoding", "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_gz.status(), StatusCode::OK);
+    assert_eq!(health_gz.headers()["content-encoding"], "gzip");
+    let health_gz_bytes = health_gz.into_body().collect().await.unwrap().to_bytes();
+    assert!(health_gz_bytes.len() < health_plain.text.len() / 10);
+    let mut health_decoded = String::new();
+    GzDecoder::new(health_gz_bytes.as_ref())
+        .read_to_string(&mut health_decoded)
+        .unwrap();
+    assert_eq!(health_decoded, health_plain.text);
+}

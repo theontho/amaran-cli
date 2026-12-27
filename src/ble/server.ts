@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { gzipSync } from 'node:zlib';
 import { z } from 'zod';
 import { DEFAULT_MAX_LUX_BY_MODEL, type MaxLuxCalibration, modifierLuxFor } from '../config.js';
 import type { CircadianDashboardStatus, CircadianScheduleTable } from '../daylightSimulation/dashboardStatus.js';
@@ -15,8 +16,8 @@ import {
 import {
   DashboardStore,
   estimateLux,
-  readDashboardAsset,
-  readDashboardBinaryAsset,
+  readDashboardAssetEntry,
+  readDashboardBinaryAssetEntry,
   simulatedCctForState,
 } from './dashboard.js';
 import { planDesktopImport } from './desktopLibrary.js';
@@ -41,8 +42,56 @@ async function bodyOf(request: IncomingMessage, maximum = 4096): Promise<Record<
 
 const SESSION_COOKIE = 'amaran_session';
 const SSE_KEEPALIVE_MS = 25_000;
+const GZIP_MIN_BYTES = 1024;
 const CSP_HEADER =
   "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+
+function acceptsGzip(header: string | string[] | undefined): boolean {
+  if (!header) return false;
+  const raw = Array.isArray(header) ? header.join(',') : header;
+  for (const part of raw.split(',')) {
+    const segments = part.trim().split(';');
+    const encoding = segments[0]?.trim().toLowerCase();
+    if (encoding !== 'gzip' && encoding !== 'x-gzip') continue;
+    let q = 1;
+    let valid = true;
+    for (let i = 1; i < segments.length; i++) {
+      const param = segments[i].trim();
+      if (!param) continue;
+      const eq = param.indexOf('=');
+      if (eq === -1) continue;
+      if (param.slice(0, eq).trim().toLowerCase() === 'q') {
+        const parsed = Number(param.slice(eq + 1).trim());
+        if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) {
+          valid = false;
+          break;
+        }
+        q = parsed;
+      }
+    }
+    if (valid && q > 0) return true;
+  }
+  return false;
+}
+
+function stripWeakPrefix(tag: string): string {
+  return tag.startsWith('W/') || tag.startsWith('w/') ? tag.slice(2) : tag;
+}
+
+function etagMatches(ifNoneMatch: string | string[] | undefined, etag: string): boolean {
+  if (!ifNoneMatch) return false;
+  const raw = Array.isArray(ifNoneMatch) ? ifNoneMatch.join(',') : ifNoneMatch;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (trimmed === '*') return true;
+  const target = stripWeakPrefix(etag);
+  for (const part of trimmed.split(',')) {
+    const candidate = part.trim();
+    if (!candidate) continue;
+    if (candidate === '*' || stripWeakPrefix(candidate) === target) return true;
+  }
+  return false;
+}
 
 function safeEqual(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'utf8');
@@ -305,8 +354,52 @@ export function createBleServer(
         response.end(value);
       }
     };
-    const reply = (status: number, value: unknown, extraHeaders?: Record<string, string>) =>
-      send(status, 'application/json', JSON.stringify(value), 'no-store', extraHeaders);
+    const sendStatic = (
+      contentType: string,
+      entry: { bytes: Buffer; etag: string; gzip?: Buffer },
+      cache = 'no-store',
+      compressible = true
+    ) => {
+      const headers: Record<string, string> = {
+        etag: entry.etag,
+        ...(compressible ? { vary: 'Accept-Encoding' } : {}),
+      };
+      if (etagMatches(request.headers['if-none-match'], entry.etag)) {
+        if (!response.destroyed) {
+          response.writeHead(304, {
+            'cache-control': cache,
+            'content-security-policy': CSP_HEADER,
+            'referrer-policy': 'no-referrer',
+            'x-content-type-options': 'nosniff',
+            'x-frame-options': 'DENY',
+            ...headers,
+          });
+          response.end();
+        }
+        return;
+      }
+      if (compressible && entry.gzip && acceptsGzip(request.headers['accept-encoding'])) {
+        send(200, contentType, entry.gzip, cache, { ...headers, 'content-encoding': 'gzip' });
+        return;
+      }
+      send(200, contentType, entry.bytes, cache, headers);
+    };
+    const reply = (status: number, value: unknown, extraHeaders?: Record<string, string>) => {
+      const json = JSON.stringify(value);
+      const varyHeaders: Record<string, string> = { vary: 'Accept-Encoding', ...extraHeaders };
+      if (acceptsGzip(request.headers['accept-encoding']) && Buffer.byteLength(json) >= GZIP_MIN_BYTES) {
+        const raw = Buffer.from(json, 'utf8');
+        const compressed = gzipSync(raw, { level: 1 });
+        if (compressed.length < raw.length) {
+          send(status, 'application/json', compressed, 'no-store', {
+            ...varyHeaders,
+            'content-encoding': 'gzip',
+          });
+          return;
+        }
+      }
+      send(status, 'application/json', json, 'no-store', varyHeaders);
+    };
     const cancellation = new AbortController();
     response.on('close', () => {
       if (!response.writableEnded) cancellation.abort(new Error('HTTP client disconnected'));
@@ -409,22 +502,21 @@ export function createBleServer(
         request.method === 'GET' &&
         (route === '/dashboard' || (route === '/' && request.headers.accept?.includes('text/html')))
       ) {
-        send(200, 'text/html; charset=utf-8', readDashboardAsset('dashboard.html', options.dashboardDir));
+        sendStatic('text/html; charset=utf-8', readDashboardAssetEntry('dashboard.html', options.dashboardDir));
         return;
       }
       if (request.method === 'GET' && route === '/dashboard.css') {
-        send(200, 'text/css; charset=utf-8', readDashboardAsset('dashboard.css', options.dashboardDir));
+        sendStatic('text/css; charset=utf-8', readDashboardAssetEntry('dashboard.css', options.dashboardDir));
         return;
       }
       if (request.method === 'GET' && route === '/dashboard.js') {
-        send(200, 'text/javascript; charset=utf-8', readDashboardAsset('dashboard.js', options.dashboardDir));
+        sendStatic('text/javascript; charset=utf-8', readDashboardAssetEntry('dashboard.js', options.dashboardDir));
         return;
       }
       if (request.method === 'GET' && route === '/favicon.svg') {
-        send(
-          200,
+        sendStatic(
           'image/svg+xml; charset=utf-8',
-          readDashboardAsset('favicon.svg', options.dashboardDir),
+          readDashboardAssetEntry('favicon.svg', options.dashboardDir),
           'public, max-age=86400'
         );
         return;
@@ -434,16 +526,16 @@ export function createBleServer(
         (route === '/fonts/atkinson-hyperlegible-next-latin-400.woff2' ||
           route === '/fonts/atkinson-hyperlegible-next-latin-700.woff2')
       ) {
-        send(
-          200,
+        sendStatic(
           'font/woff2',
-          readDashboardBinaryAsset(
+          readDashboardBinaryAssetEntry(
             route.slice(1) as
               | 'fonts/atkinson-hyperlegible-next-latin-400.woff2'
               | 'fonts/atkinson-hyperlegible-next-latin-700.woff2',
             options.dashboardDir
           ),
-          'public, max-age=31536000, immutable'
+          'public, max-age=31536000, immutable',
+          false
         );
         return;
       }

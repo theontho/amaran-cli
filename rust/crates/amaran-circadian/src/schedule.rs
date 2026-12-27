@@ -1,6 +1,6 @@
 //! Schedule generation (port of `scheduleMaker.ts`).
 
-use crate::cct::calculate_cct;
+use crate::cct::{SolarDayCache, calculate_cct_with_solar};
 use crate::constants::{DEFAULT_CURVE, ERROR_LOCATION_UNAVAILABLE, SPECIAL_TIMES};
 use crate::current::CurrentCctDeps;
 use crate::error::DaylightError;
@@ -270,14 +270,23 @@ pub async fn make_schedule<D: CurrentCctDeps>(
         }),
     };
 
+    let mut solar_cache = SolarDayCache::new(lat, lon);
+    solar_cache.seed(date, times);
+
     let points = unique
         .into_iter()
         .filter_map(|t| {
             let ms = js::time_clip(t)?;
             let time = Timestamp::from_millisecond(ms).ok()?;
+            let solar_ctx = solar_cache.point_context(time);
             let values = curves
                 .iter()
-                .map(|c| (*c, calculate_cct(lat, lon, time, &cct_opts, *c)))
+                .map(|c| {
+                    (
+                        *c,
+                        calculate_cct_with_solar(lat, lon, time, &cct_opts, *c, &solar_ctx),
+                    )
+                })
                 .collect();
             let event_name = special
                 .iter()

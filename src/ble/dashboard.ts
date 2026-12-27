@@ -1,6 +1,8 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { type BigIntStats, existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gzipSync } from 'node:zlib';
 import { z } from 'zod';
 import type { MaxLuxCalibration } from '../config.js';
 import { interpolateMaxLux } from '../daylightSimulation/mathUtil.js';
@@ -277,20 +279,116 @@ export function resolveDashboardDir(overrideDir?: string): string {
   return PACKAGE_DASHBOARD_DIR;
 }
 
-export function readDashboardAsset(name: DashboardAsset, overrideDir?: string): string {
-  const dir = resolveDashboardDir(overrideDir);
-  const file = path.join(dir, name);
-  if (!existsSync(file)) {
+export interface CachedDashboardAsset {
+  bytes: Buffer;
+  text: string;
+  etag: string;
+  gzip?: Buffer;
+}
+
+export interface CachedDashboardBinaryAsset {
+  bytes: Buffer;
+  etag: string;
+}
+
+interface AssetCacheEntry {
+  mtimeNs: bigint;
+  size: bigint;
+  ino: bigint;
+  bytes: Buffer;
+  text?: string;
+  etag: string;
+  gzip?: Buffer;
+}
+
+const ASSET_CACHE_MAX = 64;
+const assetCache = new Map<string, AssetCacheEntry>();
+
+function computeAssetEtag(bytes: Buffer): string {
+  const hash = createHash('sha256').update(bytes).digest('hex').slice(0, 32);
+  return `W/"${hash}"`;
+}
+
+function readCachedAssetEntry(file: string, name: string, dir: string, compressible: boolean): AssetCacheEntry {
+  let stat: BigIntStats;
+  try {
+    stat = statSync(file, { bigint: true });
+  } catch {
+    assetCache.delete(file);
     throw new Error(`Dashboard asset ${name} not found in ${dir} (set --dashboard-dir or ${DASHBOARD_DIR_ENV})`);
   }
-  return readFileSync(file, 'utf8');
+
+  const mtimeMs = Number(stat.mtimeNs / 1_000_000n);
+  const racyWindowMs = stat.mtimeNs % 1_000_000_000n === 0n ? 1100 : 25;
+  const isRacy = Math.abs(Date.now() - mtimeMs) < racyWindowMs;
+  const cached = assetCache.get(file);
+
+  if (!isRacy && cached && cached.mtimeNs === stat.mtimeNs && cached.size === stat.size && cached.ino === stat.ino) {
+    return cached;
+  }
+
+  const bytes = readFileSync(file);
+  if (cached && bytes.equals(cached.bytes)) {
+    cached.mtimeNs = stat.mtimeNs;
+    cached.size = stat.size;
+    cached.ino = stat.ino;
+    return cached;
+  }
+
+  const etag = computeAssetEtag(bytes);
+  let gzip: Buffer | undefined;
+  if (compressible) {
+    const compressed = gzipSync(bytes, { level: 6 });
+    if (compressed.length < bytes.length) gzip = compressed;
+  }
+
+  const entry: AssetCacheEntry = {
+    mtimeNs: stat.mtimeNs,
+    size: stat.size,
+    ino: stat.ino,
+    bytes,
+    text: compressible ? bytes.toString('utf8') : undefined,
+    etag,
+    gzip,
+  };
+  if (assetCache.size >= ASSET_CACHE_MAX) {
+    const oldest = assetCache.keys().next().value;
+    if (oldest !== undefined) assetCache.delete(oldest);
+  }
+  assetCache.set(file, entry);
+  return entry;
+}
+
+export function readDashboardAssetEntry(name: DashboardAsset, overrideDir?: string): CachedDashboardAsset {
+  const dir = resolveDashboardDir(overrideDir);
+  const file = path.join(dir, name);
+  const entry = readCachedAssetEntry(file, name, dir, true);
+  if (entry.text === undefined) entry.text = entry.bytes.toString('utf8');
+  return {
+    bytes: entry.bytes,
+    text: entry.text,
+    etag: entry.etag,
+    gzip: entry.gzip,
+  };
+}
+
+export function readDashboardBinaryAssetEntry(
+  name: DashboardBinaryAsset,
+  overrideDir?: string
+): CachedDashboardBinaryAsset {
+  const dir = resolveDashboardDir(overrideDir);
+  const file = path.join(dir, name);
+  const entry = readCachedAssetEntry(file, name, dir, false);
+  return {
+    bytes: entry.bytes,
+    etag: entry.etag,
+  };
+}
+
+export function readDashboardAsset(name: DashboardAsset, overrideDir?: string): string {
+  return readDashboardAssetEntry(name, overrideDir).text;
 }
 
 export function readDashboardBinaryAsset(name: DashboardBinaryAsset, overrideDir?: string): Buffer {
-  const dir = resolveDashboardDir(overrideDir);
-  const file = path.join(dir, name);
-  if (!existsSync(file)) {
-    throw new Error(`Dashboard asset ${name} not found in ${dir} (set --dashboard-dir or ${DASHBOARD_DIR_ENV})`);
-  }
-  return readFileSync(file);
+  return readDashboardBinaryAssetEntry(name, overrideDir).bytes;
 }

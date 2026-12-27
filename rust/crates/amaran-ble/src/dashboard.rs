@@ -1,14 +1,19 @@
 //! Dashboard settings/status persistence, lux estimates and static web asset
 //! loading from disk (port of `dashboard.ts`).
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use amaran_mesh::colors::infer_simulated_kelvin_for;
+use amaran_mesh::crypto::cmac;
 use amaran_mesh::storage::atomic_json;
 use amaran_mesh::util::js_round;
 use amaran_mesh::{FanState, FixtureState, Mode};
@@ -81,56 +86,275 @@ pub fn embedded_dashboard_binary_asset(name: &str) -> Option<&'static [u8]> {
     }
 }
 
-/// Reads a binary static dashboard asset from disk, falling back to the
-/// embedded copy when no explicit dashboard directory is configured.
-pub fn read_dashboard_binary_asset(override_dir: Option<&Path>, name: &str) -> Result<Vec<u8>> {
-    let explicit = override_dir.is_some()
-        || std::env::var_os(DASHBOARD_DIR_ENV).is_some_and(|value| !value.is_empty());
-    let dir = match resolve_dashboard_dir(override_dir) {
-        Ok(dir) => dir,
-        Err(error) => {
-            return embedded_dashboard_binary_asset(name)
-                .map(|bytes| bytes.to_vec())
-                .ok_or(error);
-        }
+/// Cached static dashboard asset with a content-derived ETag and optional pre-compressed gzip payload.
+#[derive(Debug, Clone)]
+pub struct CachedDashboardAsset {
+    pub bytes: Arc<[u8]>,
+    pub text: Option<Arc<str>>,
+    pub etag: Arc<str>,
+    pub gzip: Option<Arc<[u8]>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AssetStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    ino: u64,
+}
+
+#[derive(Debug, Clone)]
+struct DiskAssetEntry {
+    path: PathBuf,
+    stamp: AssetStamp,
+    asset: CachedDashboardAsset,
+}
+
+const ASSET_CACHE_MAX: usize = 64;
+
+fn disk_asset_cache() -> &'static Mutex<Vec<DiskAssetEntry>> {
+    static CACHE: OnceLock<Mutex<Vec<DiskAssetEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn embedded_asset_cache() -> &'static Mutex<Vec<(String, CachedDashboardAsset)>> {
+    static CACHE: OnceLock<Mutex<Vec<(String, CachedDashboardAsset)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn compute_etag(bytes: &[u8]) -> Arc<str> {
+    let tag = cmac(&[0u8; 16], bytes);
+    let mut out = String::with_capacity(37);
+    out.push_str("W/\"");
+    for b in tag {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out.push('"');
+    Arc::from(out)
+}
+
+fn precompress_gzip(bytes: &[u8]) -> Option<Arc<[u8]>> {
+    let mut encoder = GzEncoder::new(Vec::with_capacity(bytes.len() / 2), Compression::default());
+    encoder.write_all(bytes).ok()?;
+    let compressed = encoder.finish().ok()?;
+    if compressed.len() < bytes.len() {
+        Some(Arc::from(compressed))
+    } else {
+        None
+    }
+}
+
+fn build_cached_asset(bytes: Vec<u8>, compressible: bool) -> Result<CachedDashboardAsset> {
+    let text = if compressible {
+        let s = String::from_utf8(bytes.clone())
+            .map_err(|e| BleError::msg(format!("Dashboard asset is not valid UTF-8: {e}")))?;
+        Some(Arc::<str>::from(s))
+    } else {
+        None
     };
-    let path = dir.join(name);
-    std::fs::read(&path).or_else(|error| {
-        if !explicit && let Some(embedded) = embedded_dashboard_binary_asset(name) {
-            return Ok(embedded.to_vec());
-        }
-        Err(BleError::msg(format!(
-            "Failed to read dashboard asset {}: {error}",
-            path.display()
-        )))
+    let etag = compute_etag(&bytes);
+    let gzip = if compressible {
+        precompress_gzip(&bytes)
+    } else {
+        None
+    };
+    Ok(CachedDashboardAsset {
+        bytes: Arc::from(bytes),
+        text,
+        etag,
+        gzip,
     })
 }
 
-/// Reads a static dashboard asset from disk on each request, so edits take
-/// effect on browser reload without recompiling. An explicit directory
-/// (`--dashboard-dir` or the environment variable) must hold the file; without
-/// one, a missing folder or file falls back to the embedded copy.
-pub fn read_dashboard_asset(override_dir: Option<&Path>, name: &str) -> Result<String> {
+fn stat_asset(path: &Path) -> std::io::Result<(AssetStamp, bool)> {
+    let meta = std::fs::metadata(path)?;
+    let modified = meta.modified().ok();
+    let racy = match modified {
+        Some(mtime) => {
+            let subsec = mtime
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0);
+            let window_ms: u128 = if subsec == 0 { 1100 } else { 25 };
+            let now = SystemTime::now();
+            let diff_ms = now
+                .duration_since(mtime)
+                .or_else(|e| Ok::<_, ()>(e.duration()))
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            diff_ms < window_ms
+        }
+        None => true,
+    };
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let ino = 0u64;
+    Ok((
+        AssetStamp {
+            modified,
+            len: meta.len(),
+            ino,
+        },
+        racy,
+    ))
+}
+
+fn cached_embedded(
+    name: &str,
+    bytes: &'static [u8],
+    compressible: bool,
+) -> Result<CachedDashboardAsset> {
+    let key = format!("{name}:{compressible}");
+    {
+        let cache = embedded_asset_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, asset)) = cache.iter().find(|(k, _)| *k == key) {
+            return Ok(asset.clone());
+        }
+    }
+    let asset = build_cached_asset(bytes.to_vec(), compressible)?;
+    let mut cache = embedded_asset_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !cache.iter().any(|(k, _)| *k == key) {
+        cache.push((key, asset.clone()));
+    }
+    Ok(asset)
+}
+
+fn read_cached_disk_asset(
+    path: &Path,
+    compressible: bool,
+) -> std::io::Result<Result<CachedDashboardAsset>> {
+    let (stamp, racy) = stat_asset(path)?;
+    if !racy {
+        let cache = disk_asset_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = cache.iter().find(|e| {
+            e.path == path && e.stamp == stamp && (!compressible || e.asset.text.is_some())
+        }) {
+            return Ok(Ok(entry.asset.clone()));
+        }
+    }
+    let bytes = std::fs::read(path)?;
+    let mut cache = disk_asset_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(entry) = cache
+        .iter_mut()
+        .find(|e| e.path == path && (!compressible || e.asset.text.is_some()))
+        && entry.asset.bytes.as_ref() == bytes.as_slice()
+    {
+        entry.stamp = stamp;
+        return Ok(Ok(entry.asset.clone()));
+    }
+    drop(cache);
+    let built = match build_cached_asset(bytes, compressible) {
+        Ok(asset) => asset,
+        Err(err) => return Ok(Err(err)),
+    };
+    let mut cache = disk_asset_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(entry) = cache.iter_mut().find(|e| e.path == path) {
+        entry.stamp = stamp;
+        entry.asset = built.clone();
+    } else {
+        if cache.len() >= ASSET_CACHE_MAX {
+            cache.remove(0);
+        }
+        cache.push(DiskAssetEntry {
+            path: path.to_path_buf(),
+            stamp,
+            asset: built.clone(),
+        });
+    }
+    Ok(Ok(built))
+}
+
+/// Reads a cached binary dashboard asset (with ETag) from disk, falling back to
+/// the embedded copy when no explicit dashboard directory is configured.
+pub fn read_dashboard_binary_asset_entry(
+    override_dir: Option<&Path>,
+    name: &str,
+) -> Result<CachedDashboardAsset> {
     let explicit = override_dir.is_some()
         || std::env::var_os(DASHBOARD_DIR_ENV).is_some_and(|value| !value.is_empty());
     let dir = match resolve_dashboard_dir(override_dir) {
         Ok(dir) => dir,
         Err(error) => {
-            return embedded_dashboard_asset(name)
-                .map(str::to_owned)
-                .ok_or(error);
+            return match embedded_dashboard_binary_asset(name) {
+                Some(bytes) => cached_embedded(name, bytes, false),
+                None => Err(error),
+            };
         }
     };
     let path = dir.join(name);
-    std::fs::read_to_string(&path).or_else(|error| {
-        if !explicit && let Some(embedded) = embedded_dashboard_asset(name) {
-            return Ok(embedded.to_owned());
+    match read_cached_disk_asset(&path, false) {
+        Ok(res) => res,
+        Err(error) => {
+            if !explicit && let Some(embedded) = embedded_dashboard_binary_asset(name) {
+                return cached_embedded(name, embedded, false);
+            }
+            Err(BleError::msg(format!(
+                "Failed to read dashboard asset {}: {error}",
+                path.display()
+            )))
         }
-        Err(BleError::msg(format!(
-            "Failed to read dashboard asset {}: {error}",
-            path.display()
-        )))
-    })
+    }
+}
+
+/// Reads a cached text dashboard asset (with ETag and pre-compressed gzip) from
+/// disk, invalidating immediately on file edits. Falls back to the embedded copy
+/// when no explicit dashboard directory is configured.
+pub fn read_dashboard_asset_entry(
+    override_dir: Option<&Path>,
+    name: &str,
+) -> Result<CachedDashboardAsset> {
+    let explicit = override_dir.is_some()
+        || std::env::var_os(DASHBOARD_DIR_ENV).is_some_and(|value| !value.is_empty());
+    let dir = match resolve_dashboard_dir(override_dir) {
+        Ok(dir) => dir,
+        Err(error) => {
+            return match embedded_dashboard_asset(name) {
+                Some(text) => cached_embedded(name, text.as_bytes(), true),
+                None => Err(error),
+            };
+        }
+    };
+    let path = dir.join(name);
+    match read_cached_disk_asset(&path, true) {
+        Ok(res) => res,
+        Err(error) => {
+            if !explicit && let Some(embedded) = embedded_dashboard_asset(name) {
+                return cached_embedded(name, embedded.as_bytes(), true);
+            }
+            Err(BleError::msg(format!(
+                "Failed to read dashboard asset {}: {error}",
+                path.display()
+            )))
+        }
+    }
+}
+
+/// Reads a binary static dashboard asset from disk, falling back to the
+/// embedded copy when no explicit dashboard directory is configured.
+pub fn read_dashboard_binary_asset(override_dir: Option<&Path>, name: &str) -> Result<Vec<u8>> {
+    Ok(read_dashboard_binary_asset_entry(override_dir, name)?
+        .bytes
+        .to_vec())
+}
+
+/// Reads a static dashboard asset from disk (cached by path/mtime/size so edits
+/// take effect immediately on reload). An explicit directory (`--dashboard-dir`
+/// or the environment variable) must hold the file; without one, a missing
+/// folder or file falls back to the embedded copy.
+pub fn read_dashboard_asset(override_dir: Option<&Path>, name: &str) -> Result<String> {
+    let entry = read_dashboard_asset_entry(override_dir, name)?;
+    Ok(entry.text.as_deref().unwrap_or_default().to_owned())
 }
 
 #[cfg(test)]

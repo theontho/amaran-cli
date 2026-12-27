@@ -268,3 +268,107 @@ async fn builds_multi_curve_circadian_schedule_table_with_sun_times_and_weather(
             <= 25.0
     );
 }
+
+#[tokio::test]
+async fn caches_daily_schedule_across_polls_and_matches_direct_calculations_with_and_without_max_lux()
+ {
+    use amaran_circadian::{CurrentCctOptions, calculate_current_cct};
+    use amaran_cli::circadian::settings_from_config;
+
+    let tz = TimeZone::get("America/Los_Angeles").unwrap();
+    let base_now: Timestamp = "2026-09-13T20:00:00.000Z".parse().unwrap();
+
+    for max_lux in [Value::Null, json!({ "2700": 9500, "5600": 15000 })] {
+        let mut cfg_json = json!({
+            "latitude": 37.7852,
+            "longitude": -122.3874,
+            "defaultCurve": "cie-daylight",
+            "intensityMin": 5,
+            "intensityMax": 25,
+            "weather": false,
+            "circadianDaemon": { "enabled": true, "intervalSeconds": 60 },
+        });
+        if !max_lux.is_null() {
+            cfg_json["maxLux"] = max_lux;
+        }
+        let cfg = config(cfg_json.clone());
+        let load = || Ok(Some(cfg.clone()));
+        let make_deps = |now: Timestamp| StatusDeps {
+            home: "/nonexistent".into(),
+            now,
+            tz: tz.clone(),
+            platform: Platform::Launchd,
+            load_config: &load,
+            is_service_loaded: &|| false,
+            is_systemd_timer_active: &|| false,
+            read_systemd_log: &|| Ok(String::new()),
+            daemon_circadian: None,
+        };
+
+        let s1 = get_circadian_dashboard_status(&make_deps(base_now), &Offline)
+            .await
+            .unwrap();
+        let s2 = get_circadian_dashboard_status(
+            &make_deps(Timestamp::from_millisecond(base_now.as_millisecond() + 10_000).unwrap()),
+            &Offline,
+        )
+        .await
+        .unwrap();
+        assert_eq!(s1["schedule"], s2["schedule"]);
+
+        let settings = settings_from_config(Some(&cfg));
+        let mut uncapped = settings.clone();
+        uncapped.intensity_max = Some(100.0);
+        let points = s1["schedule"]["points"].as_array().unwrap();
+        assert_eq!(points.len(), 97);
+        for idx in [0usize, 32, 48, 64, 96] {
+            let pt = &points[idx];
+            let t: Timestamp = pt["time"].as_str().unwrap().parse().unwrap();
+            let opts = CurrentCctOptions {
+                lat: cfg.latitude,
+                lon: cfg.longitude,
+                time: Some(t),
+                curve: Some("cie-daylight".into()),
+                weather: Some(false),
+                ..CurrentCctOptions::default()
+            };
+            let nat = calculate_current_cct(&opts, &uncapped, &Offline)
+                .await
+                .unwrap();
+            let app = calculate_current_cct(&opts, &settings, &Offline)
+                .await
+                .unwrap();
+            assert_eq!(pt["cct"].as_f64().unwrap(), nat.result.cct);
+            assert_eq!(pt["intensity"].as_f64().unwrap(), nat.percent);
+            assert_eq!(pt["appliedIntensity"].as_f64().unwrap(), app.percent);
+        }
+
+        // Changing intensityMax invalidates the cached daily schedule.
+        let mut cfg_higher = cfg_json;
+        cfg_higher["intensityMax"] = json!(60);
+        let cfg2 = config(cfg_higher);
+        let load2 = || Ok(Some(cfg2.clone()));
+        let deps2 = StatusDeps {
+            home: "/nonexistent".into(),
+            now: Timestamp::from_millisecond(base_now.as_millisecond() + 20_000).unwrap(),
+            tz: tz.clone(),
+            platform: Platform::Launchd,
+            load_config: &load2,
+            is_service_loaded: &|| false,
+            is_systemd_timer_active: &|| false,
+            read_systemd_log: &|| Ok(String::new()),
+            daemon_circadian: None,
+        };
+        let s3 = get_circadian_dashboard_status(&deps2, &Offline)
+            .await
+            .unwrap();
+        assert_eq!(s3["schedule"]["intensityLimit"], 60);
+        let max_applied = s3["schedule"]["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["appliedIntensity"].as_f64())
+            .fold(0.0f64, f64::max);
+        assert!(max_applied > 25.0);
+    }
+}

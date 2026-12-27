@@ -10,19 +10,31 @@ export interface TextScheduleOptions {
   stripAnsi?: boolean;
 }
 
+interface SpecialTimeEntry {
+  ms: number;
+  color: (text: string) => string;
+  emoji: string;
+}
+
+function buildSpecialTimeEntries(times: Record<string, Date | null | undefined>): SpecialTimeEntry[] {
+  const entries: SpecialTimeEntry[] = [];
+  for (const config of SPECIAL_TIME_CONFIG) {
+    const specialTime = times[config.key];
+    if (specialTime && !Number.isNaN(specialTime.getTime())) {
+      entries.push({ ms: specialTime.getTime(), color: config.color, emoji: config.emoji });
+    }
+  }
+  return entries;
+}
+
 // Helper function to get color and emoji for a special time
 function getSpecialTimeStyling(
-  currentTime: Date,
-  times: Record<string, Date | null | undefined>
+  currentMs: number,
+  entries: readonly SpecialTimeEntry[]
 ): { color: (text: string) => string; emoji: string } {
-  const isSpecialTime = (specialTime: Date | null | undefined) => {
-    if (!specialTime || Number.isNaN(specialTime.getTime())) return false;
-    return Math.abs(currentTime.getTime() - specialTime.getTime()) < 30000; // 30 seconds
-  };
-
-  for (const config of SPECIAL_TIME_CONFIG) {
-    if (isSpecialTime(times[config.key])) {
-      return { color: config.color, emoji: config.emoji };
+  for (const entry of entries) {
+    if (Math.abs(currentMs - entry.ms) < 30000) {
+      return { color: entry.color, emoji: entry.emoji };
     }
   }
 
@@ -109,17 +121,20 @@ export function textSchedule(schedule: Schedule, options: TextScheduleOptions = 
       { key: 'nadir', emoji: 'NA', color: chalk.blue, time: schedule.times.nadir },
     ].filter((item) => item.time && !Number.isNaN(item.time.getTime()));
 
+    const timeFormatter = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
+    const specialEntries = buildSpecialTimeEntries(schedule.times);
+
     const halfLength = Math.ceil(allSpecialTimes.length / 2);
     for (let i = 0; i < halfLength; i++) {
       const left = allSpecialTimes[i];
       const right = allSpecialTimes[i + halfLength];
       let line = '';
       if (left?.time) {
-        const timeStr = left.time.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+        const timeStr = timeFormatter.format(left.time);
         line += left.color(`${`${left.emoji} ${formatTitle(left.key)}`.padEnd(20)}: ${timeStr}`);
       }
       if (right?.time) {
-        const timeStr = right.time.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+        const timeStr = timeFormatter.format(right.time);
         line += `   ${right.color(`${`${right.emoji} ${formatTitle(right.key)}`.padEnd(20)}: ${timeStr}`)}`;
       }
       push(line);
@@ -146,8 +161,8 @@ export function textSchedule(schedule: Schedule, options: TextScheduleOptions = 
       push(chalk.blue('─'.repeat(totalWidth)));
 
       for (const point of schedule.points) {
-        const timeStr = point.time.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
-        const { color, emoji } = getSpecialTimeStyling(point.time, schedule.times);
+        const timeStr = timeFormatter.format(point.time);
+        const { color, emoji } = getSpecialTimeStyling(point.time.getTime(), specialEntries);
         let rowLine = color(`${timeStr} ${emoji || '  '}  `);
         schedule.curves.forEach((curve, index) => {
           const val = point.values.get(curve);
@@ -165,9 +180,9 @@ export function textSchedule(schedule: Schedule, options: TextScheduleOptions = 
 
       for (const point of schedule.points) {
         const val = point.values.get(schedule.curves[0]);
-        const timeStr = point.time.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+        const timeStr = timeFormatter.format(point.time);
         const valStr = val ? `${val.cct}K/${(val.intensity / 10).toFixed(0)}%`.padEnd(18) : '';
-        const { color, emoji } = getSpecialTimeStyling(point.time, schedule.times);
+        const { color, emoji } = getSpecialTimeStyling(point.time.getTime(), specialEntries);
         push(color(`${timeStr} ${emoji || '  '}    ${valStr}`));
       }
       push(chalk.blue(`${'─'.repeat(singleCurveWidth)}\n`));
