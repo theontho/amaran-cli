@@ -49,6 +49,54 @@ describe('CLI Smoke Test', () => {
     expect(proc.stdout).not.toContain('(dev)');
   });
 
+  runBuiltCliTest('handles --version and -v via fast path (including through a symlink)', () => {
+    const binPath = join(configDir, 'amaran-cli');
+    symlinkSync(cliPath, binPath, 'file');
+
+    for (const [execTarget, flag] of [
+      [cliPath, '--version'],
+      [cliPath, '-v'],
+      [binPath, '--version'],
+      [binPath, '-v'],
+    ] as const) {
+      const proc = spawnSync('node', [execTarget, flag], {
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { ...process.env, [CONFIG_DIR_ENV]: configDir, FORCE_COLOR: '0' },
+      });
+      expect(proc.status).toBe(0);
+      expect(proc.stdout.trim()).toMatch(/^\d+\.\d+\.\d+/);
+      expect(proc.stderr).toBe('');
+    }
+  });
+
+  runBuiltCliTest('runs lazy-dispatched config, weather, cct, and full completions cleanly', () => {
+    const run = (...args: string[]) =>
+      spawnSync('node', [cliPath, ...args], {
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { ...process.env, [CONFIG_DIR_ENV]: configDir, FORCE_COLOR: '0' },
+      });
+
+    const cfg = run('config', '--show');
+    expect(cfg.status).toBe(0);
+    expect(cfg.stdout).toContain('Current configuration:');
+
+    const weather = run('weather', '--help');
+    expect(weather.status).toBe(0);
+    expect(weather.stdout).toContain('Usage: amaran-cli weather');
+
+    const cct = run('cct', '--help');
+    expect(cct.status).toBe(0);
+    expect(cct.stdout).toContain('Usage: amaran-cli cct');
+
+    const bash = run('completions', 'bash');
+    expect(bash.status).toBe(0);
+    expect(bash.stdout).toContain('_amaran_cli_completions');
+    expect(bash.stdout).toContain('auto-cct');
+    expect(bash.stdout).toContain('weather');
+  });
+
   runBuiltCliTest('documents direct BLE dashboard, import, lux, effects, and retargetable presets', () => {
     const help = (...args: string[]) =>
       spawnSync('node', [cliPath, ...args, '--help'], {

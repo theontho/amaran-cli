@@ -2,9 +2,14 @@ import chalk from 'chalk';
 import type { Command } from 'commander';
 import { FanStatesSchema } from '../../ble/fan.js';
 import { FAN_MODES, type FanMode, type FanState, parseFanMode, validateFanRpm } from '../../ble/telink.js';
-import BleHttpController from '../../deviceControl/bleHttpControl.js';
 import type { CommandDeps, CommandOptions, Device, LightController } from '../../deviceControl/types.js';
-import { addStandardOptions, commandCallbackResult, getLightDevices, runDeviceAction } from '../cmdUtils.js';
+import {
+  addStandardOptions,
+  commandCallbackResult,
+  getLightDevices,
+  isBleHttpController,
+  runDeviceAction,
+} from '../cmdUtils.js';
 
 export function registerFan(program: Command, deps: CommandDeps) {
   const fan = program
@@ -69,7 +74,7 @@ async function fanAction(
   rpm?: number
 ) {
   const work = async (controller: LightController, device?: Device) => {
-    if (controller instanceof BleHttpController) {
+    if (isBleHttpController(controller)) {
       const result = FanStatesSchema.parse(
         await commandCallbackResult((callback) =>
           controller.fanStates(device ? [device.node_id as string] : 'all', desired, callback, rpm)

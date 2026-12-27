@@ -11,9 +11,12 @@ let health,
   capture,
   eventStream = null,
   sseConnected = false,
+  sseSuspendTimer = null,
   pollTimer = null,
+  pollIntervalCurrentMs = 0,
   authRequired = false,
   circadianSettingsDirty = false,
+  circadianDirty = false,
   statusLive = false,
   statusRefreshing = false,
   circadianRefreshing = false,
@@ -21,7 +24,10 @@ let health,
 const simulatedKelvin = {};
 const SLIDER_DEBOUNCE_MS = 140,
   SLIDER_MAX_WAIT_MS = 350,
-  OVERRIDE_NEVER = Number.MAX_SAFE_INTEGER;
+  OVERRIDE_NEVER = Number.MAX_SAFE_INTEGER,
+  SSE_SUSPEND_GRACE_MS = 5000,
+  SSE_RECONCILE_SECONDS = 60,
+  FLEET_ACTION_CONCURRENCY = 6;
 const sliderChannels = new Map(),
   lightRevision = {},
   cardNodes = new Map(),
@@ -44,7 +50,9 @@ function showAuthGate(visible, message = '') {
   const err = $('auth-error');
   if (err) err.textContent = message;
   if (visible) {
+    cancelSseSuspend();
     closeEventStream();
+    stopPolling();
     const logout = $('auth-logout');
     if (logout) logout.hidden = true;
   }
@@ -353,6 +361,64 @@ async function applyCircadianNow(key) {
   log('Apply circadian to ' + fixtureName(key), auto);
   if (!auto?.skipped && auto?.state)
     applyVerifiedLightState(key, auto.state, auto.strategy === 'hsi' ? target.kelvin : undefined);
+}
+async function mapBounded(items, limit, worker) {
+  const results = new Array(items.length);
+  let next = 0;
+  const count = Math.min(limit, items.length);
+  await Promise.all(
+    Array.from({ length: count }, async () => {
+      while (next < items.length) {
+        const index = next++;
+        results[index] = await worker(items[index], index);
+      }
+    })
+  );
+  return results;
+}
+async function applyCircadianBatch(keys) {
+  if (circadian?.settings?.enabled === false || !keys.length) return;
+  if (!health?.features?.automaticCctBatch) {
+    await mapBounded(keys, FLEET_ACTION_CONCURRENCY, (key) => applyCircadianNow(key));
+    return;
+  }
+  const groups = new Map(),
+    total = connectedOrder().length;
+  for (const key of keys) {
+    const light = lightByKey(key),
+      target = circadianTargetForLight(light);
+    if (!target) continue;
+    for (const channel of ['brightness', 'kelvin']) {
+      const ch = sliderChannels.get(key + ':' + channel);
+      if (ch) {
+        clearChannelTimer(ch);
+        ch.pending = null;
+      }
+    }
+    const id = target.kelvin + ':' + target.brightness;
+    if (!groups.has(id)) groups.set(id, { target, keys: [] });
+    groups.get(id).keys.push(key);
+  }
+  await mapBounded([...groups.values()], FLEET_ACTION_CONCURRENCY, async (group) => {
+    const auto = await api('/auto-cct', {
+      method: 'POST',
+      body: JSON.stringify({
+        targets: group.keys.length === total ? 'all' : group.keys,
+        kelvin: group.target.kelvin,
+        brightness: group.target.brightness,
+      }),
+    });
+    log('Apply circadian batch', auto);
+    const states = auto?.results || auto?.states;
+    if (states && typeof states === 'object') {
+      for (const key of group.keys) {
+        const entry = states[key];
+        const nextState = entry?.state ?? (entry?.intensity !== undefined ? entry : undefined);
+        if (nextState && !entry?.skipped)
+          applyVerifiedLightState(key, nextState, entry?.strategy === 'hsi' ? group.target.kelvin : undefined);
+      }
+    }
+  });
 }
 async function refreshOverrides() {
   if (!health?.lights?.length) return;
@@ -1739,7 +1805,7 @@ function mergePolledStatus(next, pollStartRevisions) {
   }
   return merged;
 }
-async function refreshStatus() {
+async function refreshStatus(withOverrides = true) {
   if (statusRefreshing) return;
   statusRefreshing = true;
   const pollStartRevisions = { ...lightRevision };
@@ -1748,7 +1814,7 @@ async function refreshStatus() {
     status = mergePolledStatus(next, pollStartRevisions);
     statusLive = status.connected;
     renderStatus();
-    void refreshOverrides();
+    if (withOverrides) void refreshOverrides();
   } catch (error) {
     if (!hasActiveSliders()) statusLive = false;
     log('Status refresh failed', { error: error.message });
@@ -2046,6 +2112,79 @@ async function refreshMetadata() {
     metadataRefreshing = false;
   }
 }
+function isPageHidden() {
+  return typeof document !== 'undefined' && document.hidden === true;
+}
+function isCircadianView() {
+  return typeof document !== 'undefined' && document.documentElement?.dataset?.view === 'circadian';
+}
+function baseRefreshSeconds() {
+  return Math.max(1, Number(settings?.refreshSeconds) || 10);
+}
+function desiredPollIntervalMs() {
+  const base = baseRefreshSeconds();
+  return (sseConnected ? Math.max(base, SSE_RECONCILE_SECONDS) : base) * 1000;
+}
+function stopPolling() {
+  if (pollTimer !== null) {
+    if (typeof clearInterval === 'function') clearInterval(pollTimer);
+    pollTimer = null;
+    pollIntervalCurrentMs = 0;
+  }
+}
+function cancelSseSuspend() {
+  if (sseSuspendTimer !== null) {
+    if (typeof clearTimeout === 'function') clearTimeout(sseSuspendTimer);
+    sseSuspendTimer = null;
+  }
+}
+function runPollTick() {
+  if (authRequired || isPageHidden()) return;
+  refreshMetadata().catch((error) => log('Metadata refresh failed', { error: error.message }));
+  if (sseConnected) {
+    if (isCircadianView()) void refreshCircadian();
+    else circadianDirty = true;
+    return;
+  }
+  if (!hasActiveSliders()) void refreshStatus();
+  if (!browserUi() || isCircadianView()) void refreshCircadian();
+  else circadianDirty = true;
+  void refreshOverrides();
+}
+function syncPolling(forceRestart = false) {
+  if (authRequired || isPageHidden() || !settings) {
+    stopPolling();
+    return;
+  }
+  const nextMs = desiredPollIntervalMs();
+  if (!forceRestart && pollTimer !== null && pollIntervalCurrentMs === nextMs) return;
+  stopPolling();
+  pollIntervalCurrentMs = nextMs;
+  pollTimer = setInterval(runPollTick, nextMs);
+}
+function handleVisibilityChange() {
+  if (isPageHidden()) {
+    stopPolling();
+    if (eventStream && sseSuspendTimer === null && typeof setTimeout === 'function') {
+      sseSuspendTimer = setTimeout(() => {
+        sseSuspendTimer = null;
+        if (isPageHidden()) closeEventStream();
+      }, SSE_SUSPEND_GRACE_MS);
+    }
+    return;
+  }
+  cancelSseSuspend();
+  if (authRequired || !settings) return;
+  if (!eventStream) connectEventStream();
+  syncPolling(true);
+  refreshMetadata().catch((error) => log('Metadata refresh failed', { error: error.message }));
+  if (!hasActiveSliders()) void refreshStatus(false);
+  void refreshOverrides();
+  if (isCircadianView() || circadianDirty) {
+    circadianDirty = false;
+    void refreshCircadian();
+  }
+}
 function closeEventStream() {
   if (eventStream) {
     try {
@@ -2056,13 +2195,16 @@ function closeEventStream() {
   sseConnected = false;
 }
 function connectEventStream() {
-  if (typeof EventSource === 'undefined' || !browserUi() || authRequired) return;
+  if (typeof EventSource === 'undefined' || !browserUi() || authRequired || isPageHidden()) return;
+  cancelSseSuspend();
   closeEventStream();
   try {
     const stream = new EventSource('/events');
     eventStream = stream;
     stream.onopen = () => {
+      if (eventStream !== stream) return;
       sseConnected = true;
+      syncPolling();
     };
     stream.addEventListener('status', (event) => {
       try {
@@ -2077,8 +2219,10 @@ function connectEventStream() {
     stream.addEventListener('changed', (event) => {
       try {
         const payload = JSON.parse(event.data);
-        if (payload.topic === 'circadian') void refreshCircadian();
-        else if (payload.topic === 'overrides') void refreshOverrides();
+        if (payload.topic === 'circadian') {
+          if (!browserUi() || isCircadianView()) void refreshCircadian();
+          else circadianDirty = true;
+        } else if (payload.topic === 'overrides') void refreshOverrides();
         else if (payload.topic === 'metadata') void refreshMetadata();
         else if (!hasActiveSliders()) void refreshStatus();
       } catch {
@@ -2086,11 +2230,16 @@ function connectEventStream() {
       }
     });
     stream.onerror = () => {
+      if (eventStream !== stream) return;
       sseConnected = false;
+      syncPolling();
     };
   } catch {
     sseConnected = false;
   }
+}
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  document.addEventListener('visibilitychange', handleVisibilityChange);
 }
 async function checkAuthStatus() {
   if (!browserUi()) return true;
@@ -2143,15 +2292,8 @@ async function boot() {
   renderConnection();
   void Promise.allSettled([refreshStatus(), refreshCircadian()]);
   void refreshOverrides();
-  connectEventStream();
-  if (pollTimer) clearInterval(pollTimer);
-  pollTimer = setInterval(() => {
-    if (authRequired) return;
-    refreshMetadata().catch((error) => log('Metadata refresh failed', { error: error.message }));
-    if (!sseConnected && !hasActiveSliders()) refreshStatus();
-    refreshCircadian();
-    void refreshOverrides();
-  }, settings.refreshSeconds * 1000);
+  if (!isPageHidden()) connectEventStream();
+  syncPolling(true);
 }
 $('brightness').oninput = () => {
   $('brightness-value').textContent = $('brightness').value + '%';
@@ -2289,7 +2431,7 @@ $('hold').onclick = () =>
 $('resume').onclick = () =>
   act('Resume automation', async () => {
     const result = await override(0);
-    for (const key of targetKeys()) await applyCircadianNow(key);
+    await applyCircadianBatch(targetKeys());
     return result;
   });
 $('override-status').onclick = () => act('Override status', () => override());
@@ -2315,24 +2457,38 @@ $('advanced-broadcast').onclick = () =>
     })
   );
 $('automatic-cct').onclick = () =>
-  act('Automatic CCT', () =>
-    Promise.all(
-      targetKeys().map((key) => {
-        const light = health.lights.find((item) => item.key === key);
-        return api('/lights/' + encodeURIComponent(key) + '/auto-cct', {
-          method: 'POST',
-          body: JSON.stringify({
-            kelvin: +$('kelvin').value,
-            brightness: +$('automatic-brightness').value,
-            ...(light?.capabilities?.gm_support ? { gm: +$('gm').value } : {}),
-          }),
-        });
-      })
-    )
-  );
+  act('Automatic CCT', () => {
+    const keys = targetKeys();
+    if (!keys.length) return [];
+    const kelvin = +$('kelvin').value,
+      brightness = +$('automatic-brightness').value;
+    if (health?.features?.automaticCctBatch) {
+      const anyGm = keys.some((key) => lightByKey(key)?.capabilities?.gm_support);
+      return api('/auto-cct', {
+        method: 'POST',
+        body: JSON.stringify({
+          targets: selected() === 'all' ? 'all' : keys,
+          kelvin,
+          brightness,
+          ...(anyGm ? { gm: +$('gm').value } : {}),
+        }),
+      });
+    }
+    return mapBounded(keys, FLEET_ACTION_CONCURRENCY, (key) => {
+      const light = lightByKey(key);
+      return api('/lights/' + encodeURIComponent(key) + '/auto-cct', {
+        method: 'POST',
+        body: JSON.stringify({
+          kelvin,
+          brightness,
+          ...(light?.capabilities?.gm_support ? { gm: +$('gm').value } : {}),
+        }),
+      });
+    });
+  });
 $('product-info').onclick = () =>
   act('Product information', () =>
-    Promise.all(targetKeys().map((key) => api('/lights/' + encodeURIComponent(key) + '/info')))
+    mapBounded(targetKeys(), FLEET_ACTION_CONCURRENCY, (key) => api('/lights/' + encodeURIComponent(key) + '/info'))
   );
 const withMetadata = async (operation) => {
   const result = await operation();
@@ -2542,6 +2698,7 @@ $('save-settings').onclick = () =>
     $('title').textContent = settings.title;
     applyFont(settings.font);
     rebuildTargets();
+    syncPolling();
     return settings;
   });
 $('refresh').onclick = refreshStatus;
@@ -2666,8 +2823,14 @@ function initUi() {
       localStorage.setItem('amaran-tab', name);
     } catch {}
     if (location.hash !== '#' + name) history.replaceState(null, '', '#' + name);
-    if (name === 'circadian' && !circadianTable && !circadianTableLoading && !authRequired) {
-      void refreshCircadianTable();
+    if (name === 'circadian' && !authRequired) {
+      if (settings && !circadianRefreshing) {
+        circadianDirty = false;
+        void refreshCircadian();
+      }
+      if (!circadianTable && !circadianTableLoading) {
+        void refreshCircadianTable();
+      }
     }
   };
   for (const tab of tabs) {
