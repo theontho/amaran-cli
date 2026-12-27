@@ -2,10 +2,8 @@ pre-commit:
   commands:
     biome-fix:
       glob: '*.{js,mjs,cjs,ts,mts,cts,json,css}'
-      run: npm run check:fix && git add {staged_files}
-    biome-check:
-      glob: '*.{js,mjs,cjs,ts,mts,cts,json,css}'
-      run: npm run check
+      run: npx biome check --write --no-errors-on-unmatched {staged_files}
+      stage_fixed: true
     deprecations:
       glob: '*.{ts,mts,cts}'
       run: npm run lint:deprecations
@@ -19,7 +17,7 @@ pre-commit:
 pre-push:
   commands:
     verify:
-      glob: '*'
+      glob: '{src/**,dashboard/**,scripts/**,package.json,package-lock.json,tsconfig.json,vitest.config.ts,biome.json,eslint.config.mjs}'
       run: npm run verify
     dashboard-sync:
       glob: '{dashboard/**,rust/crates/amaran-ble/dashboard/**}'
