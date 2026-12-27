@@ -737,3 +737,22 @@ fn toggle_all_routes_through_batch_when_supported() {
         )]
     );
 }
+
+#[tokio::test]
+async fn ble_http_plain_http_skips_system_tls_roots_and_https_stays_intact() {
+    use amaran_cli::ble_http::BleHttp;
+
+    let daemon = basic_daemon(json!({ "state": true }));
+    let http_client = BleHttp::connect(Some(&daemon.url), None).await.unwrap();
+    assert_eq!(http_client.devices().len(), 2);
+
+    // Plain-HTTP client works repeatedly for health reads.
+    let health = http_client.get_health().await.unwrap().unwrap();
+    assert_eq!(health["data"]["ok"], true);
+
+    // HTTPS URLs (mixed/lower case) still construct a full platform-verifier TLS client cleanly.
+    let https_lower = BleHttp::new("https://127.0.0.1:2708", None);
+    let https_upper = BleHttp::new("HTTPS://127.0.0.1:2708/", None);
+    assert!(https_lower.devices().is_empty());
+    assert!(https_upper.devices().is_empty());
+}

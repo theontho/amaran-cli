@@ -220,6 +220,11 @@ export class VerifiedController {
   private defaultManualOverrideMinutes: number | null = DEFAULT_MANUAL_OVERRIDE_MINUTES;
   private readonly automaticOff = new Set<string>();
   private readonly disconnected = new Set<string>();
+  private _healthGeneration = 1;
+
+  get healthGeneration(): number {
+    return this._healthGeneration;
+  }
 
   constructor(
     readonly config: MeshConfig,
@@ -239,12 +244,14 @@ export class VerifiedController {
       const candidate = desktopDeviceKeys(database, this.config);
       const previous = this.config.lights;
       this.config.lights = candidate.lights;
+      this._healthGeneration++;
       try {
         const configuration = this.link.configuration.bind(this.link);
         for (const light of candidate.lights) await readComposition({ configuration }, light.address);
         persist(this.config);
       } catch (error) {
         this.config.lights = previous;
+        this._healthGeneration++;
         throw error;
       }
       return candidate.lights.length;
@@ -290,6 +297,7 @@ export class VerifiedController {
     if (disconnected) this.disconnected.add(key);
     else this.disconnected.delete(key);
     this.history?.setDisconnected?.(key, disconnected);
+    this._healthGeneration++;
   }
   connectedLightKeys(): string[] {
     return this.config.lights.filter((light) => !this.isDisconnected(light.key)).map((light) => light.key);

@@ -96,17 +96,24 @@ pub struct BleHttp {
 
 impl BleHttp {
     pub fn new(base_url: &str, api_key: Option<String>) -> Self {
+        let base_url = trim_trailing_slashes(base_url).to_string();
+        let is_https = base_url
+            .trim_start()
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"));
         // The daemon is plain HTTP on loopback; TLS only matters if bleUrl points at https.
         // ring keeps the binary small and builds without a C toolchain (aws-lc-rs needs one).
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         // Node's fetch ignores proxy environment variables; so does this client.
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        // Skip system TLS root loading when the base URL is plain HTTP.
+        let mut builder = reqwest::Client::builder().no_proxy();
+        if !is_https {
+            builder = builder.tls_certs_only([]);
+        }
+        let client = builder.build().unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            base_url: trim_trailing_slashes(base_url).to_string(),
+            base_url,
             api_key,
             client,
             devices: Vec::new(),

@@ -7,7 +7,9 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use axum::body::Bytes;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
@@ -41,6 +43,13 @@ impl Collection {
             "presets" => Some(Self::Presets),
             "quickshots" => Some(Self::Quickshots),
             _ => None,
+        }
+    }
+    fn index(self) -> usize {
+        match self {
+            Self::Scenes => 0,
+            Self::Presets => 1,
+            Self::Quickshots => 2,
         }
     }
 }
@@ -385,10 +394,42 @@ pub struct RuntimeUpdate {
     pub disconnected: IndexMap<String, bool>,
 }
 
+#[derive(Serialize)]
+struct OkEnvelope<'a, T: Serialize + ?Sized> {
+    ok: bool,
+    result: &'a T,
+}
+
+#[derive(Debug)]
+struct LibraryState {
+    data: Data,
+    generation: u64,
+    collection_json: [Option<(u64, Bytes)>; 3],
+    groups_json: Option<(u64, Bytes)>,
+}
+
+impl LibraryState {
+    fn new(data: Data) -> Self {
+        Self {
+            data,
+            generation: 1,
+            collection_json: [None, None, None],
+            groups_json: None,
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.collection_json = [None, None, None];
+        self.groups_json = None;
+    }
+}
+
 /// The local library. All methods are synchronous and persist before returning.
 #[derive(Debug)]
 pub struct LocalLibrary {
-    data: Mutex<Data>,
+    state: Mutex<LibraryState>,
+    health_generation: AtomicU64,
     filename: Option<PathBuf>,
 }
 
@@ -402,7 +443,8 @@ impl LocalLibrary {
     /// A library that is never written to disk.
     pub fn in_memory() -> Self {
         Self {
-            data: Mutex::new(Data::default()),
+            state: Mutex::new(LibraryState::new(Data::default())),
+            health_generation: AtomicU64::new(1),
             filename: None,
         }
     }
@@ -418,32 +460,62 @@ impl LocalLibrary {
             Data::default()
         };
         Ok(Self {
-            data: Mutex::new(data),
+            state: Mutex::new(LibraryState::new(data)),
+            health_generation: AtomicU64::new(1),
             filename: Some(filename),
         })
     }
 
-    fn commit(&self, current: &mut Data, next: Data) -> Result<()> {
+    /// Monotonic counter incremented when groups, collections, or disconnected flags change.
+    pub fn health_generation(&self) -> u64 {
+        self.health_generation.load(Ordering::Acquire)
+    }
+
+    fn commit(&self, state: &mut LibraryState, next: Data) -> Result<()> {
         next.validate()?;
         if let Some(filename) = &self.filename {
             atomic_json(filename, &next)?;
         }
-        *current = next;
+        state.data = next;
+        state.invalidate();
+        self.health_generation.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
     fn update<T>(&self, change: impl FnOnce(&mut Data) -> Result<T>) -> Result<T> {
-        let mut data = self.data.lock().unwrap();
-        let mut next = data.clone();
+        let mut state = self.state.lock().unwrap();
+        let mut next = state.data.clone();
         let result = change(&mut next)?;
-        if next != *data {
-            self.commit(&mut data, next)?;
+        if next != state.data {
+            self.commit(&mut state, next)?;
         }
         Ok(result)
     }
 
     pub fn list(&self, collection: Collection) -> Vec<LibraryEntry> {
-        self.data.lock().unwrap().collection(collection).clone()
+        self.state
+            .lock()
+            .unwrap()
+            .data
+            .collection(collection)
+            .clone()
+    }
+
+    /// Pre-serialized immutable `{"ok":true,"result":[...]}` payload for `GET /library/<collection>`.
+    pub fn list_ok_json(&self, collection: Collection) -> Result<Bytes> {
+        let mut state = self.state.lock().unwrap();
+        let idx = collection.index();
+        if let Some((generation, ref bytes)) = state.collection_json[idx]
+            && generation == state.generation
+        {
+            return Ok(bytes.clone());
+        }
+        let bytes = Bytes::from(serde_json::to_vec(&OkEnvelope {
+            ok: true,
+            result: state.data.collection(collection).as_slice(),
+        })?);
+        state.collection_json[idx] = Some((state.generation, bytes.clone()));
+        Ok(bytes)
     }
 
     fn find_in(data: &Data, collection: Collection, key: &str) -> Result<LibraryEntry> {
@@ -456,7 +528,7 @@ impl LocalLibrary {
     }
 
     pub fn find(&self, collection: Collection, key: &str) -> Result<LibraryEntry> {
-        Self::find_in(&self.data.lock().unwrap(), collection, key)
+        Self::find_in(&self.state.lock().unwrap().data, collection, key)
     }
 
     pub fn save(
@@ -509,7 +581,23 @@ impl LocalLibrary {
     }
 
     pub fn groups(&self) -> Vec<LightingGroup> {
-        self.data.lock().unwrap().groups.clone()
+        self.state.lock().unwrap().data.groups.clone()
+    }
+
+    /// Pre-serialized immutable `{"ok":true,"result":[...]}` payload for `GET /groups`.
+    pub fn groups_ok_json(&self) -> Result<Bytes> {
+        let mut state = self.state.lock().unwrap();
+        if let Some((generation, ref bytes)) = state.groups_json
+            && generation == state.generation
+        {
+            return Ok(bytes.clone());
+        }
+        let bytes = Bytes::from(serde_json::to_vec(&OkEnvelope {
+            ok: true,
+            result: state.data.groups.as_slice(),
+        })?);
+        state.groups_json = Some((state.generation, bytes.clone()));
+        Ok(bytes)
     }
 
     fn group_in(data: &Data, key: &str) -> Result<LightingGroup> {
@@ -522,7 +610,7 @@ impl LocalLibrary {
     }
 
     pub fn group(&self, key: &str) -> Result<LightingGroup> {
-        Self::group_in(&self.data.lock().unwrap(), key)
+        Self::group_in(&self.state.lock().unwrap().data, key)
     }
 
     pub fn create_group(&self, name: &str) -> Result<LightingGroup> {
@@ -637,8 +725,8 @@ impl LocalLibrary {
         apply: bool,
         replace: bool,
     ) -> Result<ImportChanges> {
-        let mut data = self.data.lock().unwrap();
-        let mut next = data.clone();
+        let mut state = self.state.lock().unwrap();
+        let mut next = state.data.clone();
         let mut counts = ImportCounts::default();
         for incoming in &plan.groups {
             if next
@@ -687,7 +775,7 @@ impl LocalLibrary {
         }
         next.validate()?;
         if apply {
-            self.commit(&mut data, next)?;
+            self.commit(&mut state, next)?;
         }
         Ok(ImportChanges {
             applied: apply,
@@ -698,7 +786,7 @@ impl LocalLibrary {
     }
 
     pub fn get_steady(&self, key: &str) -> Option<FixtureState> {
-        self.data.lock().unwrap().steady.get(key).cloned()
+        self.state.lock().unwrap().data.steady.get(key).cloned()
     }
 
     /// Applies batched runtime mutations (`steady`, `overrides`, `automatic_off`,
@@ -707,7 +795,8 @@ impl LocalLibrary {
         for state in patch.steady.values() {
             validate_saved_state(state)?;
         }
-        let mut data = self.data.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        let data = &mut state.data;
         let steady_changed = patch.steady.iter().any(|(key, state)| {
             data.steady
                 .get(key)
@@ -794,6 +883,9 @@ impl LocalLibrary {
             }
             return Err(error.into());
         }
+        if disconnected_changed {
+            self.health_generation.fetch_add(1, Ordering::AcqRel);
+        }
         Ok(())
     }
 
@@ -811,7 +903,7 @@ impl LocalLibrary {
     }
 
     pub fn get_override(&self, key: &str) -> Option<i64> {
-        self.data.lock().unwrap().overrides.get(key).copied()
+        self.state.lock().unwrap().data.overrides.get(key).copied()
     }
 
     pub fn set_override(&self, key: &str, until: i64) -> Result<()> {
@@ -828,7 +920,7 @@ impl LocalLibrary {
     }
 
     pub fn get_automatic_off(&self, key: &str) -> bool {
-        self.data.lock().unwrap().automatic_off.get(key) == Some(&true)
+        self.state.lock().unwrap().data.automatic_off.get(key) == Some(&true)
     }
 
     pub fn set_automatic_off(&self, key: &str, off: bool) -> Result<()> {
@@ -838,7 +930,7 @@ impl LocalLibrary {
     }
 
     pub fn is_disconnected(&self, key: &str) -> bool {
-        self.data.lock().unwrap().disconnected.get(key) == Some(&true)
+        self.state.lock().unwrap().data.disconnected.get(key) == Some(&true)
     }
 
     pub fn set_disconnected(&self, key: &str, disconnected: bool) -> Result<()> {
@@ -848,9 +940,10 @@ impl LocalLibrary {
     }
 
     pub fn disconnected_keys(&self) -> Vec<String> {
-        self.data
+        self.state
             .lock()
             .unwrap()
+            .data
             .disconnected
             .iter()
             .filter(|&(_, &disconnected)| disconnected)

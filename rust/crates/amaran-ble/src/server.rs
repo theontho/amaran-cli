@@ -14,31 +14,33 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::Response;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use indexmap::IndexMap;
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::{Notify, broadcast, watch};
 
-use amaran_mesh::capabilities::{capabilities, validate_action};
+use amaran_mesh::capabilities::{Capabilities, capabilities, validate_action};
 use amaran_mesh::programs::Targets;
 use amaran_mesh::telink::{parse_fan_mode_value, validate_fan_rpm};
-use amaran_mesh::{FanMode, FixtureState};
+use amaran_mesh::{FanMode, FixtureState, LightModel};
 
+use crate::availability::ConnectionStatus;
 use crate::circadian::CircadianService;
 use crate::clock::{Signal, deadline, iso_now};
 use crate::controller::{Args, MAX_OVERRIDE_MINUTES, NO_EXPIRY, NativeAction, VerifiedController};
 use crate::dashboard::{
-    DashboardStatus, DashboardStore, JsNumber, LuxSettings, estimate_lux, read_dashboard_asset,
-    read_dashboard_binary_asset, simulated_cct_for_state,
+    DashboardStatus, DashboardStore, JsNumber, LuxCalibration, LuxSettings, estimate_lux,
+    read_dashboard_asset, read_dashboard_binary_asset, simulated_cct_for_state,
 };
 use crate::desktop_library::plan_desktop_import;
 use crate::error::{BleError, Result};
-use crate::library::{Collection, LocalLibrary, NativeStatus};
+use crate::library::{Collection, LightingGroup, LocalLibrary, NativeStatus};
 use crate::programs::{Programs, TargetResolver};
 
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
@@ -85,28 +87,105 @@ const SSE_KEEPALIVE_SECS: u64 = 25;
 
 #[derive(Debug, Clone)]
 struct SseEvent {
-    event: &'static str,
-    data: String,
+    frame: Bytes,
 }
 
 impl SseEvent {
-    fn status(status: &DashboardStatus) -> Option<Self> {
-        serde_json::to_string(status).ok().map(|data| Self {
-            event: "status",
-            data,
-        })
+    fn from_frame(frame: Bytes) -> Self {
+        Self { frame }
     }
 
     fn changed(topic: &'static str) -> Self {
         Self {
-            event: "changed",
-            data: json!({ "topic": topic }).to_string(),
+            frame: Bytes::from(format!(
+                "event: changed\ndata: {{\"topic\":\"{topic}\"}}\n\n"
+            )),
         }
     }
 
-    fn frame(&self) -> String {
-        format!("event: {}\ndata: {}\n\n", self.event, self.data)
+    fn frame(&self) -> Bytes {
+        self.frame.clone()
     }
+}
+
+#[derive(PartialEq, Eq)]
+struct HealthCacheKey {
+    connected: bool,
+    connection: Option<ConnectionStatus>,
+    supports_configuration: bool,
+    circadian_present: bool,
+    circadian_settings: bool,
+    circadian_tick: bool,
+    controller_generation: u64,
+    library_generation: u64,
+}
+
+struct CachedHealth {
+    key: HealthCacheKey,
+    bytes: Bytes,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HealthFeatures {
+    state: bool,
+    verified_commands: bool,
+    toggle: bool,
+    gm: bool,
+    fan: bool,
+    fan_targets: bool,
+    fan_manual_rpm: bool,
+    automatic_cct: bool,
+    product_info: bool,
+    transitions: bool,
+    effect_trigger: bool,
+    mesh_config: bool,
+    desktop_import: bool,
+    programs: bool,
+    effects: bool,
+    color: bool,
+    relative: bool,
+    batch: bool,
+    library: bool,
+    fade: bool,
+    dashboard: bool,
+    dashboard_status: bool,
+    events: bool,
+    circadian_dashboard: bool,
+    circadian_table: bool,
+    circadian_settings: bool,
+    circadian_tick: bool,
+    device_disconnect: bool,
+    effect_animation_speed: bool,
+    saved_target_selection: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HealthLight<'a> {
+    key: &'a str,
+    name: &'a str,
+    mac: &'a str,
+    address: u16,
+    model: LightModel,
+    disconnected: bool,
+    capabilities: Capabilities,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lux_calibration: Option<&'a LuxCalibration>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HealthPayload<'a> {
+    ok: bool,
+    daemon: bool,
+    protocol_version: u8,
+    connected: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connection: Option<ConnectionStatus>,
+    features: HealthFeatures,
+    lights: Vec<HealthLight<'a>>,
+    groups: Vec<LightingGroup>,
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -165,6 +244,7 @@ struct AppState {
     options: ServerOptions,
     status_refresh: Mutex<Option<SharedStatus>>,
     live_refresh: Arc<Mutex<LiveRefreshState>>,
+    health_cache: Mutex<Option<CachedHealth>>,
     monitoring: AtomicBool,
     monitor_stop: Notify,
     ready_notify: Notify,
@@ -275,6 +355,7 @@ impl BleServer {
                 options,
                 status_refresh: Mutex::new(None),
                 live_refresh,
+                health_cache: Mutex::new(None),
                 monitoring: AtomicBool::new(false),
                 monitor_stop: Notify::new(),
                 ready_notify: Notify::new(),
@@ -331,6 +412,7 @@ impl BleServer {
         self.state.monitoring.store(false, Ordering::SeqCst);
         self.state.monitor_stop.notify_waiters();
         let _ = self.state.events_stop.send(true);
+        self.state.ready_notify.notify_waiters();
     }
 
     pub async fn stop_programs(&self) {
@@ -409,21 +491,22 @@ async fn refresh_once(state: &AppState) -> Result<DashboardStatus> {
             live.last_live_at = Some(observed_at);
         }
     }
-    if let Some(event) = SseEvent::status(&saved) {
-        state.broadcast(event);
+    if let Some(frame) = state.dashboard.status_sse_frame() {
+        state.broadcast(SseEvent::from_frame(frame));
     }
     state.ready_notify.notify_waiters();
     Ok(saved)
 }
 
 async fn wait_for_ready(state: &AppState, wait_ms: u64) {
-    if wait_ms == 0 || state.controller.link().ready() {
+    if wait_ms == 0 || state.controller.link().ready() || *state.events_stop.borrow() {
         return;
     }
     let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
     let mut rx = state.controller.link().subscribe_ready();
+    let mut stop = state.events_stop.subscribe();
     loop {
-        if state.controller.link().ready() {
+        if state.controller.link().ready() || *stop.borrow() {
             return;
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -433,6 +516,12 @@ async fn wait_for_ready(state: &AppState, wait_ms: u64) {
         match rx.as_mut() {
             Some(watch_rx) => {
                 tokio::select! {
+                    biased;
+                    changed = stop.changed() => {
+                        if changed.is_err() || *stop.borrow() {
+                            return;
+                        }
+                    }
                     changed = watch_rx.changed() => {
                         if changed.is_err() {
                             rx = None;
@@ -445,6 +534,12 @@ async fn wait_for_ready(state: &AppState, wait_ms: u64) {
             None => {
                 let step = remaining.min(Duration::from_millis(25));
                 tokio::select! {
+                    biased;
+                    changed = stop.changed() => {
+                        if changed.is_err() || *stop.borrow() {
+                            return;
+                        }
+                    }
                     () = state.ready_notify.notified() => {}
                     () = tokio::time::sleep(step) => {}
                 }
@@ -475,22 +570,72 @@ fn respond_bytes(status: StatusCode, content_type: &str, body: Vec<u8>, cache: &
     response
 }
 
+fn respond_json_bytes(status: StatusCode, body: Bytes) -> Response {
+    let mut response = Response::new(Body::from(body));
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CSP),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    response
+}
+
 fn reply(status: StatusCode, value: Value) -> Response {
-    respond(status, "application/json", value.to_string(), "no-store")
+    let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+    respond_json_bytes(status, Bytes::from(body))
 }
 
-fn ok(result: impl serde::Serialize) -> Result<Response> {
-    Ok(reply(
-        StatusCode::OK,
-        json!({ "ok": true, "result": serde_json::to_value(result)? }),
-    ))
+#[derive(Serialize)]
+struct OkEnvelope<'a, T: Serialize + ?Sized> {
+    ok: bool,
+    result: &'a T,
 }
 
-fn verified(result: impl serde::Serialize) -> Result<Response> {
-    Ok(reply(
-        StatusCode::OK,
-        json!({ "ok": true, "verified": true, "result": serde_json::to_value(result)? }),
-    ))
+#[derive(Serialize)]
+struct VerifiedEnvelope<'a, T: Serialize + ?Sized> {
+    ok: bool,
+    verified: bool,
+    result: &'a T,
+}
+
+fn ok_status(status: StatusCode, result: impl Serialize) -> Result<Response> {
+    let body = serde_json::to_vec(&OkEnvelope {
+        ok: true,
+        result: &result,
+    })?;
+    Ok(respond_json_bytes(status, Bytes::from(body)))
+}
+
+fn ok(result: impl Serialize) -> Result<Response> {
+    ok_status(StatusCode::OK, result)
+}
+
+fn verified_flag(verified: bool, result: impl Serialize) -> Result<Response> {
+    let body = serde_json::to_vec(&VerifiedEnvelope {
+        ok: true,
+        verified,
+        result: &result,
+    })?;
+    Ok(respond_json_bytes(StatusCode::OK, Bytes::from(body)))
+}
+
+fn verified(result: impl Serialize) -> Result<Response> {
+    verified_flag(true, result)
 }
 
 fn decode_component(value: &str) -> Result<String> {
@@ -723,79 +868,97 @@ impl AppState {
         Ok(())
     }
 
-    fn health(&self) -> Value {
-        let config = self.controller.config();
+    fn health_cache_key(&self) -> HealthCacheKey {
         let link = self.controller.link();
         let circadian = self.options.circadian.as_ref();
-        let mut health = json!({
-            "ok": true,
-            "daemon": true,
-            "protocolVersion": 2,
-            "connected": link.ready(),
-        });
-        if let Some(status) = link.connection_status() {
-            health["connection"] = serde_json::to_value(status).unwrap_or(Value::Null);
+        HealthCacheKey {
+            connected: link.ready(),
+            connection: link.connection_status(),
+            supports_configuration: link.supports_configuration(),
+            circadian_present: circadian.is_some(),
+            circadian_settings: circadian.is_some_and(|c| c.supports_settings()),
+            circadian_tick: circadian.is_some_and(|c| c.supports_tick()),
+            controller_generation: self.controller.health_generation(),
+            library_generation: self.library.health_generation(),
         }
-        health["features"] = json!({
-            "state": true,
-            "verifiedCommands": true,
-            "toggle": true,
-            "gm": true,
-            "fan": true,
-            "fanTargets": true,
-            "fanManualRpm": true,
-            "automaticCct": true,
-            "productInfo": true,
-            "transitions": true,
-            "effectTrigger": true,
-            "meshConfig": link.supports_configuration(),
-            "desktopImport": true,
-            "programs": true,
-            "effects": true,
-            "color": true,
-            "relative": true,
-            "batch": true,
-            "library": true,
-            "fade": true,
-            "dashboard": true,
-            "dashboardStatus": true,
-            "events": true,
-            "circadianDashboard": circadian.is_some(),
-            "circadianTable": circadian.is_some(),
-            "circadianSettings": circadian.is_some_and(|c| c.supports_settings()),
-            "circadianTick": circadian.is_some_and(|c| c.supports_tick()),
-            "deviceDisconnect": true,
-            "effectAnimationSpeed": true,
-            "savedTargetSelection": true,
-        });
-        health["lights"] = Value::Array(
-            config
-                .lights
-                .iter()
-                .map(|light| {
-                    let mut entry = json!({
-                        "key": light.key,
-                        "name": light.name,
-                        "mac": light.mac,
-                        "address": light.address,
-                        "model": light.model,
-                        "disconnected": self.controller.is_disconnected(&light.key),
-                        "capabilities": capabilities(light),
-                    });
-                    if let Some(calibration) = self
-                        .options
-                        .lux
-                        .for_fixture(&light.key, light.model.as_str())
-                    {
-                        entry["luxCalibration"] =
-                            serde_json::to_value(calibration).unwrap_or(Value::Null);
-                    }
-                    entry
-                })
-                .collect(),
-        );
-        health["groups"] = serde_json::to_value(self.library.groups()).unwrap_or(Value::Null);
-        health
+    }
+
+    fn health_json(&self) -> Result<Bytes> {
+        let key = self.health_cache_key();
+        if let Some(cached) = self.health_cache.lock().unwrap().as_ref()
+            && cached.key == key
+        {
+            return Ok(cached.bytes.clone());
+        }
+        let config = self.controller.config();
+        let groups = self.library.groups();
+        let lights: Vec<HealthLight<'_>> = config
+            .lights
+            .iter()
+            .map(|light| HealthLight {
+                key: &light.key,
+                name: &light.name,
+                mac: &light.mac,
+                address: light.address,
+                model: light.model,
+                disconnected: self.controller.is_disconnected(&light.key),
+                capabilities: capabilities(light),
+                lux_calibration: self
+                    .options
+                    .lux
+                    .for_fixture(&light.key, light.model.as_str()),
+            })
+            .collect();
+        let payload = HealthPayload {
+            ok: true,
+            daemon: true,
+            protocol_version: 2,
+            connected: key.connected,
+            connection: key.connection.clone(),
+            features: HealthFeatures {
+                state: true,
+                verified_commands: true,
+                toggle: true,
+                gm: true,
+                fan: true,
+                fan_targets: true,
+                fan_manual_rpm: true,
+                automatic_cct: true,
+                product_info: true,
+                transitions: true,
+                effect_trigger: true,
+                mesh_config: key.supports_configuration,
+                desktop_import: true,
+                programs: true,
+                effects: true,
+                color: true,
+                relative: true,
+                batch: true,
+                library: true,
+                fade: true,
+                dashboard: true,
+                dashboard_status: true,
+                events: true,
+                circadian_dashboard: key.circadian_present,
+                circadian_table: key.circadian_present,
+                circadian_settings: key.circadian_settings,
+                circadian_tick: key.circadian_tick,
+                device_disconnect: true,
+                effect_animation_speed: true,
+                saved_target_selection: true,
+            },
+            lights,
+            groups,
+        };
+        let bytes = Bytes::from(serde_json::to_vec(&payload)?);
+        let after_key = self.health_cache_key();
+        if after_key == key {
+            *self.health_cache.lock().unwrap() = Some(CachedHealth {
+                key,
+                bytes: bytes.clone(),
+            });
+        }
+        Ok(bytes)
     }
 }
 
@@ -854,17 +1017,16 @@ fn sse_response(state: &Arc<AppState>) -> Response {
     let stop = state.events_stop.subscribe();
     let initial = state
         .dashboard
-        .status()
-        .and_then(|s| SseEvent::status(&s))
-        .map_or_else(|| ": connected\n\n".to_owned(), |e| e.frame());
+        .status_sse_frame()
+        .unwrap_or_else(|| Bytes::from_static(b": connected\n\n"));
     let stream = futures::stream::unfold(
         (Some(initial), rx, stop),
         |(mut initial, mut rx, mut stop)| async move {
-            if let Some(chunk) = initial.take() {
-                return Some((Ok::<String, Infallible>(chunk), (None, rx, stop)));
-            }
             if *stop.borrow() {
                 return None;
+            }
+            if let Some(chunk) = initial.take() {
+                return Some((Ok::<Bytes, Infallible>(chunk), (None, rx, stop)));
             }
             loop {
                 tokio::select! {
@@ -884,7 +1046,7 @@ fn sse_response(state: &Arc<AppState>) -> Response {
                         }
                     }
                     () = tokio::time::sleep(Duration::from_secs(SSE_KEEPALIVE_SECS)) => {
-                        return Some((Ok(": keepalive\n\n".to_owned()), (None, rx, stop)));
+                        return Some((Ok(Bytes::from_static(b": keepalive\n\n")), (None, rx, stop)));
                     }
                 }
             }
@@ -1133,7 +1295,10 @@ async fn dispatch(
     let controller = &state.controller;
     if route == "/dashboard/settings" {
         if get {
-            return ok(state.dashboard.settings());
+            return Ok(respond_json_bytes(
+                StatusCode::OK,
+                state.dashboard.settings_ok_json()?,
+            ));
         }
         if post {
             let value = body.object(4096).await?;
@@ -1145,9 +1310,9 @@ async fn dispatch(
     if route == "/dashboard/status-cache" && get {
         let cached = state
             .dashboard
-            .status()
+            .status_ok_json()?
             .ok_or_else(|| BleError::msg("No dashboard status has been observed yet"))?;
-        return ok(cached);
+        return Ok(respond_json_bytes(StatusCode::OK, cached));
     }
     if route_path == "/dashboard/circadian/table" && get {
         let circadian = state
@@ -1214,7 +1379,7 @@ async fn dispatch(
                 wait_for_ready(state, wait_ms).await;
             }
         }
-        return Ok(reply(StatusCode::OK, state.health()));
+        return Ok(respond_json_bytes(StatusCode::OK, state.health_json()?));
     }
     if route == "/effects" && get {
         let mut effects = Vec::new();
@@ -1234,10 +1399,7 @@ async fn dispatch(
         if post {
             let value = body.object(65536).await?;
             let status = state.programs.start(&Value::Object(value)).await?;
-            return Ok(reply(
-                StatusCode::ACCEPTED,
-                json!({ "ok": true, "result": status }),
-            ));
+            return ok_status(StatusCode::ACCEPTED, status);
         }
     }
     if let Some(parts) = captures(route, "/programs/") {
@@ -1422,14 +1584,7 @@ async fn dispatch(
                 .reconnect_light(&key, force, Some(signal.clone()))
                 .await?;
             state.broadcast(SseEvent::changed("metadata"));
-            return Ok(reply(
-                StatusCode::OK,
-                json!({
-                    "ok": true,
-                    "verified": result.verified,
-                    "result": serde_json::to_value(result)?
-                }),
-            ));
+            return verified_flag(result.verified, result);
         }
         if let [key, "auto-cct"] = parts.as_slice()
             && post
@@ -1439,10 +1594,7 @@ async fn dispatch(
             let result = controller
                 .automatic_cct(&decode_component(key)?, value, Some(signal.clone()))
                 .await?;
-            return Ok(reply(
-                StatusCode::OK,
-                json!({ "ok": true, "verified": !result.skipped, "result": result }),
-            ));
+            return verified_flag(!result.skipped, result);
         }
         if let [key, "info"] = parts.as_slice()
             && get
@@ -1549,7 +1701,7 @@ async fn library_route(
     if method == Method::GET {
         return Ok(Some(match &key {
             Some(key) => ok(library.find(collection, key)?)?,
-            None => ok(library.list(collection))?,
+            None => respond_json_bytes(StatusCode::OK, library.list_ok_json(collection)?),
         }));
     }
     if let (Some(key), true) = (&key, method == Method::DELETE) {
@@ -1590,15 +1742,14 @@ async fn library_route(
         };
         let keys: Vec<String> = states.keys().cloned().collect();
         state.programs.cancel_targets(&keys).await;
-        let result = match seconds {
-            None => serde_json::to_value(controller.restore(states, Some(signal.clone())).await?)?,
-            Some(seconds) => serde_json::to_value(
+        return Ok(Some(match seconds {
+            None => verified(controller.restore(states, Some(signal.clone())).await?)?,
+            Some(seconds) => verified(
                 controller
                     .transition_scene(states, seconds, Some(signal.clone()))
                     .await?,
             )?,
-        };
-        return Ok(Some(verified(result)?));
+        }));
     }
     let value = body.object(4096).await?;
     strict(&value, &["name", "keys"])?;
@@ -1650,7 +1801,7 @@ async fn group_route(
     if method == Method::GET {
         return Ok(Some(match &key {
             Some(key) => ok(library.group(key)?)?,
-            None => ok(library.groups())?,
+            None => respond_json_bytes(StatusCode::OK, library.groups_ok_json()?),
         }));
     }
     if let (Some(key), true) = (&key, method == Method::DELETE) {
@@ -1780,44 +1931,50 @@ async fn light_route(
         let keys = state.keys(&Targets::Keys(vec![key.clone()]))?;
         state.manual(&keys, action, &value).await?;
     }
-    let result = if *action == "fan" {
+    if *action == "fan" {
         strict(&value, &["mode", "rpm"])?;
         let mode = fan_mode_field(&value)?;
         let rpm = optional_number(&value, "rpm", 0.0, 65535.0, true)?;
         let keys = state.keys(&Targets::Keys(vec![key.clone()]))?;
         state.stop_for_fan(&keys, mode.as_ref(), rpm).await?;
         if key.starts_with("group:") {
-            json!({ "states": controller.fans(keys, mode, Some(signal.clone()), rpm).await? })
+            let states = controller
+                .fans(keys, mode, Some(signal.clone()), rpm)
+                .await?;
+            #[derive(Serialize)]
+            struct FanStatesEnvelope<T> {
+                states: T,
+            }
+            verified(FanStatesEnvelope { states })
         } else {
-            serde_json::to_value(
+            verified(
                 controller
                     .fan(&key, mode, Some(signal.clone()), rpm)
                     .await?,
-            )?
+            )
         }
     } else if key.starts_with("group:") {
         let group = state.library.group(&key)?;
         let members = state.keys(&Targets::Keys(vec![key.clone()]))?;
         if *action == "state" {
-            serde_json::to_value(controller.snapshot(Some(members), false, None).await?)?
+            verified(controller.snapshot(Some(members), false, None).await?)
         } else {
             let address = group
                 .native
                 .as_ref()
                 .filter(|native| native.status == NativeStatus::Ready)
                 .map(|native| native.address);
-            serde_json::to_value(
+            verified(
                 controller
                     .batch(members, action, value, false, Some(signal.clone()), address)
                     .await?,
-            )?
+            )
         }
     } else {
-        serde_json::to_value(
+        verified(
             controller
                 .execute(&key, action, value, Some(signal.clone()))
                 .await?,
-        )?
-    };
-    verified(result)
+        )
+    }
 }

@@ -1,10 +1,11 @@
 import { mkdtempSync, readFileSync, rmSync, statSync, utimesSync } from 'node:fs';
+import http from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Command } from 'commander';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { BleUnavailableError } from '../ble/availability.js';
+import { BleUnavailableError, type ConnectionStatus } from '../ble/availability.js';
 import { kelvinToHSI } from '../ble/colors.js';
 import { capabilities, type MeshLink, VerifiedController, validateAction } from '../ble/controller.js';
 import { cmac, MeshCrypto } from '../ble/crypto.js';
@@ -2151,5 +2152,355 @@ describe('LocalLibrary runtime dirty-checking and batched persistence', () => {
     const reloadedAbort = new LocalLibrary(abortDir);
     expect(reloadedAbort.getSteady('desk')?.cct).toBe(3200);
     expect(reloadedAbort.getSteady('back')?.cct).toBe(3200);
+  });
+
+  it('shuts down immediately with open SSE and /health?wait= clients while letting in-flight mutations finish', async () => {
+    const link = fakeLink();
+    link.ready = false;
+    const library = new LocalLibrary();
+    const controller = fastController(config, link, library);
+    const server = createBleServer(controller, library, { monitor: false });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+
+    // 1. Open SSE /events client and confirm initial frame.
+    let sseEnded = false;
+    const sseReq = await new Promise<import('node:http').ClientRequest>((resolve, reject) => {
+      const req = http.get({ hostname: '127.0.0.1', port, path: '/events' }, (res) => {
+        res.once('data', () => {
+          res.on('end', () => {
+            sseEnded = true;
+          });
+          res.resume();
+          resolve(req);
+        });
+      });
+      req.once('error', reject);
+    });
+
+    // 2. Open pending /health?wait=30000 client.
+    const waitPromise = new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = http.get({ hostname: '127.0.0.1', port, path: '/health?wait=30000' }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }));
+      });
+      req.once('error', reject);
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    // 3. Shutdown must finish quickly (<500ms), closing SSE and completing /health?wait=.
+    const t0 = performance.now();
+    server.stopMonitoring();
+    const closePromise = new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve()))
+    );
+    server.closeIdleConnections();
+    await closePromise;
+    expect(performance.now() - t0).toBeLessThan(500);
+    const waitResp = await waitPromise;
+    expect(waitResp.status).toBe(200);
+    expect(JSON.parse(waitResp.body)).toMatchObject({ ok: true, connected: false });
+    expect(sseEnded).toBe(true);
+    sseReq.destroy();
+
+    // 4. Verify an in-flight mutation finishes cleanly while SSE closes immediately during graceful shutdown.
+    const slowLink = fakeLink();
+    let enteredSend!: () => void;
+    const sendStarted = new Promise<void>((resolve) => {
+      enteredSend = resolve;
+    });
+    const origSend = slowLink.send;
+    slowLink.send = vi.fn(async (address: number, payload: Buffer) => {
+      enteredSend();
+      await new Promise((r) => setTimeout(r, 120));
+      return origSend(address, payload);
+    });
+    const slowServer = createBleServer(fastController(config, slowLink, new LocalLibrary()), new LocalLibrary(), {
+      monitor: false,
+    });
+    await new Promise<void>((resolve) => slowServer.listen(0, '127.0.0.1', resolve));
+    const slowPort = (slowServer.address() as { port: number }).port;
+
+    let slowSseClosedAt = 0;
+    const slowSsePromise = new Promise<void>((resolve, reject) => {
+      const req = http.get({ hostname: '127.0.0.1', port: slowPort, path: '/events' }, (res) => {
+        res.once('data', () => {
+          res.on('end', () => {
+            slowSseClosedAt = performance.now();
+          });
+          res.resume();
+          resolve();
+        });
+      });
+      req.once('error', reject);
+    });
+    await slowSsePromise;
+
+    const postPromise = new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port: slowPort,
+          method: 'POST',
+          path: '/lights/desk/on',
+          headers: { 'content-type': 'application/json', 'content-length': 2 },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c: Buffer) => chunks.push(c));
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }));
+        }
+      );
+      req.once('error', reject);
+      req.end('{}');
+    });
+    await sendStarted;
+
+    const shutStart = performance.now();
+    slowServer.stopMonitoring();
+    const slowClosed = new Promise<void>((resolve, reject) =>
+      slowServer.close((error) => (error ? reject(error) : resolve()))
+    );
+    slowServer.closeIdleConnections();
+
+    const postResp = await postPromise;
+    await slowClosed;
+    expect(postResp.status).toBe(200);
+    expect(JSON.parse(postResp.body)).toMatchObject({ ok: true, verified: true });
+    expect(slowSseClosedAt - shutStart).toBeLessThan(80);
+    expect(performance.now() - shutStart).toBeLessThan(1000);
+  });
+
+  it('invalidates pre-serialized JSON snapshot caches immediately on every mutation and preserves defensive clones', async () => {
+    const link = Object.assign(fakeLink(), { connectionStatus: undefined as ConnectionStatus | undefined });
+    const library = new LocalLibrary();
+    const dashboard = new DashboardStore(
+      undefined,
+      config.lights.map((l) => l.key)
+    );
+    const controller = fastController(config, link, library);
+    const server = createBleServer(controller, library, { dashboard, monitor: false });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    try {
+      const getJson = async (p: string) => (await fetch(`${base}${p}`)).json() as Promise<Record<string, unknown>>;
+      const postJson = async (p: string, body: unknown) =>
+        (
+          await fetch(`${base}${p}`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+          })
+        ).json() as Promise<Record<string, unknown>>;
+
+      // Prime all cached endpoints.
+      expect(await getJson('/health')).toMatchObject({ ok: true, connected: true, groups: [] });
+      expect(await getJson('/dashboard/settings')).toMatchObject({ ok: true, result: { title: 'Amaran Control' } });
+      expect(await getJson('/library/scenes')).toMatchObject({ ok: true, result: [] });
+      expect(await getJson('/groups')).toMatchObject({ ok: true, result: [] });
+
+      // Defensive clone check: mutating public getters must not corrupt cached HTTP responses.
+      const settingsClone = dashboard.getSettings();
+      settingsClone.title = 'MUTATED';
+      expect(await getJson('/dashboard/settings')).toMatchObject({ result: { title: 'Amaran Control' } });
+
+      // 1. Settings mutation invalidates /dashboard/settings.
+      await postJson('/dashboard/settings', { title: 'Studio B' });
+      expect(await getJson('/dashboard/settings')).toMatchObject({ result: { title: 'Studio B' } });
+
+      // 2. Dashboard status mutation (changed & unchanged-timestamp) invalidates /dashboard/status-cache and /events.
+      const mkStatus = (intensity: number, ts: string) => ({
+        version: 1 as const,
+        updatedAt: ts,
+        connected: true,
+        lighting: {
+          desk: { sleep: false, intensity, mode: 'cct' as const, cct: 4500, observedAt: ts },
+        },
+        fans: {},
+        simulatedCct: { desk: null },
+        estimatedLux: { desk: 2500 },
+      });
+      const saved1 = dashboard.saveStatus(mkStatus(400, '2026-01-01T12:00:00.000Z'));
+      saved1.lighting.desk.intensity = 999; // Mutating return value must not corrupt store or cache.
+      expect(await getJson('/dashboard/status-cache')).toMatchObject({
+        result: { updatedAt: '2026-01-01T12:00:00.000Z', lighting: { desk: { intensity: 400 } } },
+      });
+      dashboard.saveStatus(mkStatus(400, '2026-01-01T12:00:10.000Z'));
+      expect(await getJson('/dashboard/status-cache')).toMatchObject({
+        result: { updatedAt: '2026-01-01T12:00:10.000Z', lighting: { desk: { intensity: 400 } } },
+      });
+      dashboard.saveStatus(mkStatus(800, '2026-01-01T12:00:20.000Z'));
+      expect(await getJson('/dashboard/status-cache')).toMatchObject({
+        result: { updatedAt: '2026-01-01T12:00:20.000Z', lighting: { desk: { intensity: 800 } } },
+      });
+      const firstSseFrame = await new Promise<string>((resolve, reject) => {
+        const req = http.get(`${base}/events`, (res) => {
+          res.once('data', (chunk: Buffer) => {
+            req.destroy();
+            resolve(chunk.toString('utf8'));
+          });
+        });
+        req.once('error', reject);
+      });
+      expect(firstSseFrame).toContain('event: status\n');
+      expect(firstSseFrame).toContain('"intensity":800');
+
+      // 3. Library scene save, delete, and import invalidate /library/scenes.
+      const sceneResp = (await postJson('/library/scenes', { name: 'Warm' })) as { result: { id: string } };
+      expect((await getJson('/library/scenes')).result).toHaveLength(1);
+      const listClone = library.list('scenes');
+      listClone[0].name = 'MUTATED';
+      expect(((await getJson('/library/scenes')).result as { name: string }[])[0].name).toBe('Warm');
+      await fetch(`${base}/library/scenes/${sceneResp.result.id}`, { method: 'DELETE' });
+      expect((await getJson('/library/scenes')).result).toHaveLength(0);
+
+      // 4. Group create/members/rename/delete invalidate /groups and /health.
+      const grpResp = (await postJson('/groups', { name: 'KeyGroup' })) as { result: { id: string } };
+      expect((await getJson('/groups')).result).toMatchObject([{ name: 'KeyGroup', members: [] }]);
+      expect((await getJson('/health')).groups).toMatchObject([{ name: 'KeyGroup', members: [] }]);
+      await postJson(`/groups/${grpResp.result.id}/members`, { member: 'desk' });
+      expect((await getJson('/groups')).result).toMatchObject([{ members: ['desk'] }]);
+      expect((await getJson('/health')).groups).toMatchObject([{ members: ['desk'] }]);
+      await postJson(`/groups/${grpResp.result.id}/rename`, { name: 'MainGroup' });
+      expect((await getJson('/groups')).result).toMatchObject([{ name: 'MainGroup' }]);
+      expect((await getJson('/health')).groups).toMatchObject([{ name: 'MainGroup' }]);
+      await fetch(`${base}/groups/${grpResp.result.id}`, { method: 'DELETE' });
+      expect((await getJson('/groups')).result).toEqual([]);
+      expect((await getJson('/health')).groups).toEqual([]);
+
+      // 5. Library import invalidates /library/scenes, /groups, and /health.
+      library.importLibrary(
+        {
+          groups: [{ id: 'group:imp', name: 'Imported', members: ['desk'] }],
+          entries: [
+            {
+              collection: 'scenes',
+              entry: {
+                id: 'scene-imp',
+                name: 'Imported Scene',
+                states: {
+                  desk: {
+                    sleep: false,
+                    intensity: 500,
+                    mode: 'cct',
+                    cct: 5000,
+                    observedAt: '2026-01-01T12:00:00.000Z',
+                  },
+                },
+              },
+            },
+          ],
+        },
+        true,
+        true
+      );
+      expect((await getJson('/library/scenes')).result).toMatchObject([{ name: 'Imported Scene' }]);
+      expect((await getJson('/groups')).result).toMatchObject([{ name: 'Imported' }]);
+      expect((await getJson('/health')).groups).toMatchObject([{ name: 'Imported' }]);
+
+      // 6. Light disconnect / reconnect invalidates /health.
+      await postJson('/lights/desk/disconnect', {});
+      expect(((await getJson('/health')).lights as { key: string; disconnected: boolean }[])[0].disconnected).toBe(
+        true
+      );
+      await postJson('/lights/desk/reconnect', { force: true });
+      expect(((await getJson('/health')).lights as { key: string; disconnected: boolean }[])[0].disconnected).toBe(
+        false
+      );
+
+      // 7. BLE ready & in-place connectionStatus mutations invalidate /health.
+      link.ready = false;
+      link.connectionStatus = { state: 'offline', nextRetryAt: 9999, lastError: 'adapter lost', resetRequired: false };
+      expect(await getJson('/health')).toMatchObject({
+        connected: false,
+        connection: { state: 'offline', lastError: 'adapter lost' },
+      });
+      link.connectionStatus.state = 'recovering';
+      expect(await getJson('/health')).toMatchObject({
+        connected: false,
+        connection: { state: 'recovering' },
+      });
+      link.ready = true;
+      link.connectionStatus.state = 'connected';
+      expect(await getJson('/health')).toMatchObject({
+        connected: true,
+        connection: { state: 'connected' },
+      });
+    } finally {
+      server.stopMonitoring();
+      server.close();
+      server.closeAllConnections();
+    }
+  });
+
+  it('handles empty, single-chunk, multi-chunk, oversized, malformed, and non-object request bodies', async () => {
+    const link = fakeLink();
+    const server = createBleServer(fastController(config, link, new LocalLibrary()), new LocalLibrary(), {
+      monitor: false,
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+    const rawPost = (p: string, chunks: string[]) =>
+      new Promise<{ status: number; body: Record<string, unknown> }>((resolve, reject) => {
+        const req = http.request(
+          { hostname: '127.0.0.1', port, method: 'POST', path: p, headers: { 'content-type': 'application/json' } },
+          (res) => {
+            const out: Buffer[] = [];
+            res.on('data', (c: Buffer) => out.push(c));
+            res.on('end', () =>
+              resolve({ status: res.statusCode ?? 0, body: JSON.parse(Buffer.concat(out).toString('utf8')) })
+            );
+          }
+        );
+        req.once('error', reject);
+        (async () => {
+          for (const chunk of chunks) {
+            req.write(chunk);
+            if (chunks.length > 1) await new Promise((r) => setTimeout(r, 5));
+          }
+          req.end();
+        })().catch(reject);
+      });
+
+    try {
+      // Empty body
+      const empty = await rawPost('/lights/desk/on', []);
+      expect(empty.status).toBe(200);
+      expect(empty.body).toMatchObject({ ok: true, verified: true });
+
+      // Single-chunk body
+      const single = await rawPost('/batch', [JSON.stringify({ targets: ['desk'], action: 'on', args: {} })]);
+      expect(single.status).toBe(200);
+      expect(single.body).toMatchObject({ ok: true, verified: true });
+
+      // Multi-chunk body split across 3 writes
+      const multi = await rawPost('/batch', ['{"targets":', '["desk"],"action":"on",', '"args":{}}']);
+      expect(multi.status).toBe(200);
+      expect(multi.body).toMatchObject({ ok: true, verified: true });
+
+      // Oversized body (> 4096 bytes)
+      const oversized = await rawPost('/batch', [`{"targets":["desk"],"action":"${'a'.repeat(5000)}","args":{}}`]);
+      expect(oversized.status).toBe(400);
+      expect(String(oversized.body.error)).toContain('Request body exceeds 4096 bytes');
+
+      // Malformed JSON
+      const malformed = await rawPost('/batch', ['{not valid json']);
+      expect(malformed.status).toBe(400);
+      expect(malformed.body.ok).toBe(false);
+
+      // Non-object JSON (array & null)
+      const arr = await rawPost('/batch', ['[1,2,3]']);
+      expect(arr.status).toBe(400);
+      expect(String(arr.body.error)).toContain('Expected a JSON object');
+
+      const nil = await rawPost('/batch', ['null']);
+      expect(nil.status).toBe(400);
+      expect(String(nil.body.error)).toContain('Expected a JSON object');
+    } finally {
+      server.stopMonitoring();
+      server.close();
+      server.closeAllConnections();
+    }
   });
 });
