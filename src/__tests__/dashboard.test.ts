@@ -1578,6 +1578,65 @@ describe('dashboard rendering optimizations', () => {
     expect(rayCard.querySelector('[data-card-brightness]')?.disabled).toBe(false);
   });
 
+  it('recovers summary and all live controls after a transient poll failure when light state is unchanged', async () => {
+    const vm = createDashboardVm('lights');
+    await vi.waitFor(() => expect(vm.run('typeof settings')).toBe('object'));
+
+    vm.context.__h = sampleHealth();
+    vm.context.__s = sampleStatus(4500, 500, '2026-06-21T14:00:00.000Z', true);
+    vm.context.__c = sampleCircadian();
+    vm.run('health = __h; status = __s; circadian = __c; statusLive = true;');
+    vm.run('rebuildTargets(); renderStatus(); renderConnection(); renderCircadian();');
+
+    const cards = vm.getElement('fixture-cards').children;
+    expect(cards).toHaveLength(2);
+    const controlSelectors = [
+      '[data-card-power]',
+      '[data-card-circadian-follow]',
+      '[data-card-brightness]',
+      '[data-card-lux-target]',
+      '[data-card-kelvin]',
+    ];
+    for (const card of cards) {
+      expect(card.querySelector('[data-card-summary]')?.textContent).not.toContain('Last known:');
+      for (const selector of controlSelectors) {
+        expect(card.querySelector(selector)?.disabled).toBe(false);
+      }
+    }
+
+    // Transient poll failure: refreshStatus catch sets statusLive = false and finally runs renderConnection()
+    // WITHOUT calling renderStatus().
+    vm.run('statusLive = false; renderConnection();');
+    for (const card of cards) {
+      expect(card.querySelector('[data-card-summary]')?.textContent).toMatch(/^Last known: /);
+      for (const selector of controlSelectors) {
+        expect(card.querySelector(selector)?.disabled).toBe(true);
+      }
+    }
+
+    // Next poll succeeds with statusLive = true and IDENTICAL light state (only updatedAt changes).
+    vm.context.__s = sampleStatus(4500, 500, '2026-06-21T14:00:10.000Z', true);
+    vm.run('status = __s; statusLive = true; renderStatus(); renderConnection();');
+    expect(cards[0].querySelector('[data-card-summary]')?.textContent).toBe('ON · 50% · 4500K · G/M 0');
+    expect(cards[1].querySelector('[data-card-summary]')?.textContent).toBe('ON · 50% · 4500K · CCT');
+    for (const card of cards) {
+      expect(card.querySelector('[data-card-summary]')?.textContent).not.toContain('Last known:');
+      for (const selector of controlSelectors) {
+        expect(card.querySelector(selector)?.disabled).toBe(false);
+      }
+    }
+
+    // Subsequent steady-state poll after recovery still skips redundant DOM mutations.
+    vm.context.__s = sampleStatus(4500, 500, '2026-06-21T14:00:20.000Z', true);
+    vm.run('status = __s; statusLive = true;');
+    vm.resetStats();
+    vm.run('renderStatus(); renderConnection();');
+    expect(vm.stats.innerHTMLWrites).toBe(0);
+    expect(vm.stats.setAttributeCalls).toBe(0);
+    expect(vm.stats.styleWrites).toBe(0);
+    expect(vm.stats.textContentWrites).toBe(1);
+  });
+
   it('caps the in-DOM #log buffer at 200 entries and clears cleanly', async () => {
     const vm = createDashboardVm('lights');
     await vi.waitFor(() => expect(vm.run('typeof settings')).toBe('object'));

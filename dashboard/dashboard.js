@@ -762,7 +762,8 @@ function renderCircadianGraph(schedule) {
     now = Date.now();
   let currentIndex = 0,
     bestDiff = Infinity;
-  let graphKey = String(points.length) + ':' + intensityLimit;
+  let graphKey =
+    String(points.length) + ':' + intensityLimit + ':' + (schedule.date ?? '') + ':' + (points[0]?.time ?? '');
   for (let i = 0; i < points.length; i++) {
     const p = points[i];
     const diff = Math.abs(Date.parse(p.time) - now);
@@ -771,7 +772,16 @@ function renderCircadianGraph(schedule) {
       currentIndex = i;
     }
     graphKey +=
-      '|' + p.cct + ',' + p.intensity + ',' + (p.sunlightLux ?? p.lightOutput ?? 0) + ',' + (p.systemCapacityLux ?? 0);
+      '|' +
+      p.cct +
+      ',' +
+      p.intensity +
+      ',' +
+      (p.appliedIntensity ?? '') +
+      ',' +
+      (p.sunlightLux ?? p.lightOutput ?? 0) +
+      ',' +
+      (p.systemCapacityLux ?? '');
   }
   graphKey += ':' + currentIndex;
   if (graphKey === lastCircadianGraphKey) return;
@@ -1372,6 +1382,7 @@ function createFixtureCard(light) {
     if (
       !editingBrightness &&
       !editingKelvin &&
+      !ctx.lastOfflineApplied &&
       ctx.lastMode === 2 &&
       ctx.lastName === name &&
       ctx.lastModel === light.model &&
@@ -2194,21 +2205,28 @@ function renderConnection() {
       if (card._ctx.light.disconnected) continue;
       const key = card._ctx.light.key;
       const cardLive = Boolean(live && key && status?.lighting?.[key]);
-      if (cardLive) {
-        card._ctx.lastOfflineApplied = false;
-        continue;
-      }
+      if (cardLive) continue;
+      let mutated = false;
       if (!live && card._summaryEl) {
         const nextSummary = status
           ? 'Last known: ' + card._summaryEl.textContent.replace(/^Last known: /, '')
           : 'Unavailable — no readback';
-        setText(card._summaryEl, nextSummary);
+        if (card._summaryEl.textContent !== nextSummary) {
+          setText(card._summaryEl, nextSummary);
+          mutated = true;
+        }
       }
       for (let i = 0; i < card._liveControls.length; i++) {
         const control = card._liveControls[i];
-        if (control && !control.disabled) control.disabled = true;
+        if (control && !control.disabled) {
+          control.disabled = true;
+          mutated = true;
+        }
       }
-      card._ctx.lastOfflineApplied = true;
+      if (mutated || !live) {
+        card._ctx.lastOfflineApplied = true;
+        card._ctx.lastCircDisabled = null;
+      }
       continue;
     }
     if (card.getAttribute?.('data-disconnected') === 'true') continue;
@@ -2353,7 +2371,14 @@ function rebuildTargets() {
   const order = fixtureOrder(),
     connected = connectedOrder(),
     connectedSet = new Set(connected);
-  if (selection && order.length) for (const key of [...selection]) if (!connectedSet.has(key)) selection.delete(key);
+  if (selection && order.length) {
+    for (const key of [...selection]) {
+      if (!connectedSet.has(key)) {
+        selection.delete(key);
+        lastCapSelectionRef = undefined;
+      }
+    }
+  }
   const keys = targetKeys(),
     all = selected() === 'all',
     keySet = new Set(keys);
