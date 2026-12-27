@@ -630,3 +630,391 @@ fn imports_an_exported_mesh_once_with_a_fresh_sequence() {
         "{error}"
     );
 }
+
+#[test]
+fn library_and_dashboard_roll_back_in_memory_state_on_disk_write_failure() {
+    use amaran_ble::dashboard::{DashboardStatus, DashboardStore};
+    use amaran_ble::library::{Collection, ImportEntry, LibraryEntry, LibraryImport};
+
+    let dir = temp_dir();
+    let library = LocalLibrary::open(dir.path()).unwrap();
+    let mut initial_states = IndexMap::new();
+    initial_states.insert("desk".into(), initial_state());
+    let saved = library
+        .save(
+            Collection::Scenes,
+            Some("Seed"),
+            initial_states.clone(),
+            None,
+        )
+        .unwrap();
+    library.set_override("desk", 5000).unwrap();
+
+    // Pre-create `<file>.<pid>.tmp` as a directory so atomic_write fails cleanly on create_new.
+    let blocker = dir
+        .path()
+        .join(format!("library.json.{}.tmp", std::process::id()));
+    std::fs::create_dir(&blocker).unwrap();
+
+    // 1. Structural save failure must leave scenes untouched.
+    let err = library
+        .save(
+            Collection::Scenes,
+            Some("Blocked"),
+            initial_states.clone(),
+            None,
+        )
+        .unwrap_err();
+    assert!(!err.to_string().is_empty());
+    assert_eq!(library.list(Collection::Scenes).len(), 1);
+    assert_eq!(library.list(Collection::Scenes)[0].id, saved.id);
+
+    // 2. Runtime update failure must leave overrides untouched.
+    assert!(library.set_override("desk", 9999).is_err());
+    assert_eq!(library.get_override("desk"), Some(5000));
+
+    // 3. Import apply failure must leave scenes untouched.
+    let plan = LibraryImport {
+        groups: vec![],
+        entries: vec![ImportEntry {
+            collection: Collection::Scenes,
+            entry: LibraryEntry {
+                id: "imp-1".into(),
+                name: "Imported".into(),
+                states: initial_states,
+            },
+        }],
+    };
+    assert!(library.import_library(&plan, true, true).is_err());
+    assert_eq!(library.list(Collection::Scenes).len(), 1);
+
+    std::fs::remove_dir(&blocker).unwrap();
+
+    // 4. DashboardStore settings and status rollback on disk failure.
+    let store = DashboardStore::new(Some(dir.path()), &["desk".into(), "back".into()]).unwrap();
+    let seed_status = DashboardStatus {
+        version: 1,
+        updated_at: "2026-01-01T12:00:00.000Z".into(),
+        connected: true,
+        lighting: IndexMap::from([("desk".into(), initial_state())]),
+        fans: IndexMap::new(),
+        simulated_cct: IndexMap::new(),
+        estimated_lux: IndexMap::new(),
+    };
+    store.save_status(seed_status.clone()).unwrap();
+
+    let settings_blocker = dir.path().join(format!(
+        "dashboard-settings.json.{}.tmp",
+        std::process::id()
+    ));
+    let status_blocker = dir
+        .path()
+        .join(format!("dashboard-status.json.{}.tmp", std::process::id()));
+    std::fs::create_dir(&settings_blocker).unwrap();
+    std::fs::create_dir(&status_blocker).unwrap();
+
+    let mut patch = serde_json::Map::new();
+    patch.insert("title".into(), json!("Blocked Title"));
+    assert!(
+        store
+            .update_settings(&patch, &["desk".into(), "back".into()])
+            .is_err()
+    );
+    assert_eq!(store.settings().title, "Amaran Control");
+
+    let mut next_state = initial_state();
+    next_state.intensity = 900;
+    let blocked_status = DashboardStatus {
+        lighting: IndexMap::from([("desk".into(), next_state)]),
+        ..seed_status.clone()
+    };
+    assert!(store.save_status(blocked_status).is_err());
+    assert_eq!(store.status().unwrap().lighting["desk"].intensity, 10);
+
+    std::fs::remove_dir(&settings_blocker).unwrap();
+    std::fs::remove_dir(&status_blocker).unwrap();
+}
+
+#[test]
+fn library_and_dashboard_handle_high_concurrent_read_write_contention() {
+    use amaran_ble::dashboard::{DashboardStatus, DashboardStore};
+    use amaran_ble::library::Collection;
+
+    let dir = temp_dir();
+    let library = Arc::new(LocalLibrary::open(dir.path()).unwrap());
+    let store =
+        Arc::new(DashboardStore::new(Some(dir.path()), &["desk".into(), "back".into()]).unwrap());
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut handles = Vec::new();
+
+    for _ in 0..4 {
+        let lib = library.clone();
+        let st = store.clone();
+        let stop = stop.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut reads = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                let _ = lib.list(Collection::Scenes);
+                let _ = lib.get_override("desk");
+                let _ = st.status();
+                let _ = st.settings();
+                reads += 1;
+            }
+            reads
+        }));
+    }
+
+    for i in 1..=12u32 {
+        let mut states = IndexMap::new();
+        let mut s = initial_state();
+        s.intensity = i * 50;
+        states.insert("desk".into(), s.clone());
+        library
+            .save(
+                Collection::Scenes,
+                Some(&format!("Concurrent {i}")),
+                states,
+                None,
+            )
+            .unwrap();
+        library.set_override("desk", i64::from(i) * 1000).unwrap();
+        store
+            .save_status(DashboardStatus {
+                version: 1,
+                updated_at: "2026-01-01T12:00:00.000Z".into(),
+                connected: true,
+                lighting: IndexMap::from([("desk".into(), s)]),
+                fans: IndexMap::new(),
+                simulated_cct: IndexMap::new(),
+                estimated_lux: IndexMap::new(),
+            })
+            .unwrap();
+    }
+    stop.store(true, Ordering::Relaxed);
+    let total_reads: u64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
+    assert!(
+        total_reads > 100,
+        "expected active concurrent reads, got {total_reads}"
+    );
+    assert_eq!(library.list(Collection::Scenes).len(), 12);
+    assert_eq!(library.get_override("desk"), Some(12_000));
+    assert_eq!(store.status().unwrap().lighting["desk"].intensity, 600);
+}
+
+#[test]
+fn library_enforces_incremental_caps_and_indexed_import_semantics() {
+    use amaran_ble::library::{
+        Collection, ImportEntry, ImportGroup, LibraryEntry, LibraryImport, NativeGroup,
+    };
+
+    let library = LocalLibrary::in_memory();
+    let mut states = IndexMap::new();
+    states.insert("desk".into(), initial_state());
+
+    // 128-entry cap on scenes.
+    for i in 0..128 {
+        library
+            .save(
+                Collection::Scenes,
+                Some(&format!("S{i}")),
+                states.clone(),
+                None,
+            )
+            .unwrap();
+    }
+    let cap_err = library
+        .save(Collection::Scenes, Some("S128"), states.clone(), None)
+        .unwrap_err();
+    assert!(cap_err.to_string().contains("at most 128"), "{cap_err}");
+
+    // Updating an existing entry at the 128 cap still succeeds.
+    let first_id = library.list(Collection::Scenes)[0].id.clone();
+    library
+        .save(
+            Collection::Scenes,
+            Some("S0"),
+            states.clone(),
+            Some(&first_id),
+        )
+        .unwrap();
+    assert_eq!(
+        library.list(Collection::Scenes).last().unwrap().id,
+        first_id
+    );
+
+    // Invalid native group address or empty managed list is rejected.
+    let g = library.create_group("Studio").unwrap();
+    assert!(
+        library
+            .set_native_group(
+                &g.id,
+                Some(NativeGroup {
+                    address: 0x0001,
+                    status: NativeStatus::Pending,
+                    managed: vec!["desk".into()],
+                })
+            )
+            .is_err()
+    );
+    assert!(
+        library
+            .set_native_group(
+                &g.id,
+                Some(NativeGroup {
+                    address: 0xc001,
+                    status: NativeStatus::Pending,
+                    managed: vec![],
+                })
+            )
+            .is_err()
+    );
+
+    // Indexed import: dry-run, apply, unchanged, replace, rename-with-same-id, conflict.
+    let fresh = LocalLibrary::in_memory();
+    let plan = LibraryImport {
+        groups: vec![ImportGroup {
+            id: "group:g1".into(),
+            name: "Key".into(),
+            members: vec!["desk".into()],
+        }],
+        entries: vec![
+            ImportEntry {
+                collection: Collection::Scenes,
+                entry: LibraryEntry {
+                    id: "sc-1".into(),
+                    name: "Warm".into(),
+                    states: states.clone(),
+                },
+            },
+            ImportEntry {
+                collection: Collection::Scenes,
+                entry: LibraryEntry {
+                    id: "sc-2".into(),
+                    name: "Cool".into(),
+                    states: states.clone(),
+                },
+            },
+        ],
+    };
+    let dry = fresh.import_library(&plan, false, false).unwrap();
+    assert_eq!(
+        (dry.applied, dry.created, dry.updated, dry.unchanged),
+        (false, 3, 0, 0)
+    );
+    assert!(fresh.list(Collection::Scenes).is_empty());
+
+    let applied = fresh.import_library(&plan, true, false).unwrap();
+    assert_eq!(
+        (
+            applied.applied,
+            applied.created,
+            applied.updated,
+            applied.unchanged
+        ),
+        (true, 3, 0, 0)
+    );
+    let again = fresh.import_library(&plan, true, false).unwrap();
+    assert_eq!((again.created, again.updated, again.unchanged), (0, 0, 3));
+
+    // Updating sc-1 with replace=true moves it to the end and releases its old name.
+    let rename_plan = LibraryImport {
+        groups: vec![],
+        entries: vec![ImportEntry {
+            collection: Collection::Scenes,
+            entry: LibraryEntry {
+                id: "sc-1".into(),
+                name: "Daylight".into(),
+                states: states.clone(),
+            },
+        }],
+    };
+    assert!(fresh.import_library(&rename_plan, true, false).is_err());
+    let replaced = fresh.import_library(&rename_plan, true, true).unwrap();
+    assert_eq!(
+        (replaced.created, replaced.updated, replaced.unchanged),
+        (0, 1, 0)
+    );
+    let scenes = fresh.list(Collection::Scenes);
+    assert_eq!(scenes.last().unwrap().id, "sc-1");
+    assert_eq!(scenes.last().unwrap().name, "Daylight");
+
+    // Name conflict with different ID is rejected case-insensitively.
+    let conflict = LibraryImport {
+        groups: vec![],
+        entries: vec![ImportEntry {
+            collection: Collection::Scenes,
+            entry: LibraryEntry {
+                id: "sc-999".into(),
+                name: "DAYLIGHT".into(),
+                states,
+            },
+        }],
+    };
+    let err = fresh.import_library(&conflict, true, true).unwrap_err();
+    assert!(err.to_string().contains("conflicts"), "{err}");
+}
+
+#[test]
+fn cached_builtin_and_custom_lux_interpolation_matches_reference() {
+    use amaran_ble::dashboard::{
+        JsNumber, LuxCalibration, default_lux_by_model, interpolate_max_lux, modifier_lux_for,
+    };
+
+    let reference = |cct: f64, map: &IndexMap<String, JsNumber>| -> f64 {
+        let mut pts: Vec<(f64, f64)> = map
+            .iter()
+            .filter_map(|(k, v)| k.trim().parse::<f64>().ok().map(|x| (x, v.0)))
+            .filter(|(k, v)| !k.is_nan() && !v.is_nan())
+            .collect();
+        pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        match pts.as_slice() {
+            [] => 0.0,
+            [only] => only.1,
+            [first, ..] if cct <= first.0 => first.1,
+            [.., last] if cct >= last.0 => last.1,
+            _ => pts
+                .windows(2)
+                .find(|p| cct >= p[0].0 && cct <= p[1].0)
+                .map_or(pts[pts.len() - 1].1, |p| {
+                    let t = (cct - p[0].0) / (p[1].0 - p[0].0);
+                    p[0].1 + t * (p[1].1 - p[0].1)
+                }),
+        }
+    };
+
+    for (_, cal) in default_lux_by_model() {
+        if let LuxCalibration::ByKelvin(map) = cal {
+            for cct in [
+                500.0, 1000.0, 2300.0, 2700.0, 3200.0, 3750.0, 5600.0, 7550.0, 10000.0, 25000.0,
+            ] {
+                assert!((interpolate_max_lux(cct, map) - reference(cct, map)).abs() < 1e-9);
+            }
+            assert!((interpolate_max_lux(f64::NAN, map) - reference(f64::NAN, map)).abs() < 1e-9);
+        }
+    }
+
+    if let Some(LuxCalibration::ByKelvin(map)) = modifier_lux_for("ray-120c", "OCTA-DOME-30") {
+        for cct in [2000.0, 2300.0, 4000.0, 5600.0, 10000.0, 12000.0] {
+            assert!((interpolate_max_lux(cct, map) - reference(cct, map)).abs() < 1e-9);
+        }
+    } else {
+        panic!("expected case-insensitive modifier lookup");
+    }
+
+    // Unsorted custom map + >32 entries custom map.
+    let mut custom = IndexMap::new();
+    custom.insert("6500".into(), JsNumber(6000.0));
+    custom.insert("2700".into(), JsNumber(4000.0));
+    custom.insert("4600".into(), JsNumber(5500.0));
+    assert!((interpolate_max_lux(3650.0, &custom) - reference(3650.0, &custom)).abs() < 1e-9);
+
+    let mut large = IndexMap::new();
+    for i in (0..40).rev() {
+        large.insert(
+            (2000 + i * 200).to_string(),
+            JsNumber(1000.0 + f64::from(i) * 50.0),
+        );
+    }
+    assert!((interpolate_max_lux(4500.0, &large) - reference(4500.0, &large)).abs() < 1e-9);
+}

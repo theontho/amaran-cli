@@ -44,11 +44,10 @@ const SSE_KEEPALIVE_MS = 25_000;
 const CSP_HEADER =
   "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
 
-function safeEqual(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
-  if (bufA.length !== bufB.length) return false;
-  return timingSafeEqual(bufA, bufB);
+function safeEqualBuf(candidate: string, expected: Buffer): boolean {
+  const buf = Buffer.from(candidate, 'utf8');
+  if (buf.length !== expected.length) return false;
+  return timingSafeEqual(buf, expected);
 }
 
 function sessionTokenFor(apiKey: string): string {
@@ -164,12 +163,15 @@ export function createBleServer(
     }
   };
   const configuredApiKey = options.apiKey?.trim() ? options.apiKey : undefined;
+  const configuredApiKeyBuf = configuredApiKey ? Buffer.from(configuredApiKey, 'utf8') : undefined;
+  const configuredSessionToken = configuredApiKey ? sessionTokenFor(configuredApiKey) : undefined;
+  const configuredSessionTokenBuf = configuredSessionToken ? Buffer.from(configuredSessionToken, 'utf8') : undefined;
   const hasValidCredentials = (request: IncomingMessage): boolean => {
-    if (!configuredApiKey) return true;
+    if (!configuredApiKeyBuf || !configuredSessionTokenBuf) return true;
     const auth = request.headers.authorization;
-    if (auth?.startsWith('Bearer ') && safeEqual(auth.slice(7), configuredApiKey)) return true;
+    if (auth?.startsWith('Bearer ') && safeEqualBuf(auth.slice(7), configuredApiKeyBuf)) return true;
     const cookie = readCookie(request.headers.cookie, SESSION_COOKIE);
-    if (cookie && safeEqual(cookie, sessionTokenFor(configuredApiKey))) return true;
+    if (cookie && safeEqualBuf(cookie, configuredSessionTokenBuf)) return true;
     return false;
   };
   const isAuthorized = (request: IncomingMessage, route: string): boolean => {
@@ -344,7 +346,7 @@ export function createBleServer(
           return;
         }
         if (request.method === 'POST') {
-          if (!configuredApiKey) {
+          if (!configuredApiKeyBuf || !configuredSessionToken) {
             reply(200, { ok: true, result: { authRequired: false, authenticated: true } });
             return;
           }
@@ -352,7 +354,7 @@ export function createBleServer(
             .object({ apiKey: z.string() })
             .strict()
             .parse(await bodyOf(request));
-          if (!safeEqual(body.apiKey, configuredApiKey)) {
+          if (!safeEqualBuf(body.apiKey, configuredApiKeyBuf)) {
             reply(
               401,
               { ok: false, error: 'Missing or invalid BLE API key', authRequired: true },
@@ -365,7 +367,7 @@ export function createBleServer(
             200,
             { ok: true, result: { authRequired: true, authenticated: true } },
             {
-              'set-cookie': `${SESSION_COOKIE}=${sessionTokenFor(configuredApiKey)}; HttpOnly; SameSite=Strict; Path=/${secure}`,
+              'set-cookie': `${SESSION_COOKIE}=${configuredSessionToken}; HttpOnly; SameSite=Strict; Path=/${secure}`,
             }
           );
           return;

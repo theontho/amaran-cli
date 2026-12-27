@@ -149,15 +149,18 @@ pub fn decode_audio(data: &[u8]) -> Result<MediaSample> {
 
 /// Average color of an `rgb24` frame.
 pub fn decode_image(data: &[u8]) -> Result<MediaSample> {
-    if data.is_empty() || !data.len().is_multiple_of(3) {
+    let (chunks, remainder) = data.as_chunks::<3>();
+    if chunks.is_empty() || !remainder.is_empty() {
         return Err(Error::invalid("Invalid RGB frame"));
     }
-    let mut sums = [0u64; 3];
-    for (index, byte) in data.iter().enumerate() {
-        sums[index % 3] += u64::from(*byte);
+    let (mut r, mut g, mut b) = (0u64, 0u64, 0u64);
+    for &[pr, pg, pb] in chunks {
+        r += u64::from(pr);
+        g += u64::from(pg);
+        b += u64::from(pb);
     }
-    let pixels = (data.len() / 3) as f64;
-    let rgb = sums.map(|sum| js_round(sum as f64 / pixels) as u8);
+    let pixels = chunks.len() as f64;
+    let rgb = [r, g, b].map(|sum| js_round(sum as f64 / pixels) as u8);
     Ok(MediaSample::Image { rgb })
 }
 
@@ -270,4 +273,24 @@ pub fn media_command(
         frame_bytes: if audio { 8000 * 4 } else { 32 * 32 * 3 },
         audio,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_image_averages_rgb_triplets_and_rejects_invalid_lengths() {
+        assert_eq!(
+            decode_image(&[0, 255, 0, 255, 0, 0]).unwrap(),
+            MediaSample::Image { rgb: [128, 128, 0] }
+        );
+        assert_eq!(
+            decode_image(&[10, 20, 30, 30, 40, 50, 50, 60, 70]).unwrap(),
+            MediaSample::Image { rgb: [30, 40, 50] }
+        );
+        assert!(decode_image(&[]).is_err());
+        assert!(decode_image(&[1, 2]).is_err());
+        assert!(decode_image(&[1, 2, 3, 4]).is_err());
+    }
 }

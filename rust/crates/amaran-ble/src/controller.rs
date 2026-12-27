@@ -212,6 +212,23 @@ pub enum Delivery {
     BatchedUnicast,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchOptions {
+    pub broadcast: bool,
+    pub group_address: Option<u16>,
+    pub persist_steady: bool,
+}
+
+impl Default for BatchOptions {
+    fn default() -> Self {
+        Self {
+            broadcast: false,
+            group_address: None,
+            persist_steady: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BatchResult {
@@ -669,10 +686,20 @@ impl VerifiedController {
         clear_automatic_off: bool,
         steady: IndexMap<String, FixtureState>,
     ) -> Result<()> {
+        let now = now_ms();
+        let duration_ms = match minutes {
+            None | Some(0.0) => 0,
+            Some(m) => (m * 60_000.0).round() as i64,
+        };
         let until = match minutes {
             None => NO_EXPIRY,
             Some(0.0) => 0,
-            Some(m) => now_ms() + (m * 60_000.0).round() as i64,
+            Some(_) => now + duration_ms,
+        };
+        let quantize_gap = if !replace && duration_ms > 0 {
+            60_000i64.min(duration_ms / 4)
+        } else {
+            0
         };
         let mut patch = RuntimeUpdate::default();
         if !steady.is_empty() {
@@ -680,25 +707,44 @@ impl VerifiedController {
         }
         if clear_automatic_off {
             for key in keys {
-                patch.automatic_off.insert(key.clone(), false);
+                if self.is_automatic_off(key) {
+                    patch.automatic_off.insert(key.clone(), false);
+                }
             }
         }
+        let mut next_overrides = IndexMap::with_capacity(keys.len());
         {
             let overrides = self.inner.overrides.lock().unwrap();
             for key in keys {
-                let current = self
+                let stored = self
                     .inner
                     .history
                     .as_ref()
-                    .and_then(|history| history.get_override(key))
-                    .or_else(|| overrides.get(key).copied())
-                    .unwrap_or(0);
-                let expires = if replace { until } else { until.max(current) };
-                patch.overrides.insert(key.clone(), expires);
+                    .and_then(|history| history.get_override(key));
+                let current = stored.or_else(|| overrides.get(key).copied()).unwrap_or(0);
+                let expires = if replace {
+                    until
+                } else if minutes.is_none() {
+                    NO_EXPIRY
+                } else if duration_ms == 0 {
+                    current
+                } else if current == 0
+                    || current < now
+                    || until.saturating_sub(current) >= quantize_gap
+                {
+                    until.max(current)
+                } else {
+                    current
+                };
+                if replace || stored != Some(expires) {
+                    patch.overrides.insert(key.clone(), expires);
+                }
+                next_overrides.insert(key.clone(), expires);
             }
         }
-        let next_overrides = patch.overrides.clone();
-        if let Some(history) = &self.inner.history {
+        if !patch.is_empty()
+            && let Some(history) = &self.inner.history
+        {
             history.update_runtime(patch)?;
         }
         if !steady.is_empty() {
@@ -1841,6 +1887,31 @@ impl VerifiedController {
         signal: Option<Signal>,
         group_address: Option<u16>,
     ) -> Result<BatchResult> {
+        self.batch_with_options(
+            keys,
+            action,
+            body,
+            signal,
+            BatchOptions {
+                broadcast,
+                group_address,
+                persist_steady: true,
+            },
+        )
+        .await
+    }
+
+    /// Applies one action to several fixtures with explicit persistence options.
+    pub async fn batch_with_options(
+        &self,
+        keys: Vec<String>,
+        action: &str,
+        body: Args,
+        signal: Option<Signal>,
+        options: BatchOptions,
+    ) -> Result<BatchResult> {
+        let broadcast = options.broadcast;
+        let group_address = options.group_address;
         if keys.is_empty() || !unique(&keys) {
             return Err(BleError::msg(
                 "Batch requires unique, nonempty fixture targets",
@@ -1871,6 +1942,7 @@ impl VerifiedController {
                 "Broadcast addresses the whole mesh, not a subset group",
             ));
         }
+        let persist_steady = options.persist_steady || action == "effect";
         let action = action.to_owned();
         let task_signal = signal.clone();
         self.serialize(signal, move |this| async move {
@@ -1879,7 +1951,7 @@ impl VerifiedController {
             let mut steady_batch = IndexMap::new();
             for light in &lights {
                 let state = this.read_state(light.address, signal).await?;
-                if state.mode != Mode::Effect {
+                if persist_steady && state.mode != Mode::Effect {
                     steady_batch.insert(light.key.clone(), state.clone());
                 }
                 prepared.push(this.prepare_packet(light, &action, &body, &state)?);

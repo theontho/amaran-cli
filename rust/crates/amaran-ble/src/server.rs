@@ -153,7 +153,7 @@ impl Drop for MutationGuard {
         live.in_flight_mutations = live.in_flight_mutations.saturating_sub(1);
         live.last_live_at = None;
         drop(live);
-        self.state.broadcast(SseEvent::changed("status"));
+        self.state.broadcast_changed("status");
     }
 }
 
@@ -163,6 +163,7 @@ struct AppState {
     programs: Arc<Programs>,
     dashboard: Arc<DashboardStore>,
     options: ServerOptions,
+    session_token: Option<String>,
     status_refresh: Mutex<Option<SharedStatus>>,
     live_refresh: Arc<Mutex<LiveRefreshState>>,
     monitoring: AtomicBool,
@@ -266,6 +267,11 @@ impl BleServer {
         ));
         let (events, _) = broadcast::channel(64);
         let (events_stop, _) = watch::channel(false);
+        let session_token = options
+            .api_key
+            .as_deref()
+            .filter(|key| !key.is_empty())
+            .map(session_token_for);
         Ok(Self {
             state: Arc::new(AppState {
                 controller,
@@ -273,6 +279,7 @@ impl BleServer {
                 programs,
                 dashboard,
                 options,
+                session_token,
                 status_refresh: Mutex::new(None),
                 live_refresh,
                 monitoring: AtomicBool::new(false),
@@ -409,7 +416,9 @@ async fn refresh_once(state: &AppState) -> Result<DashboardStatus> {
             live.last_live_at = Some(observed_at);
         }
     }
-    if let Some(event) = SseEvent::status(&saved) {
+    if state.events.receiver_count() > 0
+        && let Some(event) = SseEvent::status(&saved)
+    {
         state.broadcast(event);
     }
     state.ready_notify.notify_waiters();
@@ -635,7 +644,15 @@ fn fan_mode_field(body: &Args) -> Result<Option<Value>> {
 
 impl AppState {
     fn broadcast(&self, event: SseEvent) {
-        let _ = self.events.send(event);
+        if self.events.receiver_count() > 0 {
+            let _ = self.events.send(event);
+        }
+    }
+
+    fn broadcast_changed(&self, topic: &'static str) {
+        if self.events.receiver_count() > 0 {
+            let _ = self.events.send(SseEvent::changed(topic));
+        }
     }
 
     fn begin_mutation(self: &Arc<Self>) -> MutationGuard {
@@ -807,7 +824,7 @@ fn configured_api_key(state: &AppState) -> Option<&str> {
         .filter(|key| !key.is_empty())
 }
 
-fn has_valid_credentials(api_key: &str, headers: &HeaderMap) -> bool {
+fn has_valid_credentials(api_key: &str, session_token: Option<&str>, headers: &HeaderMap) -> bool {
     if let Some(auth) = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -817,9 +834,15 @@ fn has_valid_credentials(api_key: &str, headers: &HeaderMap) -> bool {
         return true;
     }
     if let Some(cookie) = cookie_value(headers, SESSION_COOKIE) {
-        let expected = session_token_for(api_key);
-        if constant_time_eq(cookie.as_bytes(), expected.as_bytes()) {
-            return true;
+        if let Some(expected) = session_token {
+            if constant_time_eq(cookie.as_bytes(), expected.as_bytes()) {
+                return true;
+            }
+        } else {
+            let expected = session_token_for(api_key);
+            if constant_time_eq(cookie.as_bytes(), expected.as_bytes()) {
+                return true;
+            }
         }
     }
     false
@@ -846,7 +869,7 @@ fn authorized(state: &AppState, method: &Method, route: &str, headers: &HeaderMa
     {
         return true;
     }
-    has_valid_credentials(key, headers)
+    has_valid_credentials(key, state.session_token.as_deref(), headers)
 }
 
 fn sse_response(state: &Arc<AppState>) -> Response {
@@ -971,6 +994,13 @@ fn parse_query_params(query: &str) -> Result<std::collections::BTreeMap<String, 
     Ok(map)
 }
 
+fn is_program_sample_route(route: &str) -> bool {
+    matches!(
+        captures(route, "/programs/").as_deref(),
+        Some([id, "sample"]) if !id.is_empty()
+    )
+}
+
 #[allow(clippy::too_many_lines)]
 async fn dispatch(
     state: &Arc<AppState>,
@@ -1026,8 +1056,9 @@ async fn dispatch(
     if route == "/dashboard/auth" {
         if get {
             let required = configured_api_key(state).is_some();
-            let authenticated =
-                configured_api_key(state).is_none_or(|key| has_valid_credentials(key, headers));
+            let authenticated = configured_api_key(state).is_none_or(|key| {
+                has_valid_credentials(key, state.session_token.as_deref(), headers)
+            });
             return ok(json!({
                 "authRequired": required,
                 "authenticated": authenticated
@@ -1054,7 +1085,14 @@ async fn dispatch(
                     .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
                 return Ok(response);
             }
-            let token = session_token_for(expected);
+            let computed;
+            let token = match state.session_token.as_deref() {
+                Some(token) => token,
+                None => {
+                    computed = session_token_for(expected);
+                    &computed
+                }
+            };
             let secure = if scheme == "https" { "; Secure" } else { "" };
             let cookie =
                 format!("{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/{secure}");
@@ -1076,9 +1114,11 @@ async fn dispatch(
     if route == "/events" && get {
         return Ok(sse_response(state));
     }
-    let _mutation_guard =
-        ((post || delete) && !route.starts_with("/dashboard/") && route != "/overrides")
-            .then(|| state.begin_mutation());
+    let _mutation_guard = ((post || delete)
+        && !route.starts_with("/dashboard/")
+        && route != "/overrides"
+        && !(post && is_program_sample_route(route)))
+    .then(|| state.begin_mutation());
     let accepts_html =
         header_text(header::ACCEPT).is_some_and(|accept| accept.contains("text/html"));
     if get && (route == "/dashboard" || (route == "/" && accepts_html)) {
@@ -1175,7 +1215,7 @@ async fn dispatch(
             .ok_or_else(|| BleError::msg("Circadian settings are unavailable"))?;
         let value = body.object(4096).await?;
         let updated = circadian.update_settings(value).await?;
-        state.broadcast(SseEvent::changed("circadian"));
+        state.broadcast_changed("circadian");
         return ok(updated);
     }
     if route == "/dashboard/circadian/tick" && post {
@@ -1186,7 +1226,7 @@ async fn dispatch(
             .filter(|circadian| circadian.supports_tick())
             .ok_or_else(|| BleError::msg("Circadian tick is unavailable"))?;
         let updated = circadian.tick().await?;
-        state.broadcast(SseEvent::changed("circadian"));
+        state.broadcast_changed("circadian");
         return ok(updated);
     }
     if route == "/dashboard/status" && get {
@@ -1370,7 +1410,7 @@ async fn dispatch(
             })
             .collect();
         if value.contains_key("minutes") {
-            state.broadcast(SseEvent::changed("overrides"));
+            state.broadcast_changed("overrides");
         }
         return ok(serialized);
     }
@@ -1407,7 +1447,7 @@ async fn dispatch(
                 .cancel_targets(std::slice::from_ref(&key))
                 .await;
             let result = controller.disconnect_light(&key)?;
-            state.broadcast(SseEvent::changed("metadata"));
+            state.broadcast_changed("metadata");
             return ok(result);
         }
         if let [key, "reconnect"] = parts.as_slice()
@@ -1421,7 +1461,7 @@ async fn dispatch(
             let result = controller
                 .reconnect_light(&key, force, Some(signal.clone()))
                 .await?;
-            state.broadcast(SseEvent::changed("metadata"));
+            state.broadcast_changed("metadata");
             return Ok(reply(
                 StatusCode::OK,
                 json!({

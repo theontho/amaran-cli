@@ -2152,4 +2152,137 @@ describe('LocalLibrary runtime dirty-checking and batched persistence', () => {
     expect(reloadedAbort.getSteady('desk')?.cct).toBe(3200);
     expect(reloadedAbort.getSteady('back')?.cct).toBe(3200);
   });
+
+  it('quantizes automatic hold persistence while keeping explicit override exact-ms precision', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'amaran-hold-quant-'));
+    dirs.push(dir);
+    const lib = new LocalLibrary(dir);
+    const file = path.join(dir, 'library.json');
+    const link = fakeLink();
+    for (const light of config.lights) {
+      const state = link.states.get(light.address);
+      if (state) {
+        state.sleep = false;
+        state.intensity = 500;
+      }
+    }
+    const ctrl = fastController(config, link, lib);
+    const sentinel = new Date('2000-01-01T00:00:00.000Z');
+    const resetMtime = () => utimesSync(file, sentinel, sentinel);
+
+    let now = 1_700_000_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+
+    // First manual command writes override (t0 + 30m) + steady state once.
+    await ctrl.execute('desk', 'brightness', { value: 50 });
+    const firstExpiry = lib.getOverride('desk');
+    expect(firstExpiry).toBe(now + 30 * 60_000);
+    resetMtime();
+
+    // Rapid repeated commands within the 60s quantize window must NOT rewrite library.json.
+    for (let i = 0; i < 20; i++) {
+      now += 500;
+      await ctrl.execute('desk', 'brightness', { value: 50 });
+    }
+    expect(statSync(file).mtimeMs).toBe(sentinel.getTime());
+    expect(lib.getOverride('desk')).toBe(firstExpiry);
+
+    // Once >= 60s elapses, automatic hold advances and persists.
+    now += 55_000;
+    await ctrl.execute('desk', 'brightness', { value: 50 });
+    expect(statSync(file).mtimeMs).toBeGreaterThan(sentinel.getTime());
+    const advancedExpiry = lib.getOverride('desk');
+    expect(advancedExpiry).toBe(now + 30 * 60_000);
+
+    // Never shortens an existing longer explicit override.
+    await ctrl.override(['desk'], 120);
+    const longExpiry = lib.getOverride('desk');
+    expect(longExpiry).toBe(now + 120 * 60_000);
+    resetMtime();
+    now += 120_000;
+    await ctrl.execute('desk', 'brightness', { value: 50 });
+    expect(lib.getOverride('desk')).toBe(longExpiry);
+    expect(statSync(file).mtimeMs).toBe(sentinel.getTime());
+
+    // Explicit override(replace=true) always persists exact ms precision immediately, even +500ms later.
+    now += 500;
+    await ctrl.override(['desk'], 10);
+    expect(lib.getOverride('desk')).toBe(now + 10 * 60_000);
+    expect(statSync(file).mtimeMs).toBeGreaterThan(sentinel.getTime());
+
+    // Short hold uses durationMs / 4 quantize threshold and refreshes immediately once expired.
+    ctrl.setManualOverrideMinutes(0.2); // 12_000ms -> quantizeGap = 3_000ms
+    await ctrl.override(['desk'], 0);
+    await ctrl.execute('desk', 'brightness', { value: 50 });
+    const shortExpiry = lib.getOverride('desk');
+    expect(shortExpiry).toBe(now + 12_000);
+    resetMtime();
+    now += 2_000;
+    await ctrl.execute('desk', 'brightness', { value: 50 });
+    expect(lib.getOverride('desk')).toBe(shortExpiry);
+    expect(statSync(file).mtimeMs).toBe(sentinel.getTime());
+    // Expire the short hold -> next command persists immediately.
+    now += 15_000;
+    await ctrl.execute('desk', 'brightness', { value: 50 });
+    expect(lib.getOverride('desk')).toBe(now + 12_000);
+    expect(statSync(file).mtimeMs).toBeGreaterThan(sentinel.getTime());
+  });
+
+  it('skips steady persistence on 2Hz media program frames and restores snapshot cleanly on mid-run stop', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'amaran-prog-zerofsync-'));
+    dirs.push(dir);
+    const lib = new LocalLibrary(dir);
+    const file = path.join(dir, 'library.json');
+    const link = fakeLink();
+    for (const light of config.lights) {
+      const state = link.states.get(light.address);
+      if (state) {
+        state.sleep = false;
+        state.cct = 4300;
+        state.intensity = 400;
+      }
+    }
+    const ctrl = fastController(config, link, lib);
+    // Pre-seed steady state on disk.
+    await ctrl.batch(['desk', 'back'], 'cct', { kelvin: 4300, brightness: 40 });
+    const steadyBefore = lib.getSteady('desk');
+
+    const { Programs } = await import('../ble/programs.js');
+    const programs = new Programs(ctrl, () => ['desk', 'back'], { timeScale: 0.01 });
+    const job = await programs.start({
+      kind: 'audio',
+      targets: 'all',
+      duration: 600,
+      source: { kind: 'samples', media: 'audio' },
+    });
+    const waitUntil = async (pred: () => boolean) => {
+      const end = Date.now() + 4000;
+      while (!pred()) {
+        if (Date.now() > end) throw new Error('Timed out');
+        await new Promise((r) => setTimeout(r, 2));
+      }
+    };
+    await waitUntil(() => programs.get(job.id).state === 'running');
+
+    const sentinel = new Date('2000-01-01T00:00:00.000Z');
+    utimesSync(file, sentinel, sentinel);
+
+    for (let i = 0; i < 6; i++) {
+      programs.sample(job.id, { rms: ((i % 5) + 1) / 5 });
+      await waitUntil(() => programs.get(job.id).frames >= i + 1);
+    }
+
+    // Zero library.json writes during media frames, and prior steady state was not overwritten.
+    expect(statSync(file).mtimeMs).toBe(sentinel.getTime());
+    expect(lib.getSteady('desk')?.intensity).toBe(steadyBefore?.intensity);
+
+    // Mid-run stop restores the pre-program snapshot cleanly.
+    const stopped = await programs.stop(job.id);
+    expect(stopped.state).toBe('cancelled');
+    expect(link.states.get(6)?.cct).toBe(4300);
+    expect(link.states.get(6)?.intensity).toBe(400);
+    expect(link.states.get(10)?.cct).toBe(4300);
+    expect(link.states.get(10)?.intensity).toBe(400);
+    await programs.close();
+  });
 });

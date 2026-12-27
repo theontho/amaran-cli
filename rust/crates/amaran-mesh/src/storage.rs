@@ -259,25 +259,33 @@ pub fn to_json_text<T: Serialize + ?Sized>(data: &T) -> Result<String> {
     Ok(text)
 }
 
-/// Atomically replaces `filename` with pretty JSON: writes
+/// Atomically replaces `filename` with `bytes`: writes
 /// `<filename>.<pid>.tmp` (mode 0600, must not exist), fsyncs it, renames
 /// it over the target and fsyncs the directory. Parent directories are
 /// created with mode 0700.
-pub fn atomic_json<T: Serialize + ?Sized>(filename: &Path, data: &T) -> Result<()> {
+pub fn atomic_write(filename: &Path, bytes: &[u8]) -> Result<()> {
     let directory = filename.parent().unwrap_or(Path::new("."));
     create_dir_private(directory)?;
     let mut temporary = filename.as_os_str().to_owned();
     temporary.push(format!(".{}.tmp", std::process::id()));
     let temporary = PathBuf::from(temporary);
-    let text = to_json_text(data)?;
     {
         let mut file = create_new_private(&temporary)?;
-        file.write_all(text.as_bytes())?;
+        file.write_all(bytes)?;
         file.sync_all()?;
     }
     fs::rename(&temporary, filename)?;
     File::open(directory)?.sync_all()?;
     Ok(())
+}
+
+/// Atomically replaces `filename` with pretty JSON: writes
+/// `<filename>.<pid>.tmp` (mode 0600, must not exist), fsyncs it, renames
+/// it over the target and fsyncs the directory. Parent directories are
+/// created with mode 0700.
+pub fn atomic_json<T: Serialize + ?Sized>(filename: &Path, data: &T) -> Result<()> {
+    let text = to_json_text(data)?;
+    atomic_write(filename, text.as_bytes())
 }
 
 /// Highest value `next` may take: one past the last 24-bit sequence number.

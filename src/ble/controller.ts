@@ -13,7 +13,7 @@ import {
   WHITE_EFFECTS,
 } from './effects.js';
 import { describeFan, FanSettingSchema, FanStateSchema } from './fan.js';
-import type { LocalLibrary, SteadyHistory } from './library.js';
+import type { LocalLibrary, RuntimeUpdate, SteadyHistory } from './library.js';
 import { NativeGroups } from './nativeGroups.js';
 import type { UnprovisionedDevice } from './provisioning.js';
 import type { ProductInfo } from './settings.js';
@@ -189,6 +189,9 @@ interface Prepared {
   payload: Buffer;
   expected: Partial<FixtureState>;
 }
+export interface BatchOptions {
+  persistSteady?: boolean;
+}
 export interface BatchResult {
   delivery: 'mesh-broadcast' | 'native-group' | 'batched-unicast';
   states: Record<string, FixtureState>;
@@ -359,28 +362,51 @@ export class VerifiedController {
     clearAutomaticOff = true,
     steady?: Record<string, FixtureState>
   ): void {
-    const until = minutes === null ? NO_EXPIRY : minutes === 0 ? 0 : Date.now() + Math.round(minutes * 60_000);
-    const overrides: Record<string, number> = {};
+    const now = Date.now();
+    const durationMs = minutes === null || minutes === 0 ? 0 : Math.round(minutes * 60_000);
+    const until = minutes === null ? NO_EXPIRY : minutes === 0 ? 0 : now + durationMs;
+    const quantizeGap = !replace && durationMs > 0 ? Math.min(60_000, Math.floor(durationMs / 4)) : 0;
+    const nextOverrides: Record<string, number> = {};
+    const persistOverrides: Record<string, number> = {};
     const automaticOff: Record<string, boolean> = {};
     for (const key of keys) {
-      if (clearAutomaticOff) automaticOff[key] = false;
-      const current = this.history?.getOverride?.(key) ?? this.manualOverrides.get(key) ?? 0;
-      overrides[key] = replace ? until : Math.max(until, current);
+      if (clearAutomaticOff && this.isAutomaticOff(key)) automaticOff[key] = false;
+      const stored = this.history?.getOverride?.(key);
+      const current = stored ?? this.manualOverrides.get(key) ?? 0;
+      let next: number;
+      if (replace) {
+        next = until;
+      } else if (minutes === null) {
+        next = NO_EXPIRY;
+      } else if (durationMs === 0) {
+        next = current;
+      } else if (current === 0 || current < now || until - current >= quantizeGap) {
+        next = Math.max(until, current);
+      } else {
+        next = current;
+      }
+      nextOverrides[key] = next;
+      if (replace || stored !== next) persistOverrides[key] = next;
     }
+    const hasSteady = Boolean(steady && Object.keys(steady).length);
+    const hasOverrides = Object.keys(persistOverrides).length > 0;
+    const hasAutomaticOff = Object.keys(automaticOff).length > 0;
     if (this.history?.updateRuntime) {
-      this.history.updateRuntime({
-        ...(steady && Object.keys(steady).length ? { steady } : {}),
-        overrides,
-        ...(clearAutomaticOff ? { automaticOff } : {}),
-      });
+      if (hasSteady || hasOverrides || hasAutomaticOff) {
+        const patch: RuntimeUpdate = {};
+        if (hasSteady && steady) patch.steady = steady;
+        if (hasOverrides) patch.overrides = persistOverrides;
+        if (hasAutomaticOff) patch.automaticOff = automaticOff;
+        this.history.updateRuntime(patch);
+      }
     } else {
-      if (steady) {
+      if (hasSteady && steady) {
         if (this.history?.saveSteadyBatch) this.history.saveSteadyBatch(steady);
         else for (const [key, state] of Object.entries(steady)) this.history?.saveSteady(key, state);
       }
       for (const key of keys) {
-        if (clearAutomaticOff) this.history?.setAutomaticOff?.(key, false);
-        this.history?.setOverride?.(key, overrides[key]);
+        if (clearAutomaticOff && this.isAutomaticOff(key)) this.history?.setAutomaticOff?.(key, false);
+        if (Object.hasOwn(persistOverrides, key)) this.history?.setOverride?.(key, persistOverrides[key]);
       }
     }
     if (steady) {
@@ -388,7 +414,7 @@ export class VerifiedController {
     }
     for (const key of keys) {
       if (clearAutomaticOff) this.automaticOff.delete(key);
-      this.manualOverrides.set(key, overrides[key]);
+      this.manualOverrides.set(key, nextOverrides[key]);
     }
   }
   private persistSteadyBatch(steady: Record<string, FixtureState>): void {
@@ -644,7 +670,8 @@ export class VerifiedController {
     body: Record<string, unknown>,
     broadcast = false,
     signal?: AbortSignal,
-    groupAddress?: number
+    groupAddress?: number,
+    options?: BatchOptions
   ): Promise<BatchResult> {
     if (!keys.length || new Set(keys).size !== keys.length)
       throw new Error('Batch requires unique, nonempty fixture targets');
@@ -658,12 +685,13 @@ export class VerifiedController {
     }
     if (broadcast && lights.length !== this.connectedLightKeys().length)
       throw new Error('Broadcast addresses the whole mesh, not a subset group');
+    const persistSteady = options?.persistSteady !== false || action === 'effect';
     return this.serialize(async () => {
       const prepared: Prepared[] = [];
       const steadyBatch: Record<string, FixtureState> = {};
       for (const light of lights) {
         const previous = await this.readWithReconnect(light.address, signal);
-        if (previous.mode !== 'effect') steadyBatch[light.key] = previous;
+        if (persistSteady && previous.mode !== 'effect') steadyBatch[light.key] = previous;
         prepared.push(this.preparePacket(light, action, body, previous));
       }
       if (broadcast && !prepared.every((item) => item.payload.equals(prepared[0].payload))) {
@@ -672,7 +700,7 @@ export class VerifiedController {
         );
       }
       signal?.throwIfAborted();
-      this.hold(keys, this.defaultManualOverrideMinutes, false, true, steadyBatch);
+      this.hold(keys, this.defaultManualOverrideMinutes, false, true, persistSteady ? steadyBatch : undefined);
       const native = groupAddress !== undefined && prepared.every((item) => item.payload.equals(prepared[0].payload));
       if (
         groupAddress !== undefined &&
