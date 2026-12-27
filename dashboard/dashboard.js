@@ -16,7 +16,7 @@ let health,
   pollIntervalCurrentMs = 0,
   authRequired = false,
   circadianSettingsDirty = false,
-  circadianDirty = false,
+  circadianFetchDirty = false,
   statusLive = false,
   statusRefreshing = false,
   circadianRefreshing = false,
@@ -1824,7 +1824,7 @@ async function refreshStatus(withOverrides = true) {
 }
 async function refreshCircadian() {
   if (circadianRefreshing) return;
-  circadianDirty = false;
+  circadianFetchDirty = false;
   circadianRefreshing = true;
   try {
     circadian = await api('/dashboard/circadian', { timeoutMs: 8000 });
@@ -2143,12 +2143,12 @@ function runPollTick() {
   refreshMetadata().catch((error) => log('Metadata refresh failed', { error: error.message }));
   if (sseConnected) {
     if (isCircadianView()) void refreshCircadian();
-    else circadianDirty = true;
+    else circadianFetchDirty = true;
     return;
   }
   if (!hasActiveSliders()) void refreshStatus();
   if (!browserUi() || isCircadianView()) void refreshCircadian();
-  else circadianDirty = true;
+  else circadianFetchDirty = true;
   void refreshOverrides();
 }
 function syncPolling(forceRestart = false) {
@@ -2180,7 +2180,7 @@ function handleVisibilityChange() {
   refreshMetadata().catch((error) => log('Metadata refresh failed', { error: error.message }));
   if (!hasActiveSliders()) void refreshStatus(false);
   void refreshOverrides();
-  if (isCircadianView() || circadianDirty) void refreshCircadian();
+  if (isCircadianView() || circadianFetchDirty) void refreshCircadian();
 }
 function closeEventStream() {
   if (eventStream) {
@@ -2218,7 +2218,7 @@ function connectEventStream() {
         const payload = JSON.parse(event.data);
         if (payload.topic === 'circadian') {
           if (!browserUi() || isCircadianView()) void refreshCircadian();
-          else circadianDirty = true;
+          else circadianFetchDirty = true;
         } else if (payload.topic === 'overrides') void refreshOverrides();
         else if (payload.topic === 'metadata') void refreshMetadata();
         else if (!hasActiveSliders()) void refreshStatus();
