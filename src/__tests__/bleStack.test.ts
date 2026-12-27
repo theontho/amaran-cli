@@ -1,7 +1,8 @@
 import { mkdtempSync, readFileSync, rmSync, statSync, utimesSync } from 'node:fs';
-import http from 'node:http';
+import http, { type IncomingMessage } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Command } from 'commander';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -13,7 +14,7 @@ import { DashboardStore } from '../ble/dashboard.js';
 import { EFFECTS, effectPacket } from '../ble/effects.js';
 import { LocalLibrary } from '../ble/library.js';
 import { packet } from '../ble/packets.js';
-import { createBleServer } from '../ble/server.js';
+import { bodyOf, createBleServer } from '../ble/server.js';
 import { decodeProductInfo } from '../ble/settings.js';
 import { atomicJson, type MeshConfig, MeshConfigSchema, SequenceStore } from '../ble/storage.js';
 import {
@@ -2499,6 +2500,61 @@ describe('LocalLibrary runtime dirty-checking and batched persistence', () => {
       expect(String(nil.body.error)).toContain('Expected a JSON object');
     } finally {
       server.stopMonitoring();
+      server.close();
+      server.closeAllConnections();
+    }
+  });
+
+  it('rejects bodyOf immediately on premature request destruction without aborted/error events', async () => {
+    const partial = Object.assign(new Readable({ read: () => undefined }), {
+      complete: false,
+    }) as unknown as IncomingMessage;
+    const pending = bodyOf(partial);
+    (partial as unknown as Readable).push('{"targets":["desk"');
+    (partial as unknown as Readable).destroy();
+    await expect(pending).rejects.toThrow('Request aborted');
+    expect(partial.listenerCount('data')).toBe(0);
+    expect(partial.listenerCount('end')).toBe(0);
+    expect(partial.listenerCount('error')).toBe(0);
+    expect(partial.listenerCount('aborted')).toBe(0);
+    expect(partial.listenerCount('close')).toBe(0);
+
+    const alreadyDestroyed = Object.assign(new Readable({ read: () => undefined }), {
+      complete: false,
+    }) as unknown as IncomingMessage;
+    (alreadyDestroyed as unknown as Readable).destroy();
+    await expect(bodyOf(alreadyDestroyed)).rejects.toThrow('Request aborted');
+    expect(alreadyDestroyed.listenerCount('close')).toBe(0);
+  });
+
+  it('responds with Connection: close when GET /events arrives during shutdown', async () => {
+    const server = createBleServer(fastController(config, fakeLink(), new LocalLibrary()), new LocalLibrary(), {
+      monitor: false,
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+    try {
+      server.closeStreams();
+      const response = await new Promise<{ status: number; connection: string | undefined; body: string }>(
+        (resolve, reject) => {
+          const req = http.get(`http://127.0.0.1:${port}/events`, (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (chunk: Buffer) => chunks.push(chunk));
+            res.on('end', () =>
+              resolve({
+                status: res.statusCode ?? 0,
+                connection: res.headers.connection,
+                body: Buffer.concat(chunks).toString('utf8'),
+              })
+            );
+          });
+          req.once('error', reject);
+        }
+      );
+      expect(response.status).toBe(200);
+      expect(response.connection).toBe('close');
+      expect(response.body).toBe('');
+    } finally {
       server.close();
       server.closeAllConnections();
     }

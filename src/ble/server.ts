@@ -25,7 +25,7 @@ import { Programs } from './programs.js';
 import type { MeshConfig } from './storage.js';
 import { parseFanMode, validateFanRpm } from './telink.js';
 
-function bodyOf(request: IncomingMessage, maximum = 4096): Promise<Record<string, unknown>> {
+export function bodyOf(request: IncomingMessage, maximum = 4096): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     let size = 0;
     let first: Buffer | undefined;
@@ -37,6 +37,7 @@ function bodyOf(request: IncomingMessage, maximum = 4096): Promise<Record<string
       request.removeListener('end', onEnd);
       request.removeListener('error', onError);
       request.removeListener('aborted', onAborted);
+      request.removeListener('close', onClose);
     };
 
     const fail = (error: unknown) => {
@@ -82,11 +83,20 @@ function bodyOf(request: IncomingMessage, maximum = 4096): Promise<Record<string
 
     const onError = (error: Error) => fail(error);
     const onAborted = () => fail(new Error('Request aborted'));
+    const onClose = () => {
+      if (!request.complete) fail(new Error('Request aborted'));
+    };
+
+    if (request.destroyed && !request.complete) {
+      fail(new Error('Request aborted'));
+      return;
+    }
 
     request.on('data', onData);
     request.once('end', onEnd);
     request.once('error', onError);
     request.once('aborted', onAborted);
+    request.once('close', onClose);
   });
 }
 
@@ -632,19 +642,22 @@ export function createBleServer(
         }
       }
       if (request.method === 'GET' && route === '/events') {
-        request.setTimeout(0);
-        response.setTimeout(0);
+        const closing = streamsClosed;
+        if (!closing) {
+          request.setTimeout(0);
+          response.setTimeout(0);
+        }
         response.writeHead(200, {
           'content-type': 'text/event-stream; charset=utf-8',
           'cache-control': 'no-cache',
-          connection: 'keep-alive',
+          connection: closing ? 'close' : 'keep-alive',
           'x-accel-buffering': 'no',
           'content-security-policy': CSP_HEADER,
           'referrer-policy': 'no-referrer',
           'x-content-type-options': 'nosniff',
           'x-frame-options': 'DENY',
         });
-        if (streamsClosed) {
+        if (closing) {
           response.end();
           return;
         }
