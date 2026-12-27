@@ -47,7 +47,7 @@ let health,
   statusRefreshing = false,
   circadianRefreshing = false,
   metadataRefreshing = false,
-  circadianDirty = false,
+  circadianRenderDirty = false,
   circadianTargetsDirty = false,
   fixturesInfoDirty = false,
   capabilitiesDirty = false,
@@ -625,11 +625,11 @@ async function flushSliderChannel(ch) {
 function renderCircadian() {
   if (!circadian) return;
   if (!isPanelVisible('circadian')) {
-    circadianDirty = true;
+    circadianRenderDirty = true;
     circadianTargetsDirty = true;
     return;
   }
-  circadianDirty = false;
+  circadianRenderDirty = false;
   const service = circadian.service,
     current = circadian.current,
     schedule = circadian.schedule;
@@ -2253,7 +2253,7 @@ function renderConnection() {
       if (appliedEl?.textContent.startsWith('Applied '))
         appliedEl.textContent = 'Last known · ' + appliedEl.textContent;
     } else if (circadian) {
-      circadianDirty = true;
+      circadianRenderDirty = true;
     }
   }
   renderCircadianMaxControls();
@@ -2304,7 +2304,7 @@ async function refreshCircadian() {
     for (const key of cardNodes.keys()) syncCardCircadian(key);
     renderConnection();
   } catch (error) {
-    circadianDirty = false;
+    circadianRenderDirty = false;
     $('circadian-active').textContent = 'Unavailable';
     statusClass($('circadian-active'), 'bad');
     $('circadian-bounds').textContent = error.message;
@@ -3317,7 +3317,7 @@ function notify(label, value, ts) {
 }
 function flushVisiblePanel(name) {
   if (name === 'circadian') {
-    if (circadianDirty) renderCircadian();
+    if (circadianRenderDirty) renderCircadian();
     else if (circadianTargetsDirty) renderCircadianTargetsTable();
   } else if (name === 'system') {
     if (fixturesInfoDirty) renderFixturesInfoTable();
