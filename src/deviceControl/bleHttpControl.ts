@@ -1,7 +1,73 @@
+import http from 'node:http';
+import type https from 'node:https';
 import { z } from 'zod';
 import { FanStateSchema, FanStatesSchema } from '../ble/fan.js';
 import { parseFanMode, validateFanRpm } from '../ble/telink.js';
 import type { CommandArgs, CommandCallback, Device } from './types.js';
+
+const DEFAULT_GLOBAL_FETCH = globalThis.fetch;
+
+const UnknownRecordSchema = z.record(z.unknown());
+const DashboardLightingResultSchema = z.object({ lighting: UnknownRecordSchema.optional() });
+const AutoCctResultSchema = z.discriminatedUnion('skipped', [
+  z.object({
+    skipped: z.literal(true),
+    reason: z.enum(['disconnected', 'manual-override', 'light-off', 'thermal-protection', 'stopped-cooling']),
+  }),
+  z.object({ skipped: z.literal(false), strategy: z.enum(['cct', 'hsi', 'off']), state: z.unknown() }),
+]);
+const BleLightsArraySchema = z.array(
+  z
+    .object({
+      key: z.string().min(1),
+      name: z.string().min(1),
+      mac: z.string().optional(),
+      address: z.number().optional(),
+      model: z.string().optional(),
+      disconnected: z.boolean().optional(),
+      capabilities: UnknownRecordSchema.optional(),
+    })
+    .passthrough()
+);
+const BleFeaturesSchema = z.record(z.boolean());
+const BleGroupsArraySchema = z.array(z.object({ id: z.string(), name: z.string(), members: z.array(z.string()) }));
+const BleLightStateSchema = z.object({
+  sleep: z.boolean(),
+  intensity: z.number().min(0).max(1000),
+  mode: z.enum(['cct', 'hsi', 'effect']),
+  cct: z.number().optional(),
+  gm: z.number().optional(),
+  hue: z.number().optional(),
+  sat: z.number().optional(),
+  effect: z.string().optional(),
+  frequency: z.number().optional(),
+  speed: z.number().optional(),
+  palette: z.number().optional(),
+  observedAt: z.string(),
+});
+const COMMAND_FEATURE_MAP: Record<string, string> = {
+  gm: 'gm',
+  fan: 'fan',
+  color: 'color',
+  effect: 'effects',
+  'effect-speed': 'effects',
+  'effect-animation-speed': 'effects',
+  'effect-intensity': 'effects',
+  'effect-stop': 'effects',
+  'effect-trigger': 'effectTrigger',
+  'increment-cct': 'relative',
+  'increment-brightness': 'relative',
+};
+const UNREACHABLE_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ECONNABORTED',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ENOTFOUND',
+  'EPIPE',
+  'ETIMEDOUT',
+]);
 
 interface BleLight {
   key: string;
@@ -41,6 +107,8 @@ export default class BleHttpController {
   private devices: Device[] = [];
   private features: NonNullable<BleLightsResponse['features']> = {};
   private initialHealth?: BleLightsResponse;
+  private httpAgent?: http.Agent;
+  private httpsAgent?: https.Agent;
 
   constructor(baseUrl = DEFAULT_BLE_URL, apiKey?: string) {
     this.baseUrl = trimTrailingSlashes(baseUrl);
@@ -49,12 +117,20 @@ export default class BleHttpController {
 
   static async connect(baseUrl?: string, apiKey?: string): Promise<BleHttpController> {
     const controller = new BleHttpController(baseUrl, apiKey);
-    await controller.refreshDevices();
+    try {
+      await controller.refreshDevices();
+    } catch (error) {
+      await controller.disconnect();
+      throw error;
+    }
     return controller;
   }
 
   public async disconnect(): Promise<void> {
-    return;
+    this.httpAgent?.destroy();
+    this.httpAgent = undefined;
+    this.httpsAgent?.destroy();
+    this.httpsAgent = undefined;
   }
 
   public getDevices(): Device[] {
@@ -93,7 +169,7 @@ export default class BleHttpController {
     if (response.ok !== true) {
       return null;
     }
-    const result = z.object({ lighting: z.record(z.unknown()).optional() }).parse(response.result ?? {});
+    const result = DashboardLightingResultSchema.parse(response.result ?? {});
     const lighting = result.lighting ?? {};
     const configs = new Map<string, Record<string, unknown>>();
 
@@ -200,15 +276,7 @@ export default class BleHttpController {
         body: JSON.stringify(this.cctBody(cct, intensity)),
       });
       if (response.ok !== true) throw new Error(response.error || 'Automatic CCT failed');
-      const result = z
-        .discriminatedUnion('skipped', [
-          z.object({
-            skipped: z.literal(true),
-            reason: z.enum(['disconnected', 'manual-override', 'light-off', 'thermal-protection', 'stopped-cooling']),
-          }),
-          z.object({ skipped: z.literal(false), strategy: z.enum(['cct', 'hsi', 'off']), state: z.unknown() }),
-        ])
-        .parse(response.result);
+      const result = AutoCctResultSchema.parse(response.result);
       if (!result.skipped && response.verified !== true) throw new Error('Automatic CCT was not verified');
       if (!result.skipped) {
         const state = this.stateRecord(result.state);
@@ -453,7 +521,7 @@ export default class BleHttpController {
           callback?.(
             success,
             message,
-            success ? { data: { ...device, ...capabilities, ...z.record(z.unknown()).parse(state) } } : undefined
+            success ? { data: { ...device, ...capabilities, ...UnknownRecordSchema.parse(state) } } : undefined
           );
         },
         true
@@ -788,22 +856,8 @@ export default class BleHttpController {
       throw new Error(response.error || 'BLE backend returned an error');
     }
     this.initialHealth = response;
-    const lights = z
-      .array(
-        z
-          .object({
-            key: z.string().min(1),
-            name: z.string().min(1),
-            mac: z.string().optional(),
-            address: z.number().optional(),
-            model: z.string().optional(),
-            disconnected: z.boolean().optional(),
-            capabilities: z.record(z.unknown()).optional(),
-          })
-          .passthrough()
-      )
-      .parse(response.lights);
-    this.features = z.record(z.boolean()).parse(response.features ?? {});
+    const lights = BleLightsArraySchema.parse(response.lights);
+    this.features = BleFeaturesSchema.parse(response.features ?? {});
     this.devices = lights.map((light) => ({
       ...light,
       id: light.key,
@@ -813,9 +867,7 @@ export default class BleHttpController {
       device_type: 'ble-light',
       backend: 'ble',
     }));
-    const groups = z
-      .array(z.object({ id: z.string(), name: z.string(), members: z.array(z.string()) }))
-      .parse(response.groups ?? []);
+    const groups = BleGroupsArraySchema.parse(response.groups ?? []);
     this.devices.push(
       ...groups.map((group) => ({
         ...group,
@@ -1002,12 +1054,202 @@ export default class BleHttpController {
     }
   }
 
+  private getHttpAgent(): http.Agent {
+    this.httpAgent ??= new http.Agent({
+      keepAlive: true,
+      keepAliveMsecs: 1000,
+      maxSockets: 8,
+      maxFreeSockets: 4,
+    });
+    return this.httpAgent;
+  }
+
+  private async getHttpsAgent(): Promise<https.Agent> {
+    if (!this.httpsAgent) {
+      const httpsModule = await import('node:https');
+      this.httpsAgent = new httpsModule.Agent({
+        keepAlive: true,
+        keepAliveMsecs: 1000,
+        maxSockets: 8,
+        maxFreeSockets: 4,
+      });
+    }
+    return this.httpsAgent;
+  }
+
+  private async nodeHttpRequest(
+    url: string,
+    method: string,
+    headers: Record<string, string>,
+    body: string | undefined,
+    timeoutMs: number,
+    signal?: AbortSignal | null,
+    allowReusedSocketRetry = false
+  ): Promise<{ status: number; raw: string }> {
+    const parsedUrl = new URL(url);
+    const isHttps = parsedUrl.protocol === 'https:';
+    const requestFn = isHttps ? (await import('node:https')).request : http.request;
+    const agent = isHttps ? await this.getHttpsAgent() : this.getHttpAgent();
+
+    const requestHeaders: Record<string, string> = {
+      ...headers,
+      connection: 'keep-alive',
+    };
+    if (body !== undefined) {
+      requestHeaders['content-length'] = String(Buffer.byteLength(body, 'utf8'));
+    }
+
+    return new Promise<{ status: number; raw: string }>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new Error(`BLE backend request aborted: ${url}`));
+        return;
+      }
+
+      let settled = false;
+      let timedOut = false;
+      let aborted = false;
+      let responseReceived = false;
+
+      const finishResolve = (result: { status: number; raw: string }) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(result);
+      };
+
+      const finishReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+
+      const req = requestFn(
+        parsedUrl,
+        {
+          method,
+          headers: requestHeaders,
+          agent,
+        },
+        (res) => {
+          responseReceived = true;
+          const chunks: Buffer[] = [];
+          res.on('data', (chunk: Buffer | string) => {
+            chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+          });
+          res.on('end', () => {
+            // Unref idle keep-alive sockets so short-lived CLI processes exit immediately.
+            res.socket?.unref();
+            finishResolve({
+              status: res.statusCode ?? 0,
+              raw: Buffer.concat(chunks).toString('utf8'),
+            });
+          });
+          res.on('error', (err) => {
+            res.socket?.unref();
+            if (timedOut) {
+              finishReject(new Error(`BLE backend request timed out after ${timeoutMs}ms: ${url}`));
+            } else if (aborted) {
+              finishReject(new Error(`BLE backend request aborted: ${url}`));
+            } else {
+              finishReject(new Error(this.formatNodeRequestError(url, err)));
+            }
+          });
+          res.on('close', () => {
+            if (!settled && !res.complete) {
+              res.socket?.unref();
+              if (timedOut) {
+                finishReject(new Error(`BLE backend request timed out after ${timeoutMs}ms: ${url}`));
+              } else if (aborted) {
+                finishReject(new Error(`BLE backend request aborted: ${url}`));
+              } else {
+                finishReject(
+                  new Error(this.formatNodeRequestError(url, new Error('response stream closed before completion')))
+                );
+              }
+            }
+          });
+        }
+      );
+
+      req.on('socket', (socket) => {
+        socket.ref();
+      });
+
+      const onAbort = () => {
+        aborted = true;
+        req.destroy();
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      const timer = setTimeout(() => {
+        timedOut = true;
+        req.destroy();
+      }, timeoutMs);
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+      };
+
+      req.on('error', (err: NodeJS.ErrnoException) => {
+        if (timedOut) {
+          finishReject(new Error(`BLE backend request timed out after ${timeoutMs}ms: ${url}`));
+          return;
+        }
+        if (aborted) {
+          finishReject(new Error(`BLE backend request aborted: ${url}`));
+          return;
+        }
+        if (
+          allowReusedSocketRetry &&
+          !responseReceived &&
+          req.reusedSocket &&
+          (err.code === 'ECONNRESET' || err.code === 'EPIPE')
+        ) {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          this.nodeHttpRequest(url, method, headers, body, timeoutMs, signal, false).then(resolve, reject);
+          return;
+        }
+        finishReject(new Error(this.formatNodeRequestError(url, err)));
+      });
+
+      if (body !== undefined) {
+        req.end(body);
+      } else {
+        req.end();
+      }
+    });
+  }
+
   private async request<T>(path: string, init: RequestInit, timeoutMs = REQUEST_TIMEOUT_MS): Promise<T> {
     const headers: Record<string, string> = { ...(init.body ? { 'content-type': 'application/json' } : {}) };
     if (this.apiKey) {
       headers.authorization = `Bearer ${this.apiKey}`;
     }
     const url = `${this.baseUrl}${path}`;
+
+    // Use native node:http(s) keep-alive client by default to avoid lazy-booting undici (+7-8 MB RSS, +20-40ms).
+    // If a test replaces/spies on globalThis.fetch, honor the injected fetch so fetch-mock tests keep working.
+    if (globalThis.fetch === DEFAULT_GLOBAL_FETCH) {
+      const method = (init.method ?? 'GET').toUpperCase();
+      const body = typeof init.body === 'string' ? init.body : undefined;
+      const { status, raw } = await this.nodeHttpRequest(
+        url,
+        method,
+        headers,
+        body,
+        timeoutMs,
+        init.signal,
+        method === 'GET'
+      );
+      const data = this.parseResponseBody<T>(status === 204 && !raw ? '{"ok":true}' : raw, status, url);
+      if (status < 200 || status >= 300) throw new Error(data.error || `BLE backend HTTP ${status}`);
+      return data;
+    }
+
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -1029,6 +1271,16 @@ export default class BleHttpController {
     } finally {
       clearTimeout(timeout);
     }
+  }
+
+  private formatNodeRequestError(url: string, error: NodeJS.ErrnoException): string {
+    if (error.code && UNREACHABLE_ERROR_CODES.has(error.code)) {
+      return `Unable to reach BLE backend at ${url}. Make sure the BLE service is running.`;
+    }
+    if (error.message === 'socket hang up') {
+      return `Unable to reach BLE backend at ${url}. Make sure the BLE service is running.`;
+    }
+    return `Unable to reach BLE backend at ${url}: ${error.message}`;
   }
 
   private formatRequestError(url: string, error: unknown): string {
@@ -1064,20 +1316,7 @@ export default class BleHttpController {
   }
 
   private supportsCommand(command: string): boolean {
-    const feature: Record<string, string> = {
-      gm: 'gm',
-      fan: 'fan',
-      color: 'color',
-      effect: 'effects',
-      'effect-speed': 'effects',
-      'effect-animation-speed': 'effects',
-      'effect-intensity': 'effects',
-      'effect-stop': 'effects',
-      'effect-trigger': 'effectTrigger',
-      'increment-cct': 'relative',
-      'increment-brightness': 'relative',
-    };
-    return !Object.hasOwn(feature, command) || this.features[feature[command]] === true;
+    return !Object.hasOwn(COMMAND_FEATURE_MAP, command) || this.features[COMMAND_FEATURE_MAP[command]] === true;
   }
 
   private apiIntensityToPercent(intensity: number): number {
@@ -1087,22 +1326,7 @@ export default class BleHttpController {
   }
 
   private stateRecord(value: unknown): Record<string, unknown> {
-    const state = z
-      .object({
-        sleep: z.boolean(),
-        intensity: z.number().min(0).max(1000),
-        mode: z.enum(['cct', 'hsi', 'effect']),
-        cct: z.number().optional(),
-        gm: z.number().optional(),
-        hue: z.number().optional(),
-        sat: z.number().optional(),
-        effect: z.string().optional(),
-        frequency: z.number().optional(),
-        speed: z.number().optional(),
-        palette: z.number().optional(),
-        observedAt: z.string(),
-      })
-      .parse(value);
+    const state = BleLightStateSchema.parse(value);
     return { ...state, work_mode: state.mode, effect_type: state.effect, effect_name: state.effect };
   }
 
@@ -1123,9 +1347,9 @@ export default class BleHttpController {
       if (response.ok !== true) throw new Error(response.error || 'BLE state query failed');
       if (group) {
         const members = Object.fromEntries(
-          Object.entries(z.record(z.unknown()).parse(response.result)).map(([key, value]) => {
+          Object.entries(UnknownRecordSchema.parse(response.result)).map(([key, value]) => {
             const device = this.devices.find((entry) => entry.node_id === key);
-            const caps = z.record(z.unknown()).parse(device?.capabilities ?? {});
+            const caps = UnknownRecordSchema.parse(device?.capabilities ?? {});
             return [key, { ...caps, ...this.stateRecord(value) }];
           })
         );

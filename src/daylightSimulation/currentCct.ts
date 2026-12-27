@@ -6,7 +6,8 @@ import {
   EXTERNAL_FETCH_TIMEOUT_MS,
   VALIDATION_RANGES,
 } from './constants.js';
-import { getLocationFromIP, type Location } from './geoipUtil.js';
+import type { Location } from './geoipUtil.js';
+import * as geoipUtil from './geoipUtil.js';
 import { interpolateMaxLux, parseMaxLuxMap } from './mathUtil.js';
 import { parseCloudCover, parseStrictNumber } from './parseUtils.js';
 import type { CCTOptions, CCTResult, CircadianConfig, MaxLuxCalibration, WeatherOptions } from './types.js';
@@ -151,17 +152,31 @@ async function resolveLocation(
     return { lat: config.latitude, lon: config.longitude, source: 'config' };
   }
 
-  let ip = options.ip;
-  if (!ip) {
-    try {
-      const data = await (deps.fetchJson ?? fetchJson)('https://api.ipify.org?format=json');
-      ip = readIp(data);
-    } catch (_err) {
-      ip = '127.0.0.1';
+  const lookupFn = Object.hasOwn(geoipUtil, 'lookupLocationFromIP') ? geoipUtil.lookupLocationFromIP : undefined;
+  if (deps.getLocationFromIP || deps.fetchJson || typeof lookupFn !== 'function') {
+    let ip = options.ip;
+    if (!ip) {
+      try {
+        const data = await (deps.fetchJson ?? fetchJson)('https://api.ipify.org?format=json');
+        ip = readIp(data);
+      } catch (_err) {
+        ip = '127.0.0.1';
+      }
     }
+
+    const location = (deps.getLocationFromIP ?? geoipUtil.getLocationFromIP)(ip);
+    if (!location?.ll) {
+      throw new Error(
+        'Could not determine location from IP. Use --lat and --lon to specify manually, or set defaults with: amaran config --lat <lat> --lon <lon>'
+      );
+    }
+
+    const [lat, lon] = location.ll;
+    validateLocation(lat, lon);
+    return { lat, lon, source: `geoip (${ip})` };
   }
 
-  const location = (deps.getLocationFromIP ?? getLocationFromIP)(ip);
+  const location = await lookupFn(options.ip);
   if (!location?.ll) {
     throw new Error(
       'Could not determine location from IP. Use --lat and --lon to specify manually, or set defaults with: amaran config --lat <lat> --lon <lon>'
@@ -170,7 +185,7 @@ async function resolveLocation(
 
   const [lat, lon] = location.ll;
   validateLocation(lat, lon);
-  return { lat, lon, source: `geoip (${ip})` };
+  return { lat, lon, source: `geoip (${options.ip || location.ip || 'auto'})` };
 }
 
 function resolveCurveType(

@@ -1,7 +1,7 @@
 import chalk from 'chalk';
 import type { Command } from 'commander';
 import { CURVE_HELP_TEXT, DEFAULT_CURVE } from '../../daylightSimulation/constants.js';
-import { ScheduleMaker } from '../../daylightSimulation/scheduleMaker.js';
+import type { Schedule } from '../../daylightSimulation/scheduleMaker.js';
 import type { CommandDeps, CommandOptions, Device } from '../../deviceControl/types.js';
 import { commandCallbackPromise, getLightDevices } from '../cmdUtils.js';
 
@@ -43,22 +43,18 @@ function handleSimulateSchedule(deps: CommandDeps) {
       privacyOff: boolean;
     }
   ) => {
-    const { DEVICE_DEFAULTS, ERROR_MESSAGES } = await import('../../deviceControl/constants.js');
-    const { formatLocation } = await import('../../daylightSimulation/privacyUtil.js');
-
-    // 1. Make the schedule
-    const _maker = new ScheduleMaker(deps);
-
-    // We want a high-resolution schedule for smooth simulation
-    // The previous implementation calculated updates based on (duration * 1000) / updateInterval
-    // Let's stick to that but use the schedule maker to provide the points.
+    const [{ DEVICE_DEFAULTS, ERROR_MESSAGES }, { formatLocation }, { ScheduleMaker }] = await Promise.all([
+      import('../../deviceControl/constants.js'),
+      import('../../daylightSimulation/privacyUtil.js'),
+      import('../../daylightSimulation/scheduleMaker.js'),
+    ]);
 
     const durationCount = parseInt((options.duration ?? '10') as string, 10);
     const updateInterval = DEVICE_DEFAULTS.updateInterval;
     const totalUpdates = Math.floor((durationCount * 1000) / updateInterval);
 
     const tempTimesMaker = new ScheduleMaker(deps);
-    let schedule: Awaited<ReturnType<typeof tempTimesMaker.makeSchedule>>;
+    let schedule: Schedule;
     try {
       // For simulation, we need the "full day" bounds
       // The old code used nightEnd to night

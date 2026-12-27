@@ -8,10 +8,8 @@ import { Command } from 'commander';
 import registerCommands from './commands.js';
 import { loadConfig, saveConfig } from './config.js';
 import { rotateServiceLogs } from './daylightSimulation/serviceLog.js';
-import { handleAutostart } from './deviceControl/autostart.js';
 import BleHttpController from './deviceControl/bleHttpControl.js';
-import { discoverLocalWebSocket } from './deviceControl/discovery.js';
-import LightController from './deviceControl/lightControl.js';
+import type LightController from './deviceControl/lightControl.js';
 import { enableGlobalTimestamps } from './deviceControl/logging.js';
 import type { Config, Device, LightBackend } from './deviceControl/types.js';
 
@@ -304,6 +302,12 @@ async function createController(
     return BleHttpController.connect(url, config?.bleApiKey);
   }
 
+  const [{ default: LightControllerClass }, { discoverLocalWebSocket }, { handleAutostart }] = await Promise.all([
+    import('./deviceControl/lightControl.js'),
+    import('./deviceControl/discovery.js'),
+    import('./deviceControl/autostart.js'),
+  ]);
+
   let url = wsUrl || config?.wsUrl;
   const id = clientId || config?.clientId || 'amaran-cli';
   const debugMode = debug !== undefined ? debug : config?.debug || false;
@@ -313,7 +317,7 @@ async function createController(
       let hasResolved = false;
       let hasRejected = false;
 
-      const controller = new LightController(candidateUrl, id, undefined, debugMode);
+      const controller = new LightControllerClass(candidateUrl, id, undefined, debugMode);
 
       // Set up error handling on the WebSocket to catch connection errors
       const ws = controller.getWebSocket();

@@ -1,8 +1,7 @@
 import chalk from 'chalk';
 import type { Command } from 'commander';
 import { CURVE_HELP_TEXT, DEFAULT_CURVE } from '../../daylightSimulation/constants.js';
-import { calculateCurrentCCT } from '../../daylightSimulation/currentCct.js';
-import { formatLocation } from '../../daylightSimulation/privacyUtil.js';
+import type { CurrentCCTResult } from '../../daylightSimulation/currentCct.js';
 import type { WeatherOptions } from '../../daylightSimulation/types.js';
 import { commandThrottleDelayMs } from '../../deviceControl/constants.js';
 import type { CommandDeps } from '../../deviceControl/types.js';
@@ -95,7 +94,12 @@ function handleAutoCct(deps: CommandDeps) {
       }
     }
 
-    let calculation: Awaited<ReturnType<typeof calculateCurrentCCT>>;
+    const [{ calculateCurrentCCT }, { formatLocation }] = await Promise.all([
+      import('../../daylightSimulation/currentCct.js'),
+      import('../../daylightSimulation/privacyUtil.js'),
+    ]);
+
+    let calculation: CurrentCCTResult;
     try {
       calculation = await calculateCurrentCCT(
         {

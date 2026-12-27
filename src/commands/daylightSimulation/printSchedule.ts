@@ -2,8 +2,7 @@ import { writeFile } from 'node:fs/promises';
 import chalk from 'chalk';
 import type { Command } from 'commander';
 import { CURVE_HELP_TEXT, DEFAULT_CURVE } from '../../daylightSimulation/constants.js';
-import { ScheduleMaker } from '../../daylightSimulation/scheduleMaker.js';
-import { textSchedule } from '../../daylightSimulation/textSchedule.js';
+import type { Schedule } from '../../daylightSimulation/scheduleMaker.js';
 import type { CommandDeps, CommandOptions } from '../../deviceControl/types.js';
 
 type ScheduleCommandOptions = {
@@ -40,9 +39,13 @@ export function registerPrintSchedule(program: Command, deps: CommandDeps) {
 
 function handlePrintSchedule(deps: CommandDeps) {
   return async (options: CommandOptions & ScheduleCommandOptions & { csv?: boolean; output?: string }) => {
+    const [{ ScheduleMaker }, { textSchedule }] = await Promise.all([
+      import('../../daylightSimulation/scheduleMaker.js'),
+      import('../../daylightSimulation/textSchedule.js'),
+    ]);
     const maker = new ScheduleMaker(deps);
 
-    let schedule: Awaited<ReturnType<typeof maker.makeSchedule>>;
+    let schedule: Schedule;
     try {
       schedule = await maker.makeSchedule({
         lat: options.lat,
