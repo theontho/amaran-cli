@@ -2,23 +2,22 @@ import chalk from 'chalk';
 import type { Command } from 'commander';
 import { CURVE_HELP_TEXT, DEFAULT_CURVE } from '../../daylightSimulation/constants.js';
 import type { CurrentCCTResult } from '../../daylightSimulation/currentCct.js';
-import type { WeatherOptions } from '../../daylightSimulation/types.js';
+import { parsePrecipitation } from '../../daylightSimulation/parseUtils.js';
 import { commandThrottleDelayMs } from '../../deviceControl/constants.js';
-import type { CommandDeps } from '../../deviceControl/types.js';
-import { commandCallbackPromise, isLightDevice } from '../cmdUtils.js';
+import type { CommandDeps, Device } from '../../deviceControl/types.js';
+import { addStandardOptions, commandCallbackPromise, isLightDevice } from '../cmdUtils.js';
 import { parseStrictNumber } from '../parseUtils.js';
+import { parseCliNumberOrExit } from './scheduleHelpers.js';
 
 export function registerAutoCct(program: Command, deps: CommandDeps) {
   const { asyncCommand } = deps;
 
-  program
-    .command('auto-cct [device]')
-    .usage('[device] [options]')
-    .description('Set CCT for lights (or specific device) based on current location and time (geoip)')
-    .option('-b, --backend <backend>', 'Light backend: ble (default) or desktop; websocket is an alias')
-    .option('-u, --url <url>', 'Backend URL (BLE HTTP or Desktop WebSocket)')
-    .option('-c, --client-id <id>', 'Client ID')
-    .option('-d, --debug', 'Enable debug mode')
+  addStandardOptions(
+    program
+      .command('auto-cct [device]')
+      .usage('[device] [options]')
+      .description('Set CCT for lights (or specific device) based on current location and time (geoip)')
+  )
     .option('-i, --ip <ip>', 'Override IP address for geoip lookup')
     .option('-y, --lat <latitude>', 'Manual latitude (-90 to 90)')
     .option('-x, --lon <longitude>', 'Manual longitude (-180 to 180)')
@@ -45,6 +44,20 @@ export function automaticCctForDevice(
   return target;
 }
 
+function parseSleepValue(value: unknown): boolean | undefined {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return value !== 0;
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    return normalized === 'true' || normalized === '1' || normalized === 'on' || normalized === 'sleep';
+  }
+  return undefined;
+}
+
+function hasSleep(value: unknown): value is { sleep: unknown } {
+  return typeof value === 'object' && value !== null && 'sleep' in (value as Record<string, unknown>);
+}
+
 function handleAutoCct(deps: CommandDeps) {
   const { createController, loadConfig, findDevice } = deps;
 
@@ -65,8 +78,6 @@ function handleAutoCct(deps: CommandDeps) {
       weather?: boolean;
       privacyOff: boolean;
     };
-    let lat: number | undefined;
-    let lon: number | undefined;
     let time = new Date();
 
     if (options.time) {
@@ -77,22 +88,10 @@ function handleAutoCct(deps: CommandDeps) {
       }
     }
 
-    if (options.lat !== undefined) {
-      try {
-        lat = parseStrictNumber(options.lat, 'Latitude');
-      } catch (error) {
-        console.error(chalk.red((error as Error).message));
-        process.exit(1);
-      }
-    }
-    if (options.lon !== undefined) {
-      try {
-        lon = parseStrictNumber(options.lon, 'Longitude');
-      } catch (error) {
-        console.error(chalk.red((error as Error).message));
-        process.exit(1);
-      }
-    }
+    const lat =
+      options.lat !== undefined ? parseCliNumberOrExit(options.lat, 'Latitude', parseStrictNumber) : undefined;
+    const lon =
+      options.lon !== undefined ? parseCliNumberOrExit(options.lon, 'Longitude', parseStrictNumber) : undefined;
 
     const [{ calculateCurrentCCT }, { formatLocation }] = await Promise.all([
       import('../../daylightSimulation/currentCct.js'),
@@ -110,7 +109,7 @@ function handleAutoCct(deps: CommandDeps) {
           curve: options.curve,
           maxLux: options.maxLux,
           cloudCover: options.cloudCover,
-          precipitation: options.precipitation as WeatherOptions['precipitation'] | undefined,
+          precipitation: parsePrecipitation(options.precipitation),
           weather: options.weather,
           debug: options.debug,
         },
@@ -134,278 +133,280 @@ function handleAutoCct(deps: CommandDeps) {
     }
 
     const controller = await createController(options.url, options.clientId, options.debug, options.backend);
-    const { result, percent } = calculation;
-    const config = loadConfig?.() ?? {};
-
-    console.log(chalk.blue(`Setting CCT to ${result.cct}K at ${percent}% for active lights`));
-    console.log(
-      chalk.gray(
-        `  Location: ${formatLocation(calculation.lat, calculation.lon, calculation.source, options.privacyOff)}`
-      )
-    );
-    const formattedDate = time.toLocaleDateString(undefined, {
-      weekday: 'long',
-      year: 'numeric',
-      month: 'long',
-      day: 'numeric',
-    });
-    const formattedTime = time.toLocaleTimeString(undefined, {
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-    });
-    console.log(chalk.gray(`  Time: ${formattedDate}, ${formattedTime}`));
-    console.log(chalk.gray(`  Curve: ${calculation.curveType.toLowerCase()}`));
-    console.log(chalk.gray(`  Mode: ${calculation.modeDescription}`));
-    if (calculation.effectiveMaxLux !== undefined && result.lightOutput !== undefined) {
-      const originalLux = Math.round(calculation.originalResult?.lightOutput || 0);
-      console.log(chalk.gray(`  Target Output: ${Math.round(result.lightOutput)} lux (original: ${originalLux} lux)`));
-    }
-    if (options.cloudCover || options.precipitation) {
-      const weatherInfo = [];
-      if (options.cloudCover) weatherInfo.push(`Clouds: ${options.cloudCover}`);
-      if (options.precipitation) weatherInfo.push(`Precip: ${options.precipitation}`);
-      console.log(chalk.gray(`  Weather: ${weatherInfo.join(', ')}`));
-    } else if (calculation.weatherSource === 'auto' && calculation.weatherOptions) {
-      const weatherInfo = [];
-      if (calculation.weatherOptions.cloudCover !== undefined) {
-        weatherInfo.push(`Clouds: ${calculation.weatherOptions.cloudCover}`);
-      }
-      if (calculation.weatherOptions.precipitation) {
-        weatherInfo.push(`Precip: ${calculation.weatherOptions.precipitation}`);
-      }
-      console.log(chalk.gray(`  Weather (Auto): ${weatherInfo.join(', ')}`));
-    }
-
-    let candidateDevices: unknown[] = [];
-    if (deviceQuery && deviceQuery.toLowerCase() !== 'all') {
-      const device = findDevice(controller, deviceQuery);
-      if (!device) {
-        console.error(chalk.red(`Device "${deviceQuery}" not found`));
+    let disconnected = false;
+    const disconnectOnce = async () => {
+      if (!disconnected) {
+        disconnected = true;
         await controller.disconnect();
-        process.exit(1);
       }
-      candidateDevices = [device];
-    } else {
-      candidateDevices = controller.getDevices?.() ?? [];
-    }
-
-    type LightDevice = {
-      node_id: string;
-      device_name?: string;
-      name?: string;
-      id?: string;
-      [key: string]: unknown;
     };
 
-    const lightDevices = candidateDevices.filter((device): device is LightDevice =>
-      isLightDevice(device as LightDevice)
-    );
+    try {
+      const { result, percent } = calculation;
+      const config = loadConfig?.() ?? {};
 
-    if (lightDevices.length === 0) {
-      console.log(chalk.yellow('No light devices found; skipping auto CCT update.'));
-      await controller.disconnect();
-      return;
-    }
-
-    const waitMs = commandThrottleDelayMs();
-    const offDevices: LightDevice[] = [];
-    const disconnectedDevices: LightDevice[] = [];
-    const activeDevices: LightDevice[] = [];
-
-    const hasSleep = (o: unknown): o is { sleep: unknown } =>
-      typeof o === 'object' && o !== null && 'sleep' in (o as Record<string, unknown>);
-
-    const getSleepStatus = async (nodeId: string): Promise<boolean | undefined> => {
-      return new Promise((resolve) => {
-        let settled = false;
-        const onReply = (success: boolean, _message: string, data?: unknown) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timeout);
-          if (!success) {
-            resolve(undefined);
-            return;
-          }
-          // Normalize various possible representations of sleep state
-          if (data) {
-            if (hasSleep(data)) {
-              const v = (data as { sleep: unknown }).sleep;
-              if (typeof v === 'boolean') {
-                resolve(v);
-                return;
-              }
-              if (typeof v === 'number') {
-                resolve(v !== 0);
-                return;
-              }
-              if (typeof v === 'string') {
-                const s = v.trim().toLowerCase();
-                resolve(s === 'true' || s === '1' || s === 'on' || s === 'sleep');
-                return;
-              }
-            }
-            const inner = (data as { data?: unknown }).data;
-            if (typeof inner === 'boolean') {
-              resolve(inner);
-              return;
-            }
-            if (typeof inner === 'number') {
-              resolve(inner !== 0);
-              return;
-            }
-            if (typeof inner === 'string') {
-              const s = inner.trim().toLowerCase();
-              resolve(s === 'true' || s === '1' || s === 'on' || s === 'sleep');
-              return;
-            }
-            if (hasSleep(inner)) {
-              const v = (inner as { sleep: unknown }).sleep;
-              if (typeof v === 'boolean') {
-                resolve(v);
-                return;
-              }
-              if (typeof v === 'number') {
-                resolve(v !== 0);
-                return;
-              }
-              if (typeof v === 'string') {
-                const s = v.trim().toLowerCase();
-                resolve(s === 'true' || s === '1' || s === 'on' || s === 'sleep');
-                return;
-              }
-            }
-          }
-          resolve(undefined);
-        };
-        const timeout = setTimeout(() => {
-          if (!settled) {
-            settled = true;
-            controller.cancelCommandCallback?.(onReply);
-            resolve(undefined);
-          }
-        }, 3000);
-
-        controller.getLightSleepStatus?.(nodeId, onReply);
+      console.log(chalk.blue(`Setting CCT to ${result.cct}K at ${percent}% for active lights`));
+      console.log(
+        chalk.gray(
+          `  Location: ${formatLocation(calculation.lat, calculation.lon, calculation.source, options.privacyOff)}`
+        )
+      );
+      const formattedDate = time.toLocaleDateString(undefined, {
+        weekday: 'long',
+        year: 'numeric',
+        month: 'long',
+        day: 'numeric',
       });
-    };
-
-    const sleepChecks = await Promise.all(
-      lightDevices.map(async (device) => {
-        if (device.backend === 'ble') {
-          const isDisconnected = device.disconnected === true;
-          return { device, active: !isDisconnected, disconnected: isDisconnected };
+      const formattedTime = time.toLocaleTimeString(undefined, {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      });
+      console.log(chalk.gray(`  Time: ${formattedDate}, ${formattedTime}`));
+      console.log(chalk.gray(`  Curve: ${calculation.curveType.toLowerCase()}`));
+      console.log(chalk.gray(`  Mode: ${calculation.modeDescription}`));
+      if (calculation.effectiveMaxLux !== undefined && result.lightOutput !== undefined) {
+        const originalLux = Math.round(calculation.originalResult?.lightOutput || 0);
+        console.log(
+          chalk.gray(`  Target Output: ${Math.round(result.lightOutput)} lux (original: ${originalLux} lux)`)
+        );
+      }
+      if (options.cloudCover || options.precipitation) {
+        const weatherInfo = [];
+        if (options.cloudCover) weatherInfo.push(`Clouds: ${options.cloudCover}`);
+        if (options.precipitation) weatherInfo.push(`Precip: ${options.precipitation}`);
+        console.log(chalk.gray(`  Weather: ${weatherInfo.join(', ')}`));
+      } else if (calculation.weatherSource === 'auto' && calculation.weatherOptions) {
+        const weatherInfo = [];
+        if (calculation.weatherOptions.cloudCover !== undefined) {
+          weatherInfo.push(`Clouds: ${calculation.weatherOptions.cloudCover}`);
         }
-        const sleep = await getSleepStatus(device.node_id as string);
-        return { device, active: sleep === false, disconnected: false };
-      })
-    );
-    for (const { device, active, disconnected } of sleepChecks) {
-      if (disconnected) {
-        disconnectedDevices.push(device);
-      } else if (active) {
-        activeDevices.push(device);
+        if (calculation.weatherOptions.precipitation) {
+          weatherInfo.push(`Precip: ${calculation.weatherOptions.precipitation}`);
+        }
+        console.log(chalk.gray(`  Weather (Auto): ${weatherInfo.join(', ')}`));
+      }
+
+      let candidateDevices: Device[] = [];
+      if (deviceQuery && deviceQuery.toLowerCase() !== 'all') {
+        const device = findDevice(controller, deviceQuery);
+        if (!device) {
+          console.error(chalk.red(`Device "${deviceQuery}" not found`));
+          await disconnectOnce();
+          process.exit(1);
+        }
+        candidateDevices = [device];
       } else {
-        offDevices.push(device);
+        candidateDevices = controller.getDevices();
       }
-    }
 
-    if (activeDevices.length === 0) {
-      if (disconnectedDevices.length > 0 && offDevices.length === 0) {
-        console.log(chalk.yellow('All discovered lights are disconnected; nothing to update.'));
-      } else {
-        console.log(chalk.yellow('All discovered lights are off; nothing to update.'));
+      type LightDevice = Device & { node_id: string };
+
+      const lightDevices = candidateDevices.filter(
+        (device): device is LightDevice =>
+          isLightDevice(device) && typeof device.node_id === 'string' && device.node_id.length > 0
+      );
+
+      if (lightDevices.length === 0) {
+        console.log(chalk.yellow('No light devices found; skipping auto CCT update.'));
+        return;
       }
-      if (offDevices.length > 0) {
-        console.log(chalk.gray(`  Skipped ${offDevices.length} light(s) to avoid turning them on.`));
-      }
-      if (disconnectedDevices.length > 0) {
-        console.log(chalk.gray(`  Skipped ${disconnectedDevices.length} disconnected light(s).`));
-      }
-      await controller.disconnect();
-      return;
-    }
 
-    const skippedParts: string[] = [];
-    if (offDevices.length) skippedParts.push(`skipped ${offDevices.length} off light(s)`);
-    if (disconnectedDevices.length) skippedParts.push(`skipped ${disconnectedDevices.length} disconnected light(s)`);
-    console.log(
-      chalk.gray(
-        `  Updating ${activeDevices.length} light(s)${skippedParts.length ? `, ${skippedParts.join(', ')}` : ''}`
-      )
-    );
+      const waitMs = commandThrottleDelayMs();
+      const offDevices: LightDevice[] = [];
+      const disconnectedDevices: LightDevice[] = [];
+      const activeDevices: LightDevice[] = [];
 
-    const planned = activeDevices.map((device) => {
-      const displayName =
-        typeof device.device_name === 'string'
-          ? device.device_name
-          : typeof device.name === 'string'
-            ? device.name
-            : typeof device.id === 'string'
-              ? device.id
-              : device.node_id;
-      const capabilities =
-        device.capabilities && typeof device.capabilities === 'object'
-          ? (device.capabilities as Record<string, unknown>)
-          : undefined;
-      const minimumCct =
-        typeof capabilities?.cct_min === 'number' && Number.isFinite(capabilities.cct_min)
-          ? capabilities.cct_min
-          : undefined;
-      const maximumCct =
-        typeof capabilities?.cct_max === 'number' && Number.isFinite(capabilities.cct_max)
-          ? capabilities.cct_max
-          : undefined;
-      const deviceCct = automaticCctForDevice(result.cct, device.backend, minimumCct, maximumCct, config);
-      const devicePercent = Math.min(percent, config.circadianMaxByLight?.[device.node_id] ?? 100);
-      return { device, displayName, deviceCct, devicePercent };
-    });
+      const getSleepStatus = async (nodeId: string): Promise<boolean | undefined> => {
+        return new Promise((resolve) => {
+          let settled = false;
+          const onReply = (success: boolean, _message: string, data?: unknown) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timeout);
+            if (!success) {
+              resolve(undefined);
+              return;
+            }
+            const direct = parseSleepValue(data);
+            if (direct !== undefined) {
+              resolve(direct);
+              return;
+            }
+            if (hasSleep(data)) {
+              const sleep = parseSleepValue(data.sleep);
+              if (sleep !== undefined) {
+                resolve(sleep);
+                return;
+              }
+            }
+            if (typeof data === 'object' && data !== null && 'data' in data) {
+              const inner = (data as { data?: unknown }).data;
+              const innerDirect = parseSleepValue(inner);
+              if (innerDirect !== undefined) {
+                resolve(innerDirect);
+                return;
+              }
+              if (hasSleep(inner)) {
+                const innerSleep = parseSleepValue(inner.sleep);
+                if (innerSleep !== undefined) {
+                  resolve(innerSleep);
+                  return;
+                }
+              }
+            }
+            resolve(undefined);
+          };
+          const timeout = setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              controller.cancelCommandCallback?.(onReply);
+              resolve(undefined);
+            }
+          }, 3000);
 
-    const allBle = planned.every((entry) => entry.device.backend === 'ble');
-    const batchResults =
-      allBle && planned.length > 1 && controller.applyAutomaticCctBatch
-        ? await controller.applyAutomaticCctBatch(
-            planned.map((entry) => ({
-              key: entry.device.node_id,
-              cct: entry.deviceCct,
-              intensity: entry.devicePercent * 10,
-            }))
-          )
-        : null;
+          controller.getLightSleepStatus?.(nodeId, onReply);
+        });
+      };
 
-    if (batchResults) {
-      for (const { device, displayName, deviceCct, devicePercent } of planned) {
-        console.log(`  Setting ${displayName} (${device.node_id}) to ${deviceCct}K at ${devicePercent}%`);
-        const entry = batchResults[device.node_id];
-        if (!entry || !entry.ok) {
-          await controller.disconnect();
-          throw new Error(entry?.message || `Automatic CCT failed for ${displayName}`);
-        }
-        if (entry.data && typeof entry.data === 'object' && 'skipped' in entry.data && entry.data.skipped === true) {
-          console.log(chalk.gray(`  ${displayName}: ${entry.message}`));
-        }
-      }
-      await controller.disconnect();
-      return;
-    }
-
-    for (let i = 0; i < planned.length; i++) {
-      const { device, displayName, deviceCct, devicePercent } = planned[i];
-
-      console.log(`  Setting ${displayName} (${device.node_id}) to ${deviceCct}K at ${devicePercent}%`);
-      const set = controller.setAutomaticCCT?.bind(controller) ?? controller.setCCT.bind(controller);
-      await commandCallbackPromise((callback) =>
-        set(device.node_id, deviceCct, devicePercent * 10, (ok, message, data) => {
-          if (ok && data && typeof data === 'object' && 'skipped' in data && data.skipped === true)
-            console.log(chalk.gray(`  ${displayName}: ${message}`));
-          callback(ok, message, data);
+      const sleepChecks = await Promise.all(
+        lightDevices.map(async (device) => {
+          if (device.backend === 'ble') {
+            const isDisconnected = device.disconnected === true;
+            return { device, active: !isDisconnected, disconnected: isDisconnected };
+          }
+          const sleep = await getSleepStatus(device.node_id);
+          return { device, active: sleep === false, disconnected: false };
         })
       );
-      if (i < planned.length - 1 && device.backend !== 'ble' && waitMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, waitMs));
+      for (const { device, active, disconnected } of sleepChecks) {
+        if (disconnected) {
+          disconnectedDevices.push(device);
+        } else if (active) {
+          activeDevices.push(device);
+        } else {
+          offDevices.push(device);
+        }
       }
+
+      if (activeDevices.length === 0) {
+        if (disconnectedDevices.length > 0 && offDevices.length === 0) {
+          console.log(chalk.yellow('All discovered lights are disconnected; nothing to update.'));
+        } else {
+          console.log(chalk.yellow('All discovered lights are off; nothing to update.'));
+        }
+        if (offDevices.length > 0) {
+          console.log(chalk.gray(`  Skipped ${offDevices.length} light(s) to avoid turning them on.`));
+        }
+        if (disconnectedDevices.length > 0) {
+          console.log(chalk.gray(`  Skipped ${disconnectedDevices.length} disconnected light(s).`));
+        }
+        return;
+      }
+
+      const skippedParts: string[] = [];
+      if (offDevices.length) skippedParts.push(`skipped ${offDevices.length} off light(s)`);
+      if (disconnectedDevices.length) skippedParts.push(`skipped ${disconnectedDevices.length} disconnected light(s)`);
+      console.log(
+        chalk.gray(
+          `  Updating ${activeDevices.length} light(s)${skippedParts.length ? `, ${skippedParts.join(', ')}` : ''}`
+        )
+      );
+
+      const singleTarget = Boolean(deviceQuery && deviceQuery.toLowerCase() !== 'all');
+      const planned = activeDevices.map((device) => {
+        const displayName =
+          typeof device.device_name === 'string'
+            ? device.device_name
+            : typeof device.name === 'string'
+              ? device.name
+              : typeof device.id === 'string'
+                ? device.id
+                : device.node_id;
+        const capabilities =
+          device.capabilities && typeof device.capabilities === 'object'
+            ? (device.capabilities as Record<string, unknown>)
+            : undefined;
+        const minimumCct =
+          typeof capabilities?.cct_min === 'number' && Number.isFinite(capabilities.cct_min)
+            ? capabilities.cct_min
+            : undefined;
+        const maximumCct =
+          typeof capabilities?.cct_max === 'number' && Number.isFinite(capabilities.cct_max)
+            ? capabilities.cct_max
+            : undefined;
+        const deviceCct = automaticCctForDevice(result.cct, device.backend, minimumCct, maximumCct, config);
+        const devicePercent = Math.min(percent, config.circadianMaxByLight?.[device.node_id] ?? 100);
+        return { device, displayName, deviceCct, devicePercent };
+      });
+
+      const allBle = planned.every((entry) => entry.device.backend === 'ble');
+      const batchResults =
+        allBle && planned.length > 1 && controller.applyAutomaticCctBatch
+          ? await controller.applyAutomaticCctBatch(
+              planned.map((entry) => ({
+                key: entry.device.node_id,
+                cct: entry.deviceCct,
+                intensity: entry.devicePercent * 10,
+              }))
+            )
+          : null;
+
+      let succeededOrSkipped = 0;
+      const failures: string[] = [];
+
+      if (batchResults) {
+        for (const { device, displayName, deviceCct, devicePercent } of planned) {
+          console.log(`  Setting ${displayName} (${device.node_id}) to ${deviceCct}K at ${devicePercent}%`);
+          const entry = batchResults[device.node_id];
+          if (!entry || !entry.ok) {
+            const message = entry?.message || `Automatic CCT failed for ${displayName}`;
+            if (singleTarget) throw new Error(message);
+            failures.push(`${displayName}: ${message}`);
+            console.error(chalk.yellow(`  ${displayName}: ${message}`));
+            continue;
+          }
+          succeededOrSkipped++;
+          if (entry.data && typeof entry.data === 'object' && 'skipped' in entry.data && entry.data.skipped === true) {
+            console.log(chalk.gray(`  ${displayName}: ${entry.message}`));
+          }
+        }
+        if (succeededOrSkipped === 0 && failures.length > 0) {
+          throw new Error(failures.join('; '));
+        }
+        return;
+      }
+
+      for (let i = 0; i < planned.length; i++) {
+        const { device, displayName, deviceCct, devicePercent } = planned[i];
+
+        console.log(`  Setting ${displayName} (${device.node_id}) to ${deviceCct}K at ${devicePercent}%`);
+        const set = controller.setAutomaticCCT?.bind(controller) ?? controller.setCCT.bind(controller);
+        try {
+          await commandCallbackPromise((callback) =>
+            set(device.node_id, deviceCct, devicePercent * 10, (ok, message, data) => {
+              if (ok && data && typeof data === 'object' && 'skipped' in data && data.skipped === true)
+                console.log(chalk.gray(`  ${displayName}: ${message}`));
+              callback(ok, message, data);
+            })
+          );
+          succeededOrSkipped++;
+        } catch (error) {
+          if (singleTarget) throw error;
+          const message = (error as Error).message;
+          failures.push(`${displayName}: ${message}`);
+          console.error(chalk.yellow(`  ${displayName}: ${message}`));
+        }
+        if (i < planned.length - 1 && device.backend !== 'ble' && waitMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, waitMs));
+        }
+      }
+      if (succeededOrSkipped === 0 && failures.length > 0) {
+        throw new Error(failures.join('; '));
+      }
+    } finally {
+      await disconnectOnce();
     }
-    await controller.disconnect();
   };
 }
 

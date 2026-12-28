@@ -9,7 +9,7 @@ use crate::service::{self, Platform, ServiceEnv, SystemRunner};
 
 pub fn run(command: ServiceCommand) -> Result<()> {
     let runner = SystemRunner;
-    let exe = std::env::current_exe().unwrap_or_else(|_| "amaran-cli".into());
+    let exe = std::env::current_exe()?;
     let env = ServiceEnv {
         platform: Platform::current(),
         home: std::env::var_os("HOME")

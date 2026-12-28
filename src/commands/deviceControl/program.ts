@@ -3,8 +3,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { Command } from 'commander';
 import { z } from 'zod';
 import type BleHttpController from '../../deviceControl/bleHttpControl.js';
-import type { CommandDeps, CommandOptions } from '../../deviceControl/types.js';
-import { addStandardOptions, commandCallbackResult, requireBleController } from '../cmdUtils.js';
+import type { CommandCallback, CommandDeps, CommandOptions } from '../../deviceControl/types.js';
+import { addStandardOptions, commandCallbackResult, requireBleController, runBleJsonCommand } from '../cmdUtils.js';
+import { parseTargetList } from '../parseUtils.js';
 
 const Status = z
   .object({
@@ -13,6 +14,7 @@ const Status = z
     error: z.string().optional(),
   })
   .passthrough();
+const StatusEnvelope = z.object({ data: Status });
 
 export type ProgramStatus = z.infer<typeof Status>;
 
@@ -32,21 +34,13 @@ export async function streamProgramSamples(
     try {
       await commandCallbackResult((cb) => ble.programSample(status.id, sample, cb));
     } catch (error) {
-      status = z
-        .object({ data: Status })
-        .parse(await commandCallbackResult((cb) => ble.getPrograms(status.id, cb))).data;
+      status = StatusEnvelope.parse(await commandCallbackResult((cb) => ble.getPrograms(status.id, cb))).data;
       if (!['preparing', 'running'].includes(status.state)) break;
       throw error;
     }
   }
   return status;
 }
-const targets = (value: unknown) =>
-  value === undefined || value === 'all'
-    ? 'all'
-    : String(value)
-        .split(',')
-        .map((key) => key.trim());
 
 async function run(deps: CommandDeps, options: CommandOptions, body: Record<string, unknown>) {
   const { MediaSourceSchema, mediaCommand, mediaSamples } = await import('../../ble/media.js');
@@ -59,6 +53,8 @@ async function run(deps: CommandDeps, options: CommandOptions, body: Record<stri
   const capture = new AbortController();
   const controller = await deps.createController(options.url, options.clientId, options.debug, 'ble');
   const ble = requireBleController(controller);
+  const parseStatus = async (invoke: (cb: CommandCallback) => void) =>
+    StatusEnvelope.parse(await commandCallbackResult(invoke)).data;
   let interrupted = false;
   const interrupt = () => {
     interrupted = true;
@@ -70,9 +66,7 @@ async function run(deps: CommandDeps, options: CommandOptions, body: Record<stri
     const request = localSource
       ? { ...body, source: { kind: 'samples', media: localSource.kind === 'camera' ? 'image' : 'audio' } }
       : body;
-    let status = z
-      .object({ data: Status })
-      .parse(await commandCallbackResult((cb) => ble.startProgram(request, cb))).data;
+    let status = await parseStatus((cb) => ble.startProgram(request, cb));
     if (interrupted) {
       await commandCallbackResult((cb) => ble.stopProgram(status.id, cb));
       process.exitCode = 130;
@@ -94,15 +88,11 @@ async function run(deps: CommandDeps, options: CommandOptions, body: Record<stri
     }
     while (['preparing', 'running', 'restoring'].includes(status.state)) {
       if (interrupted) {
-        status = z
-          .object({ data: Status })
-          .parse(await commandCallbackResult((cb) => ble.stopProgram(status.id, cb))).data;
+        status = await parseStatus((cb) => ble.stopProgram(status.id, cb));
         break;
       }
       await delay(500);
-      status = z
-        .object({ data: Status })
-        .parse(await commandCallbackResult((cb) => ble.getPrograms(status.id, cb))).data;
+      status = await parseStatus((cb) => ble.getPrograms(status.id, cb));
     }
     console.log(JSON.stringify(status, null, 2));
     if (status.state === 'failed') throw new Error(status.error ?? 'Program failed');
@@ -133,7 +123,7 @@ export function registerPrograms(ble: Command, deps: CommandDeps) {
       await run(deps, options, {
         ...data,
         kind: 'timeline',
-        targets: options.targets === undefined ? (data.targets ?? 'all') : targets(options.targets),
+        targets: options.targets === undefined ? (data.targets ?? 'all') : parseTargetList(options.targets),
         restore: options.restore === false ? false : (data.restore ?? true),
       });
     })
@@ -149,7 +139,7 @@ export function registerPrograms(ble: Command, deps: CommandDeps) {
     deps.asyncCommand(async (file: string, options: CommandOptions) => {
       await run(deps, options, {
         kind: 'audio',
-        targets: targets(options.targets),
+        targets: parseTargetList(options.targets),
         source: { kind: 'audio-file', file: realpathSync(file) },
         duration: Number(options.seconds),
         maxBrightness: Number(options.max),
@@ -169,7 +159,7 @@ export function registerPrograms(ble: Command, deps: CommandDeps) {
     deps.asyncCommand(async (device: string | undefined, options: CommandOptions) => {
       await run(deps, options, {
         kind: 'audio',
-        targets: targets(options.targets),
+        targets: parseTargetList(options.targets),
         source: { kind: 'microphone', device: Number(device ?? 0) },
         duration: Number(options.seconds),
         maxBrightness: Number(options.max),
@@ -206,7 +196,7 @@ export function registerPrograms(ble: Command, deps: CommandDeps) {
         : { kind: 'camera', device: Number(options.camera ?? 0), region };
       await run(deps, options, {
         kind: 'picker',
-        targets: targets(options.targets),
+        targets: parseTargetList(options.targets),
         source,
         duration: Number(options.seconds),
         maxBrightness: Number(options.max),
@@ -220,23 +210,9 @@ export function registerPrograms(ble: Command, deps: CommandDeps) {
     deps.asyncCommand(async (action: string, id: string | undefined, options: CommandOptions) => {
       if (!['list', 'status', 'stop'].includes(action) || (action !== 'list' && !id))
         throw new Error('Use jobs list, jobs status ID, or jobs stop ID');
-      const controller = await deps.createController(options.url, options.clientId, options.debug, 'ble');
-      try {
-        const api = requireBleController(controller);
-        console.log(
-          JSON.stringify(
-            await commandCallbackResult((cb) =>
-              action === 'stop'
-                ? api.stopProgram(id ?? '', cb)
-                : api.getPrograms(action === 'list' ? undefined : id, cb)
-            ),
-            null,
-            2
-          )
-        );
-      } finally {
-        await controller.disconnect();
-      }
+      await runBleJsonCommand(deps, options, (api, cb) =>
+        action === 'stop' ? api.stopProgram(id ?? '', cb) : api.getPrograms(action === 'list' ? undefined : id, cb)
+      );
     })
   );
 }

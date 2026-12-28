@@ -40,6 +40,8 @@ pub trait MeshLink: Send + Sync {
     fn connection_status(&self) -> Option<ConnectionStatus> {
         None
     }
+    /// Clears offline retry backoff when an explicit user action requests a fresh attempt.
+    fn wake(&self) {}
     async fn connect(&self) -> Result<()>;
     /// Never fails; problems are recorded in the connection status.
     async fn disconnect(&self);

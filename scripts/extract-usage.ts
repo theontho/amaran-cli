@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as cheerio from 'cheerio';
+import { extractTable } from './doc-extract-utils.js';
 
 const HTML_PATH = path.resolve('docs/howto-extract.html');
 const OUTPUT_PATH = path.resolve('docs/USAGE_GUIDE.md');
@@ -19,69 +20,26 @@ function extractCode(
   const title = codeContainer.find('.codeBlockTitle_Ktv7').text().trim();
 
   let codeText = '';
-  // Check if it's structured with token-lines (Docusaurus)
   const lines = codeContainer.find('.token-line');
   if (lines.length) {
     lines.each((_i, el) => {
       codeText += `${$(el as any)
         .text()
-        .trim()}\n`;
+        .replace(/\r?\n$/, '')}\n`;
     });
   } else {
-    codeText = codeContainer.find('code').text().trim() || codeContainer.text().trim();
+    codeText = codeContainer.find('code').text() || codeContainer.text();
   }
 
   if (lang === 'json') {
     try {
       codeText = JSON.stringify(JSON.parse(codeText), null, 2);
     } catch (_e) {
-      // Keep as is
+      // Keep raw JSON text when Docusaurus snippet is partial/non-JSON5
     }
   }
 
-  return { lang, code: codeText.trim(), title: title || undefined };
-}
-
-function extractTable($: cheerio.CheerioAPI, table: cheerio.Cheerio<any>): string {
-  const headers: string[] = [];
-  table.find('thead th').each((_i, el) => {
-    headers.push(
-      $(el as any)
-        .text()
-        .trim()
-    );
-  });
-
-  const rows: string[][] = [];
-  table.find('tbody tr').each((_i, tr) => {
-    const row: string[] = [];
-    $(tr as any)
-      .find('td')
-      .each((_j, td) => {
-        row.push(
-          $(td as any)
-            .text()
-            .trim()
-            .replace(/\n/g, ' ')
-        );
-      });
-    rows.push(row);
-  });
-
-  if (headers.length === 0 && rows.length > 0) {
-    // Handle cases where there might not be <thead> but just <tr> in <tbody> as headers
-    // Not common in Docusaurus but good to have
-    return '';
-  }
-  if (headers.length === 0) return '';
-
-  let md = `| ${headers.join(' | ')} |\n`;
-  md += `| ${headers.map(() => '---').join(' | ')} |\n`;
-  rows.forEach((row) => {
-    md += `| ${row.join(' | ')} |\n`;
-  });
-
-  return md;
+  return { lang, code: codeText.replace(/^\s*\n+|\s+$/g, ''), title: title || undefined };
 }
 
 async function run() {
@@ -96,16 +54,14 @@ async function run() {
   let markdown = '';
   const seenContent = new Set<string>();
 
-  // Extract H1
-  const h1 = $('h1').first().text().trim();
+  const h1 = $('h1').first().text().replaceAll('\u200b', '').trim();
   if (h1) {
     markdown += `# ${h1}\n\n`;
+    seenContent.add(`H1:${h1}`);
   }
 
-  // Find the main article or content area
   const content = $('article');
 
-  // We want to iterate through the content children
   content
     .find('.theme-doc-markdown')
     .children()
@@ -115,7 +71,7 @@ async function run() {
 
       if (/^h[1-6]$/.test(tagName)) {
         const level = tagName[1];
-        const text = $el.text().replace('​', '').trim(); // Remove zero-width spaces
+        const text = $el.text().replaceAll('\u200b', '').trim();
         if (text && !seenContent.has(`H${level}:${text}`)) {
           markdown += `${'#'.repeat(parseInt(level, 10))} ${text}\n\n`;
           seenContent.add(`H${level}:${text}`);
@@ -135,29 +91,16 @@ async function run() {
         $el.children('li').each((j, li) => {
           const prefix = tagName === 'ul' ? '*' : `${j + 1}.`;
           const $li = $(li);
-          // Handle content of LI, which might contain nested ULs
           let liText = '';
           $li.contents().each((_k, node) => {
-            if ((node as any).type === 'text') {
-              liText += $(node as any)
-                .text()
-                .trim();
-            } else if (
-              (node as any).type === 'tag' &&
-              ((node as any).tagName === 'ul' || (node as any).tagName === 'ol')
-            ) {
-              // Skip nested lists here, we will handle them if we want deep nesting,
-              // but for now let's just avoid double printing.
-              // Actually, let's just get the text of the LI but excluding nested UL/OL for the prefix line
-            } else {
-              liText += $(node as any)
-                .text()
-                .trim();
+            const isNestedList =
+              (node as any).type === 'tag' && ((node as any).tagName === 'ul' || (node as any).tagName === 'ol');
+            if (!isNestedList) {
+              liText += $(node as any).text();
             }
           });
-          listMd += `${prefix} ${liText.trim()}\n`;
+          listMd += `${prefix} ${liText.replace(/\s+/g, ' ').trim()}\n`;
 
-          // If there's a nested list, let's indent it
           $li.children('ul, ol').each((_k, nested) => {
             const $nested = $(nested as any);
             const nestedTag = (nested as any).tagName ? (nested as any).tagName.toLowerCase() : '';
@@ -165,6 +108,7 @@ async function run() {
               const nPrefix = nestedTag === 'ul' ? '  *' : `  ${l + 1}.`;
               listMd += `${nPrefix} ${$(nli as any)
                 .text()
+                .replace(/\s+/g, ' ')
                 .trim()}\n`;
             });
           });

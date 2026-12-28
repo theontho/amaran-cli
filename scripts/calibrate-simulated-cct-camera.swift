@@ -3,17 +3,37 @@ import CoreImage
 import Foundation
 
 final class FrameCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
+  private final class CaptureRequest {
+    let url: URL
+    let ready = DispatchSemaphore(value: 0)
+    var delay: Int
+    var error: Error?
+
+    init(url: URL, delay: Int) {
+      self.url = url
+      self.delay = delay
+    }
+  }
+
   private let context = CIContext()
   private let lock = NSLock()
-  private var pending: (url: URL, ready: DispatchSemaphore, delay: Int)?
+  private var pending: CaptureRequest?
 
   func capture(_ url: URL) throws {
-    let ready = DispatchSemaphore(value: 0)
+    let request = CaptureRequest(url: url, delay: 12)
     lock.lock()
-    pending = (url, ready, 12)
+    pending = request
     lock.unlock()
-    guard ready.wait(timeout: .now() + 10) == .success else {
+    guard request.ready.wait(timeout: .now() + 10) == .success else {
+      lock.lock()
+      if pending === request {
+        pending = nil
+      }
+      lock.unlock()
       throw NSError(domain: "AmaranCamera", code: 1, userInfo: [NSLocalizedDescriptionKey: "Camera frame timed out"])
+    }
+    if let error = request.error {
+      throw error
     }
   }
 
@@ -23,19 +43,23 @@ final class FrameCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     from connection: AVCaptureConnection
   ) {
     lock.lock()
-    guard var request = pending else {
+    guard let request = pending else {
       lock.unlock()
       return
     }
     if request.delay > 0 {
       request.delay -= 1
-      pending = request
       lock.unlock()
       return
     }
     pending = nil
     lock.unlock()
     guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+      request.error = NSError(
+        domain: "AmaranCamera",
+        code: 2,
+        userInfo: [NSLocalizedDescriptionKey: "Missing pixel buffer in camera sample"]
+      )
       request.ready.signal()
       return
     }
@@ -45,6 +69,7 @@ final class FrameCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
       try context.writePNGRepresentation(of: image, to: request.url, format: .RGBA8, colorSpace: colorSpace)
     } catch {
       fputs("Camera capture failed: \(error)\n", stderr)
+      request.error = error
     }
     request.ready.signal()
   }
@@ -69,8 +94,8 @@ func runCurl(_ path: String, body: String) throws {
   process.standardOutput = output
   process.standardError = output
   try process.run()
-  process.waitUntilExit()
   let data = output.fileHandleForReading.readDataToEndOfFile()
+  process.waitUntilExit()
   guard process.terminationStatus == 0 else {
     throw NSError(
       domain: "AmaranCamera",

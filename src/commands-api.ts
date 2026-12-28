@@ -31,9 +31,9 @@ export { registerStatus } from './commands/deviceControl/status.js';
 export {
   escapeXmlText,
   parseBooleanString,
-  parseCloudCover,
   parseStrictInteger,
   parseStrictNumber,
 } from './commands/parseUtils.js';
 export { registerCommands } from './commands.js';
+export { parseCloudCover } from './daylightSimulation/parseUtils.js';
 export type { CommandDeps, CommandOptions } from './deviceControl/types.js';

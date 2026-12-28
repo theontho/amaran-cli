@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 #[derive(Default)]
 struct Recorder {
     calls: RefCell<Vec<Vec<String>>>,
-    /// stdout for `launchctl list`; `None` makes every call fail.
+    /// stdout returned by `Runner::run` (e.g. `launchctl list`) when `fail` is `false`.
     list: Option<String>,
     fail: bool,
 }
@@ -217,6 +217,10 @@ fn systemd_install_writes_a_user_service_and_timer() {
         &mut deps,
     )
     .unwrap();
+    assert_eq!(
+        saved.borrow().as_ref().unwrap().default_curve.as_deref(),
+        Some("hazy")
+    );
     let service_unit = std::fs::read_to_string(units.join("amaran-circadian.service")).unwrap();
     assert!(service_unit.contains("--service-mode --curve hazy\n"));
     let timer = std::fs::read_to_string(units.join("amaran-circadian.timer")).unwrap();
@@ -260,15 +264,15 @@ fn install_validates_before_writing_or_running_anything() {
     assert!(runner.calls().is_empty());
     assert!(!root.path().join("home").exists());
 
-    // A failing service manager fails the install.
+    // A failing service manager fails install, start, and stop.
     let runner = Recorder {
         fail: true,
         ..Default::default()
     };
     let env = self::env(root.path(), Platform::Systemd, &runner);
     assert_eq!(service::install(&env, "60", "hann"), 1);
-    // ... but not start/stop/status, which only report.
-    assert_eq!(service::start(&env), 0);
+    assert_eq!(service::start(&env), 1);
+    assert_eq!(service::stop(&env), 1);
 }
 
 #[test]
@@ -748,6 +752,87 @@ fn stores_daemon_runner_settings_without_touching_launchd_or_systemd() {
     assert_eq!(settings.json()["defaultCurve"], json!("physics"));
     assert!(settings.systemctl.borrow().is_empty());
     assert!(settings.launchctl.borrow().is_empty());
+}
+
+#[test]
+fn service_installer_and_settings_edge_cases() {
+    let root = temp();
+    let runner = Recorder::default();
+    let env = env(root.path(), Platform::Launchd, &runner);
+    assert_eq!(service::install(&env, "5000000000", "hann"), 1);
+    assert_eq!(service::install(&env, "60", "hann"), 0);
+    assert!(
+        root.path()
+            .join("home/Library/LaunchAgents/com.hmmfn.amaran.circadian-service.plist")
+            .exists()
+    );
+
+    let encoded =
+        "<key>ProgramArguments</key>\n<array>\n<string>/opt/a&amp;b/amaran-cli</string>\n</array>";
+    assert_eq!(
+        plist_program(encoded).as_deref(),
+        Some("/opt/a&b/amaran-cli")
+    );
+    let self_closing =
+        "<key>ProgramArguments</key><array/><key>Other</key><array><string>/bad</string></array>";
+    assert!(plist_program(self_closing).is_none());
+
+    let units = root.path().join("home/.config/systemd/user");
+    std::fs::create_dir_all(&units).unwrap();
+    let orphan_service = units.join("amaran-circadian.service");
+    std::fs::write(
+        &orphan_service,
+        "[Service]\nEnvironment=X=--curve-dir\nExecStart=/bin/amaran-cli auto-cct --curve cie-daylight\n",
+    )
+    .unwrap();
+    let sys_env = self::env(root.path(), Platform::Systemd, &runner);
+    assert_eq!(service::uninstall(&sys_env), 0);
+    assert!(!orphan_service.exists());
+
+    let settings = Settings::new(json!({}));
+    let err = settings
+        .update(json!({ "bogus": 1 }), root.path(), None, false, None)
+        .unwrap_err();
+    assert!(
+        err.contains("Unrecognized key(s) in object: 'bogus'"),
+        "{err}"
+    );
+    let cap_err = settings
+        .update(
+            json!({ "circadianMaxByLight": { "desk": 101 } }),
+            root.path(),
+            None,
+            false,
+            Some(&["desk"]),
+        )
+        .unwrap_err();
+    assert!(
+        cap_err.contains("Number must be less than or equal to 100"),
+        "{cap_err}"
+    );
+    let ws_err = settings
+        .update(
+            json!({ "circadianMaxByLight": { " desk ": 42 } }),
+            root.path(),
+            None,
+            false,
+            Some(&["desk"]),
+        )
+        .unwrap_err();
+    assert!(ws_err.contains("Unknown circadian fixture"), "{ws_err}");
+    settings
+        .update(
+            json!({ "circadianMaxByLight": { "desk": 42 } }),
+            root.path(),
+            None,
+            false,
+            Some(&["desk"]),
+        )
+        .unwrap();
+    assert_eq!(
+        settings.json()["circadianMaxByLight"],
+        json!({ "desk": 42 })
+    );
 }
 
 #[test]

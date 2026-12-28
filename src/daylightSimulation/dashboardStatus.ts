@@ -16,9 +16,9 @@ import { SolarDayCache } from './solarCache.js';
 import { type CCTOptions, CurveType, type WeatherOptions } from './types.js';
 
 const execFileAsync = promisify(execFile);
-const SERVICE_LABEL = 'com.hmmfn.amaran.circadian-service';
-const SYSTEMD_SERVICE = 'amaran-circadian.service';
-const SYSTEMD_TIMER = 'amaran-circadian.timer';
+export const SERVICE_LABEL = 'com.hmmfn.amaran.circadian-service';
+export const SYSTEMD_SERVICE = 'amaran-circadian.service';
+export const SYSTEMD_TIMER = 'amaran-circadian.timer';
 const SERVICE_STATUS_TTL_MS = 5_000;
 const DAILY_SCHEDULE_CACHE_MAX = 8;
 
@@ -501,7 +501,7 @@ export async function getCircadianDashboardStatus(deps: CircadianDashboardDeps):
       config
     );
   } catch (error) {
-    result.calculationError = (error as Error).message;
+    result.calculationError = error instanceof Error ? error.message : String(error);
   }
 
   return result;
@@ -565,7 +565,7 @@ async function isSystemdTimerActiveCached(): Promise<boolean> {
   return active;
 }
 
-async function isServiceLoaded(): Promise<boolean> {
+export async function isServiceLoaded(): Promise<boolean> {
   if (process.platform !== 'darwin') return false;
   try {
     const { stdout } = await execFileAsync('launchctl', ['list']);
@@ -575,7 +575,7 @@ async function isServiceLoaded(): Promise<boolean> {
   }
 }
 
-async function isSystemdTimerActive(): Promise<boolean> {
+export async function isSystemdTimerActive(): Promise<boolean> {
   try {
     await execFileAsync('systemctl', ['--user', 'is-active', '--quiet', SYSTEMD_TIMER]);
     return true;
@@ -585,17 +585,21 @@ async function isSystemdTimerActive(): Promise<boolean> {
 }
 
 async function readSystemdLog(): Promise<string> {
-  const { stdout } = await execFileAsync('journalctl', [
-    '--user',
-    '-u',
-    SYSTEMD_SERVICE,
-    '-n',
-    '200',
-    '--no-pager',
-    '-o',
-    'cat',
-  ]);
-  return stdout;
+  try {
+    const { stdout } = await execFileAsync('journalctl', [
+      '--user',
+      '-u',
+      SYSTEMD_SERVICE,
+      '-n',
+      '200',
+      '--no-pager',
+      '-o',
+      'cat',
+    ]);
+    return stdout;
+  } catch {
+    return '';
+  }
 }
 
 function parseProgramArguments(plist: string): string[] {
@@ -608,12 +612,12 @@ function parseSystemdArguments(service: string): string[] {
   return command.trim().split(/\s+/).filter(Boolean);
 }
 
-function parseInteger(plist: string, key: string): number | undefined {
+export function parseInteger(plist: string, key: string): number | undefined {
   const value = new RegExp(`<key>${key}</key>\\s*<integer>(\\d+)</integer>`).exec(plist)?.[1];
   return value === undefined ? undefined : Number(value);
 }
 
-function parseSystemdInterval(timer: string): number | undefined {
+export function parseSystemdInterval(timer: string): number | undefined {
   const value = /^OnUnitActiveSec=(\d+)s$/m.exec(timer)?.[1];
   return value === undefined ? undefined : Number(value);
 }
@@ -639,18 +643,36 @@ function readTail(file: string, maximum = 256 * 1024): string {
   // Right after a rotation the live log may not yet contain the last target; prepend the previous generation.
   const current = readFileTail(file, maximum);
   const previous = `${file}.1`;
-  if (Buffer.byteLength(current) >= maximum || !existsSync(previous)) return current;
-  return readFileTail(previous, maximum - Buffer.byteLength(current)) + current;
+  const currentBytes = Buffer.byteLength(current);
+  if (currentBytes >= maximum) return current;
+  return readFileTail(previous, maximum - currentBytes) + current;
 }
 
 function readFileTail(file: string, maximum: number): string {
-  const descriptor = openSync(file, 'r');
+  if (maximum <= 0) return '';
+  let descriptor: number;
+  try {
+    descriptor = openSync(file, 'r');
+  } catch {
+    return '';
+  }
   try {
     const size = fstatSync(descriptor).size;
     const length = Math.min(size, maximum);
+    if (length <= 0) return '';
+    const offset = size - length;
     const buffer = Buffer.alloc(length);
-    readSync(descriptor, buffer, 0, length, size - length);
-    return buffer.toString('utf8');
+    const bytesRead = readSync(descriptor, buffer, 0, length, offset);
+    if (bytesRead <= 0) return '';
+    let start = 0;
+    if (offset > 0) {
+      while (start < bytesRead && (buffer[start] & 0xc0) === 0x80) {
+        start++;
+      }
+    }
+    return buffer.subarray(start, bytesRead).toString('utf8');
+  } catch {
+    return '';
   } finally {
     closeSync(descriptor);
   }

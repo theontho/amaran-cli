@@ -1,5 +1,9 @@
 // Common types for the Amaran CLI
 
+import type { Config } from '../config.js';
+
+export type { Config };
+
 export type LightBackend = 'ble' | 'desktop' | 'websocket';
 
 export type CommandType =
@@ -111,30 +115,6 @@ export interface Command {
   node_id?: string;
   args?: CommandArgs;
   request?: { type: string };
-}
-
-export interface Config {
-  backend?: LightBackend;
-  wsUrl?: string;
-  bleUrl?: string;
-  bleApiKey?: string;
-  clientId?: string;
-  debug?: boolean;
-  latitude?: number;
-  longitude?: number;
-  defaultCurve?: string;
-  cctMin?: number;
-  cctMax?: number;
-  extendCctBelowNative?: boolean;
-  extendCctAboveNative?: boolean;
-  intensityMin?: number;
-  intensityMax?: number;
-  circadianMaxByLight?: Record<string, number>;
-  circadianDaemon?: { enabled: boolean; intervalSeconds?: number };
-  autoStartApp?: boolean;
-  maxLux?: number | Record<string, number>;
-  weather?: boolean;
-  [key: string]: unknown;
 }
 
 // Keep injected findDevice callbacks bivariant. This allows callbacks typed for

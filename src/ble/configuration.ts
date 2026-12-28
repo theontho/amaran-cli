@@ -63,16 +63,17 @@ function modelBytes(model: MeshModel): Buffer {
   data.writeUInt16LE(model.model, data.length - 2);
   return data;
 }
-export async function readComposition(link: ConfigurationLink, address: number): Promise<Composition> {
-  return composition(
-    await readConfiguration(link, address, Buffer.from([0x80, 0x08, 0]), (data) => data[0] === 2 && data[1] === 0),
-    address
-  );
-}
-export async function modelBindings(link: ConfigurationLink, address: number, model: MeshModel): Promise<number[]> {
+async function readModelList(
+  link: ConfigurationLink,
+  address: number,
+  model: MeshModel,
+  sigOpcode: number,
+  vendorOpcode: number,
+  label: string
+): Promise<{ id: Buffer; response: Buffer }> {
   const header = Buffer.alloc(4);
   header[0] = 0x80;
-  header[1] = model.company === undefined ? 0x4b : 0x4d;
+  header[1] = model.company === undefined ? sigOpcode : vendorOpcode;
   header.writeUInt16LE(model.element, 2);
   const id = modelBytes(model);
   const response = await readConfiguration(
@@ -86,7 +87,17 @@ export async function modelBindings(link: ConfigurationLink, address: number, mo
       data.readUInt16LE(3) === model.element &&
       data.subarray(5, 5 + id.length).equals(id)
   );
-  if (response[2] !== 0) throw new Error(`App binding read failed with mesh status ${response[2]}`);
+  if (response[2] !== 0) throw new Error(`${label} failed with mesh status ${response[2]}`);
+  return { id, response };
+}
+export async function readComposition(link: ConfigurationLink, address: number): Promise<Composition> {
+  return composition(
+    await readConfiguration(link, address, Buffer.from([0x80, 0x08, 0]), (data) => data[0] === 2 && data[1] === 0),
+    address
+  );
+}
+export async function modelBindings(link: ConfigurationLink, address: number, model: MeshModel): Promise<number[]> {
+  const { id, response } = await readModelList(link, address, model, 0x4b, 0x4d, 'App binding read');
   const indexes: number[] = [];
   for (let offset = 5 + id.length; offset < response.length; offset += 3) {
     if (offset + 2 > response.length) throw new Error('Truncated app index list');
@@ -96,23 +107,7 @@ export async function modelBindings(link: ConfigurationLink, address: number, mo
   return indexes;
 }
 export async function subscriptions(link: ConfigurationLink, address: number, model: MeshModel): Promise<number[]> {
-  const header = Buffer.alloc(4);
-  header[0] = 0x80;
-  header[1] = model.company === undefined ? 0x29 : 0x2b;
-  header.writeUInt16LE(model.element, 2);
-  const id = modelBytes(model);
-  const response = await readConfiguration(
-    link,
-    address,
-    Buffer.concat([header, id]),
-    (data) =>
-      data.length >= 5 + id.length &&
-      data[0] === 0x80 &&
-      data[1] === header[1] + 1 &&
-      data.readUInt16LE(3) === model.element &&
-      data.subarray(5, 5 + id.length).equals(id)
-  );
-  if (response[2] !== 0) throw new Error(`Subscription read failed with mesh status ${response[2]}`);
+  const { id, response } = await readModelList(link, address, model, 0x29, 0x2b, 'Subscription read');
   const start = 5 + id.length;
   if ((response.length - start) % 2) throw new Error('Truncated subscription addresses');
   return Array.from({ length: (response.length - start) / 2 }, (_, i) => response.readUInt16LE(start + i * 2));

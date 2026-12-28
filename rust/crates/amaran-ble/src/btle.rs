@@ -492,10 +492,6 @@ impl BtlePeripheral {
 
 #[async_trait]
 impl BlePeripheral for BtlePeripheral {
-    fn id(&self) -> String {
-        self.peripheral.id().to_string()
-    }
-
     fn state(&self) -> PeripheralState {
         *self.state.lock().unwrap()
     }

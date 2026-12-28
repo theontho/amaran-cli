@@ -1,23 +1,35 @@
 import { Command } from 'commander';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import registerConfig from '../commands/deviceControl/config.js';
 import type { CommandDeps } from '../deviceControl/types.js';
 
-describe('config command max-lux', () => {
-  it('should save max-lux when valid number provided', async () => {
-    const program = new Command();
-    program.exitOverride();
-    const saveConfig = vi.fn();
-    const deps = {
-      asyncCommand:
-        <T extends unknown[]>(fn: (...args: T) => Promise<void>) =>
-        (...args: T) =>
-          fn(...args),
-      loadConfig: () => ({}),
-      saveConfig,
-    } as unknown as CommandDeps;
+function createConfigProgram(saveConfig: NonNullable<CommandDeps['saveConfig']>) {
+  const program = new Command();
+  program.exitOverride();
+  const deps: CommandDeps = {
+    createController: async () => {
+      throw new Error('Unexpected createController call');
+    },
+    findDevice: () => null,
+    asyncCommand:
+      <T extends unknown[]>(fn: (...args: T) => Promise<void>) =>
+      (...args: T) =>
+        fn(...args),
+    loadConfig: () => ({}),
+    saveConfig,
+  };
+  registerConfig(program, deps);
+  return program;
+}
 
-    registerConfig(program, deps);
+describe('config command max-lux', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('should save max-lux when valid number provided', async () => {
+    const saveConfig = vi.fn();
+    const program = createConfigProgram(saveConfig);
 
     await program.parseAsync(['node', 'test', 'config', '--max-lux', '10000']);
 
@@ -28,35 +40,17 @@ describe('config command max-lux', () => {
   });
 
   it('should error when max-lux is not a positive number', async () => {
-    const program = new Command();
-    program.exitOverride();
     const saveConfig = vi.fn();
-    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {
-      /* no-op */
-    });
-    const exitSpy = vi.spyOn(process, 'exit').mockImplementation(((code?: number) => {
+    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    vi.spyOn(process, 'exit').mockImplementation((code) => {
       throw new Error(`Process exit: ${code}`);
-    }) as unknown as (code?: number | string | null) => never);
+    });
 
-    const deps = {
-      asyncCommand:
-        <T extends unknown[]>(fn: (...args: T) => Promise<void>) =>
-        (...args: T) =>
-          fn(...args),
-      loadConfig: () => ({}),
-      saveConfig,
-    } as unknown as CommandDeps;
+    const program = createConfigProgram(saveConfig);
 
-    registerConfig(program, deps);
-
-    // Test non-number
     await expect(program.parseAsync(['node', 'test', 'config', '--max-lux', 'invalid'])).rejects.toThrow();
     expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('max-lux must be a positive number'));
 
-    // Test negative number
     await expect(program.parseAsync(['node', 'test', 'config', '--max-lux', '-100'])).rejects.toThrow();
-
-    consoleSpy.mockRestore();
-    exitSpy.mockRestore();
   });
 });

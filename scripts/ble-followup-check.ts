@@ -1,34 +1,30 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { z } from 'zod';
 import { SavedStateSchema } from '../src/ble/library.js';
 import { FAN_MODES } from '../src/ble/telink.js';
+import {
+  createDaemonRequest,
+  DEFAULT_BLE_URL,
+  type OverrideSnapshot,
+  readLightState,
+  restoreOverrides,
+  snapshotOverrides,
+  writeArtifactJson,
+} from './ble-script-utils.js';
 import { captureWebcam } from './webcam.js';
 
-const base = process.env.AMARAN_BLE_URL ?? 'http://127.0.0.1:2708';
+const base = DEFAULT_BLE_URL;
 const run = Date.now();
 const records: unknown[] = [];
 const failures: string[] = [];
 const cleanup: string[] = [];
 let baseline: { id: string; states: Record<string, z.infer<typeof SavedStateSchema>> } | undefined;
 let group: string | undefined;
-let priorOverrides: Record<string, number> = {};
+let priorOverrides: OverrideSnapshot = {};
 
-async function request(route: string, body?: object, method = body ? 'POST' : 'GET') {
-  const response = await fetch(`${base}${route}`, {
-    method,
-    headers: { connection: 'close', ...(body ? { 'content-type': 'application/json' } : {}) },
-    ...(body ? { body: JSON.stringify(body) } : {}),
-    signal: AbortSignal.timeout(60_000),
-  });
-  const data = z
-    .object({ ok: z.boolean(), result: z.unknown().optional(), error: z.string().optional() })
-    .parse(await response.json());
-  if (!response.ok || !data.ok) throw new Error(`${route}: ${data.error ?? response.status}`);
-  records.push({ route, body, result: data.result });
-  return data.result;
-}
+const request = createDaemonRequest(base, records);
 function cli(...args: string[]) {
   const output = execFileSync(process.execPath, ['dist/cli.js', ...args, '--backend', 'ble', '--url', base], {
     encoding: 'utf8',
@@ -37,8 +33,8 @@ function cli(...args: string[]) {
   records.push({ cli: args, output });
   return output;
 }
-async function state(key: string) {
-  return SavedStateSchema.parse(await request(`/lights/${key}/state`));
+function state(key: string) {
+  return readLightState(request, key);
 }
 const entry = z.object({ id: z.string() });
 function image(label: string) {
@@ -55,8 +51,7 @@ function image(label: string) {
 }
 
 try {
-  const remaining = z.record(z.number()).parse(await request('/overrides', { targets: 'all' }));
-  priorOverrides = Object.fromEntries(Object.entries(remaining).map(([key, ms]) => [key, ms ? Date.now() + ms : 0]));
+  priorOverrides = await snapshotOverrides(request);
   for (const key of ['desk', 'front', 'back']) {
     const before = await state(key);
     assert.equal(before.mode, 'cct', 'Start these checks in steady CCT mode');
@@ -98,10 +93,9 @@ try {
   assert.equal((await state('back')).mode, 'hsi');
   for (const key of ['desk', 'back'])
     await request(`/lights/${key}/effect`, { name: 'pulsing', brightness: 0, frequency: 1 });
-  const triggered = z
-    .object({ triggerRequest: z.object({ sent: z.literal(true), eventConfirmed: z.literal(false) }) })
-    .parse(await request(`/lights/${encodeURIComponent(group)}/effect-trigger`, {}));
-  assert.equal(triggered.triggerRequest.eventConfirmed, false);
+  z.object({ triggerRequest: z.object({ sent: z.literal(true), eventConfirmed: z.literal(false) }) }).parse(
+    await request(`/lights/${encodeURIComponent(group)}/effect-trigger`, {})
+  );
   cli('effect', 'stop', group);
   assert.equal((await state('desk')).mode, 'cct');
   assert.equal((await state('back')).mode, 'hsi');
@@ -145,19 +139,8 @@ try {
       failures.push(`Cleanup ${route}: ${error}`);
     }
   }
-  if (!failures.length)
-    for (const [key, expires] of Object.entries(priorOverrides)) {
-      try {
-        await request('/overrides', { targets: [key], minutes: Math.max(0, (expires - Date.now()) / 60_000) });
-      } catch (error) {
-        failures.push(`Restore override ${key}: ${error}`);
-      }
-    }
-  writeFileSync(
-    `artifacts/followup-${run}-results.json`,
-    JSON.stringify({ baseline, priorOverrides, records, failures }, null, 2),
-    { mode: 0o600 }
-  );
+  if (!failures.length) await restoreOverrides(request, priorOverrides, failures);
+  writeArtifactJson(`artifacts/followup-${run}-results.json`, { baseline, priorOverrides, records, failures });
 }
 if (failures.length) throw new Error(failures.join('\n'));
 console.log(

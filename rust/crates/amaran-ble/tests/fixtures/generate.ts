@@ -8,7 +8,7 @@ import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { ZodError } from 'zod';
 import { desktopEffectState, desktopState, planDesktopImport } from '../../../../../src/ble/desktopLibrary.js';
-import { LocalLibrary } from '../../../../../src/ble/library.js';
+import { type LibraryImport, LocalLibrary } from '../../../../../src/ble/library.js';
 import type { MeshConfig, MeshLight } from '../../../../../src/ble/storage.js';
 
 const out = process.argv[2];
@@ -420,8 +420,14 @@ plan('invalid uuid', ['back'], 'Desktop', {
 plan('missing column', ['back'], 'Desktop', { ...empty(), scenes: [{ uuid: 'aa', name: 'x' }] });
 
 // ---------- LocalLibrary.importLibrary ----------
-const state = (cct: number) => ({ sleep: false, intensity: 500, mode: 'cct', cct, observedAt: '2026-01-01T00:00:00.000Z' });
-const importPlan = (name: string, cct = 3200) => ({
+const state = (cct: number) => ({
+  sleep: false,
+  intensity: 500,
+  mode: 'cct' as const,
+  cct,
+  observedAt: '2026-01-01T00:00:00.000Z',
+});
+const importPlan = (name: string, cct = 3200): LibraryImport => ({
   groups: [{ id: 'group:desktop:a', name: `${name} group`, members: ['back'] }],
   entries: [
     { collection: 'quickshots', entry: { id: 'desktop:quickshot:a', name: `${name} shot`, states: { back: state(cct) } } },
@@ -429,37 +435,36 @@ const importPlan = (name: string, cct = 3200) => ({
   ],
 });
 const library = new LocalLibrary();
-const libraryCases = (
+const libraryCases: readonly [LibraryImport, boolean, boolean][] = [
+  [importPlan('A'), false, false],
+  [importPlan('A'), true, false],
+  [importPlan('A'), true, false],
+  [importPlan('A', 4000), false, false],
+  [importPlan('A', 4000), true, true],
+  [importPlan('B'), true, false],
+  [importPlan('B'), true, true],
+  [{ groups: [{ id: 'group:other', name: 'b group', members: [] }], entries: [] }, false, false],
   [
-    [importPlan('A'), false, false],
-    [importPlan('A'), true, false],
-    [importPlan('A'), true, false],
-    [importPlan('A', 4000), false, false],
-    [importPlan('A', 4000), true, true],
-    [importPlan('B'), true, false],
-    [importPlan('B'), true, true],
-    [{ groups: [{ id: 'group:other', name: 'b group', members: [] }], entries: [] }, false, false],
-    [
-      {
-        groups: [],
-        entries: [
-          { collection: 'scenes', entry: { id: 's1', name: 'Same', states: { back: state(3200) } } },
-          { collection: 'scenes', entry: { id: 's2', name: 'same', states: { back: state(3200) } } },
-        ],
-      },
-      false,
-      false,
-    ],
-  ] as const
-).map(([step, apply, replace]) => ({
+    {
+      groups: [],
+      entries: [
+        { collection: 'scenes', entry: { id: 's1', name: 'Same', states: { back: state(3200) } } },
+        { collection: 'scenes', entry: { id: 's2', name: 'same', states: { back: state(3200) } } },
+      ],
+    },
+    false,
+    false,
+  ],
+];
+const libraryResults = libraryCases.map(([step, apply, replace]) => ({
   plan: step,
   apply,
   replace,
-  result: attempt(() => library.importLibrary(step as never, apply, replace)),
+  result: attempt(() => library.importLibrary(step, apply, replace)),
   after: { groups: library.groups(), presets: library.list('presets'), quickshots: library.list('quickshots') },
 }));
 
 writeFileSync(
   path.join(out, 'desktop.json'),
-  `${JSON.stringify({ states: stateCases, effects: effectCases, plans: planCases, library: libraryCases })}\n`
+  `${JSON.stringify({ states: stateCases, effects: effectCases, plans: planCases, library: libraryResults })}\n`
 );

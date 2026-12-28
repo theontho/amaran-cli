@@ -49,10 +49,17 @@ export function mediaExecutable(): string {
       ];
   for (const candidate of candidates) {
     if (!existsSync(candidate)) continue;
-    accessSync(candidate, constants.X_OK);
-    const resolved = realpathSync(candidate);
-    if (!statSync(resolved).isFile()) throw new Error('Configured ffmpeg executable is not a file');
-    return resolved;
+    try {
+      accessSync(candidate, constants.X_OK);
+      const resolved = realpathSync(candidate);
+      if (!statSync(resolved).isFile()) {
+        if (configured) throw new Error('Configured ffmpeg executable is not a file');
+        continue;
+      }
+      return resolved;
+    } catch (error) {
+      if (configured) throw error;
+    }
   }
   throw new Error('ffmpeg was not found; install it or set AMARAN_FFMPEG_PATH to its executable');
 }
@@ -164,6 +171,7 @@ export function mediaCommand(source: MediaSource): {
 }
 
 export async function* mediaSamples(source: MediaSource, signal: AbortSignal): AsyncGenerator<MediaSample> {
+  signal.throwIfAborted();
   const command = mediaCommand(source);
   const child = spawn(command.executable, command.args, { stdio: ['ignore', 'pipe', 'pipe'] });
   const assembler = new FrameAssembler(command.frameBytes, command.audio ? decodeAudio : decodeImage);
@@ -177,23 +185,31 @@ export async function* mediaSamples(source: MediaSource, signal: AbortSignal): A
     stderr = (stderr + data.toString()).slice(-4096);
   });
   child.stdout.on('data', (data: Buffer) => {
+    let produced = false;
     try {
       const sample = assembler.push(data);
-      if (sample !== undefined) latest = sample;
+      if (sample !== undefined) {
+        latest = sample;
+        produced = true;
+      }
     } catch (error) {
-      failure = error instanceof Error ? error : new Error(String(error));
+      failure ??= error instanceof Error ? error : new Error(String(error));
     }
-    notify();
+    if (produced || failure) notify();
   });
   child.once('error', (error) => {
-    failure = error;
+    failure ??= error;
     ended = true;
     notify();
   });
   const closed = new Promise<void>((resolve) =>
-    child.once('close', (code) => {
+    child.once('close', (code, closeSignal) => {
       ended = true;
-      if (code !== 0 && !signal.aborted) failure = new Error(stderr || `ffmpeg exited ${code}`);
+      if (code !== 0 && !signal.aborted) {
+        failure ??= new Error(
+          stderr || (code === null ? `ffmpeg killed by signal ${closeSignal ?? 'unknown'}` : `ffmpeg exited ${code}`)
+        );
+      }
       notify();
       resolve();
     })

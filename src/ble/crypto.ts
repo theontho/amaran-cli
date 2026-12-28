@@ -208,11 +208,13 @@ export class MeshCrypto {
     const source = header.readUInt16BE(4);
     const sequence = header.readUIntBE(1, 3);
     const control = Boolean(header[0] & 128);
+    const mic = control ? 8 : 4;
+    if (data.length < 7 + 3 + mic) throw new Error('Invalid mesh network PDU');
     const plain = decrypt(
       this.encryption,
       nonce(proxy ? 3 : 0, proxy ? 0 : header[0], sequence, source, 0, iv),
       data.subarray(7),
-      control ? 8 : 4
+      mic
     );
     return { source, sequence, control, iv, destination: plain.readUInt16BE(), transport: plain.subarray(2) };
   }

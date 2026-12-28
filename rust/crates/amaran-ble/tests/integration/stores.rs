@@ -10,8 +10,8 @@ use indexmap::IndexMap;
 use serde_json::{Value, json};
 
 use amaran_ble::dashboard::{
-    DashboardStatus, DashboardStore, JsNumber, LuxCalibration, brightness_for_lux, estimate_lux,
-    full_output_lux, simulated_cct_for_state,
+    DashboardStatus, DashboardStore, JsNumber, LuxCalibration, estimate_lux, full_output_lux,
+    simulated_cct_for_state,
 };
 use amaran_ble::library::{LocalLibrary, NativeStatus, RuntimeUpdate};
 use amaran_ble::native_groups::NativeGroups;
@@ -253,18 +253,6 @@ fn interpolates_calibrated_cct_output_and_scales_it_by_live_brightness() {
         ),
         Some(950.0)
     );
-    assert_eq!(
-        brightness_for_lux(
-            table(&[(2500, 4160.0), (7500, 5600.0)]).as_ref(),
-            5000.0,
-            2500.0
-        ),
-        Some(51.0)
-    );
-    assert_eq!(
-        brightness_for_lux(table(&[(2500, 4160.0)]).as_ref(), 2500.0, 9000.0),
-        Some(100.0)
-    );
     let cool = FixtureState {
         mode: Mode::Hsi,
         hue: Some(210),
@@ -417,18 +405,13 @@ fn native_link(config: &MeshConfig) -> (Arc<FakeLink>, Arc<Subscriptions>) {
         fail: AtomicBool::new(false),
     });
     let shared = state.clone();
-    let hex = |text: &str| -> Vec<u8> {
-        (0..text.len() / 2)
-            .map(|i| u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).unwrap())
-            .collect()
-    };
     *link.configuration.lock().unwrap() = Some(Box::new(move |address, request| {
         let opcode = u16::from_be_bytes([request[0], request[1]]);
         if opcode == 0x8008 {
-            return Ok(hex("020011020000000001000300000001000010"));
+            return Ok(hex_bytes("020011020000000001000300000001000010"));
         }
         if opcode == 0x8015 {
-            return Ok(hex("801700000000"));
+            return Ok(hex_bytes("801700000000"));
         }
         let mut groups = shared.groups.lock().unwrap();
         let set = groups.get_mut(&address).expect("unknown fixture");
@@ -462,21 +445,9 @@ fn native_link(config: &MeshConfig) -> (Arc<FakeLink>, Arc<Subscriptions>) {
     (link, state)
 }
 
-fn group_config() -> MeshConfig {
-    MeshConfig {
-        net_key: "0".repeat(32),
-        app_key: "1".repeat(32),
-        source: 32766,
-        lights: vec![
-            light("desk", "Desk", 6, LightModel::Amaran200xS),
-            light("back", "Back", 10, LightModel::Amaran150c),
-        ],
-    }
-}
-
 #[tokio::test(start_paused = true)]
 async fn native_groups_add_synchronize_and_remove_only_their_owned_address() {
-    let config = group_config();
+    let config = common::config();
     let (link, state) = native_link(&config);
     let library = Arc::new(LocalLibrary::in_memory());
     let group = library.create_group("Work").unwrap();
@@ -500,7 +471,7 @@ async fn native_groups_add_synchronize_and_remove_only_their_owned_address() {
 
 #[tokio::test(start_paused = true)]
 async fn native_groups_journal_partial_operations_and_resume() {
-    let config = group_config();
+    let config = common::config();
     let (link, state) = native_link(&config);
     let library = Arc::new(LocalLibrary::in_memory());
     let group = library.create_group("Work").unwrap();
@@ -533,7 +504,7 @@ async fn native_groups_journal_partial_operations_and_resume() {
 
 #[tokio::test(start_paused = true)]
 async fn native_groups_refuse_an_address_used_by_another_group() {
-    let config = group_config();
+    let config = common::config();
     let (link, _) = native_link(&config);
     let library = Arc::new(LocalLibrary::in_memory());
     let group = library.create_group("Work").unwrap();
@@ -550,11 +521,12 @@ async fn native_groups_refuse_an_address_used_by_another_group() {
 
 #[tokio::test(start_paused = true)]
 async fn native_group_batches_send_once_to_the_group_address_through_the_controller() {
-    let config = group_config();
+    let config = common::config();
     let (link, _) = native_link(&config);
     let library = Arc::new(LocalLibrary::in_memory());
     let group = library.create_group("Work").unwrap();
     library.update_group(&group.id, "desk", false).unwrap();
+    library.update_group(&group.id, "back", false).unwrap();
     let controller = amaran_ble::controller::VerifiedController::new(
         amaran_ble::shared_config(config.clone()),
         link.clone() as Arc<dyn amaran_ble::link::MeshLink>,
@@ -573,18 +545,26 @@ async fn native_group_batches_send_once_to_the_group_address_through_the_control
     let value = serde_json::to_value(result).unwrap();
     assert_eq!(value["native"]["status"], "ready");
     assert_eq!(value["native"]["address"], 0xc100);
-    let inspected = controller
-        .native_group(
-            library.clone(),
+    let address = value["native"]["address"].as_u64().unwrap() as u16;
+    link.clear_sends();
+    let batch = controller
+        .batch(
+            vec!["desk".into(), "back".into()],
+            "on",
+            amaran_ble::controller::Args::new(),
+            false,
             None,
-            amaran_ble::controller::NativeAction::Inspect,
-            None,
-            None,
+            Some(address),
         )
         .await
         .unwrap();
-    let inspected = serde_json::to_value(inspected).unwrap();
-    assert_eq!(inspected.as_array().unwrap().len(), 2);
+    assert_eq!(
+        batch.delivery,
+        amaran_ble::controller::Delivery::NativeGroup
+    );
+    let sent_addresses: Vec<u16> = link.sends.lock().unwrap().iter().map(|(a, _)| *a).collect();
+    assert_eq!(sent_addresses[0], 0xc100);
+    assert_eq!(sent_addresses.iter().filter(|a| **a == 0xc100).count(), 1);
 }
 
 #[test]
@@ -650,11 +630,11 @@ fn library_and_dashboard_roll_back_in_memory_state_on_disk_write_failure() {
         .unwrap();
     library.set_override("desk", 5000).unwrap();
 
-    // Pre-create `<file>.<pid>.tmp` as a directory so atomic_write fails cleanly on create_new.
-    let blocker = dir
-        .path()
-        .join(format!("library.json.{}.tmp", std::process::id()));
+    // Replace `library.json` with a non-empty directory so atomic_write fails on rename.
+    let blocker = dir.path().join("library.json");
+    let _ = std::fs::remove_file(&blocker);
     std::fs::create_dir(&blocker).unwrap();
+    std::fs::write(blocker.join("lock"), b"x").unwrap();
 
     // 1. Structural save failure must leave scenes untouched.
     let err = library
@@ -688,7 +668,7 @@ fn library_and_dashboard_roll_back_in_memory_state_on_disk_write_failure() {
     assert!(library.import_library(&plan, true, true).is_err());
     assert_eq!(library.list(Collection::Scenes).len(), 1);
 
-    std::fs::remove_dir(&blocker).unwrap();
+    std::fs::remove_dir_all(&blocker).unwrap();
 
     // 4. DashboardStore settings and status rollback on disk failure.
     let store = DashboardStore::new(Some(dir.path()), &["desk".into(), "back".into()]).unwrap();
@@ -703,15 +683,14 @@ fn library_and_dashboard_roll_back_in_memory_state_on_disk_write_failure() {
     };
     store.save_status(seed_status.clone()).unwrap();
 
-    let settings_blocker = dir.path().join(format!(
-        "dashboard-settings.json.{}.tmp",
-        std::process::id()
-    ));
-    let status_blocker = dir
-        .path()
-        .join(format!("dashboard-status.json.{}.tmp", std::process::id()));
+    let settings_blocker = dir.path().join("dashboard-settings.json");
+    let status_blocker = dir.path().join("dashboard-status.json");
+    let _ = std::fs::remove_file(&settings_blocker);
+    let _ = std::fs::remove_file(&status_blocker);
     std::fs::create_dir(&settings_blocker).unwrap();
+    std::fs::write(settings_blocker.join("lock"), b"x").unwrap();
     std::fs::create_dir(&status_blocker).unwrap();
+    std::fs::write(status_blocker.join("lock"), b"x").unwrap();
 
     let mut patch = serde_json::Map::new();
     patch.insert("title".into(), json!("Blocked Title"));
@@ -731,8 +710,8 @@ fn library_and_dashboard_roll_back_in_memory_state_on_disk_write_failure() {
     assert!(store.save_status(blocked_status).is_err());
     assert_eq!(store.status().unwrap().lighting["desk"].intensity, 10);
 
-    std::fs::remove_dir(&settings_blocker).unwrap();
-    std::fs::remove_dir(&status_blocker).unwrap();
+    std::fs::remove_dir_all(&settings_blocker).unwrap();
+    std::fs::remove_dir_all(&status_blocker).unwrap();
 }
 
 #[test]

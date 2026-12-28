@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 
-/// The vendor model that carries Amaran native group subscriptions.
+/// The SIG model that carries Amaran native group subscriptions.
 pub const NATIVE_GROUP_MODEL: u16 = 0x1000;
 /// First address tried when allocating a native group.
 pub const DEFAULT_GROUP_ADDRESS: u16 = 0xc100;

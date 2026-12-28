@@ -223,7 +223,8 @@ async fn desktop_work(
             let mode = FAN_MODES
                 .iter()
                 .find(|(n, _)| *n == desired)
-                .map_or(0, |(_, m)| *m);
+                .map(|(_, m)| *m)
+                .ok_or_else(|| anyhow!("Unknown fan mode: {desired}"))?;
             ok(controller.set_fan_mode(&key, mode).await)?;
             println!(
                 "{}",

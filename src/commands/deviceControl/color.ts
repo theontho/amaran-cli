@@ -4,8 +4,10 @@ import type { CommandDeps, CommandOptions, Device, LightController } from '../..
 import {
   addStandardOptions,
   commandCallbackPromise,
+  deviceDisplayName,
   fetchAllLightStates,
-  getLightDevices,
+  getLightDevicesOrReport,
+  parseIntensityOptionOrExit,
   runDeviceAction,
 } from '../cmdUtils.js';
 
@@ -106,20 +108,14 @@ export function registerColor(program: Command, deps: CommandDeps) {
     .action(asyncCommand(handleColor(deps)));
 }
 
+async function printDeviceColor(displayName: string, config: Record<string, unknown>): Promise<void> {
+  console.log(chalk.green(formatColorLine(displayName, config)));
+}
+
 function handleColor(deps: CommandDeps) {
   return async (colorStr: string | undefined, deviceQuery: string | undefined, options: CommandOptions) => {
-    // Handle get mode
     if (options.get) {
-      // Argument shifting: if only one arg provided and it might be a device (or if colorStr is undefined)
-      // For color command, if user types `color -g mydevice`, colorStr will be "mydevice".
-      // If user types `color -g`, colorStr is undefined.
-      let targetDevice = deviceQuery;
-      if (!targetDevice && colorStr) {
-        // If colorStr does not look like a color (hex/name) but might be a device?
-        // Actually, if fetching, we don't care about color arg. So whatever is passed is likely the device or ignored.
-        // It's safer to treat the first arg as device if getting.
-        targetDevice = colorStr;
-      }
+      const targetDevice = deviceQuery ?? colorStr;
 
       return runDeviceAction(
         {
@@ -129,24 +125,13 @@ function handleColor(deps: CommandDeps) {
           actionName: 'get color',
         },
         async (device, controller) => {
-          const displayName = device.device_name || device.name || device.id || device.node_id || 'Unknown';
+          const displayName = deviceDisplayName(device);
           const config = await fetchColorConfig(device, controller);
-          console.log(chalk.green(formatColorLine(displayName, config)));
+          await printDeviceColor(displayName, config);
         },
         async (controller) => {
-          // Apply to all devices loop
-          const devices = controller.getDevices();
-          if (devices.length === 0) {
-            console.log(chalk.yellow('No devices found'));
-            return;
-          }
-          // Filter for light devices only
-          const lightDevices = getLightDevices(devices);
-
-          if (lightDevices.length === 0) {
-            console.log(chalk.yellow('No light devices found'));
-            return;
-          }
+          const lightDevices = getLightDevicesOrReport(controller);
+          if (!lightDevices) return;
 
           const fetched = await fetchAllLightStates(
             controller,
@@ -157,8 +142,7 @@ function handleColor(deps: CommandDeps) {
 
           let firstError: Error | undefined;
           for (const entry of fetched) {
-            const displayName =
-              entry.device.device_name || entry.device.name || entry.device.id || entry.device.node_id || 'Unknown';
+            const displayName = deviceDisplayName(entry.device);
             if (entry.kind === 'disconnected') {
               console.log(chalk.yellow(`⚠ ${displayName}: Disconnected (away)`));
             } else if (entry.kind === 'unreachable') {
@@ -176,22 +160,13 @@ function handleColor(deps: CommandDeps) {
       );
     }
 
-    // Set mode (original logic)
     if (!colorStr) {
       console.error(chalk.red("error: missing required argument 'color'"));
       process.exit(1);
     }
 
     const color = colorStr;
-    let intensity: number | undefined;
-    if (options.intensity) {
-      intensity = parseInt(options.intensity as string, 10);
-      if (Number.isNaN(intensity) || intensity < 0 || intensity > 100) {
-        console.error(chalk.red('Intensity must be a number between 0 and 100'));
-        process.exit(1);
-      }
-      intensity = intensity * 10;
-    }
+    const intensity = parseIntensityOptionOrExit(options.intensity);
 
     return runDeviceAction(
       {
@@ -200,8 +175,7 @@ function handleColor(deps: CommandDeps) {
         deviceQuery,
         actionName: 'set color',
         onSuccess: (device: Device) => {
-          const displayName = device.device_name || device.name || device.id || device.node_id || 'Unknown';
-          let msg = `✓ ${displayName} color set to ${color}`;
+          let msg = `✓ ${deviceDisplayName(device)} color set to ${color}`;
           if (intensity !== undefined) {
             msg += ` at ${intensity / 10}% intensity`;
           }

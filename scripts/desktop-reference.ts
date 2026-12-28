@@ -5,6 +5,16 @@ import { captureWebcam } from './webcam.js';
 
 const ws = new WebSocket(process.env.AMARAN_REFERENCE_WS ?? 'ws://127.0.0.1:12345');
 const pending = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
+function failPending(error: Error) {
+  for (const request of pending.values()) request.reject(error);
+  pending.clear();
+}
+ws.on('error', (error) => {
+  failPending(error instanceof Error ? error : new Error(String(error)));
+});
+ws.on('close', () => {
+  if (pending.size) failPending(new Error('Desktop WebSocket closed while commands were pending'));
+});
 ws.on('message', (raw) => {
   const message = JSON.parse(raw.toString());
   const key = `${message.request?.type}:${message.request?.node_id ?? ''}`;
@@ -38,15 +48,25 @@ const fixtures = [
 
 try {
   await new Promise<void>((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error('Desktop connection timeout')), 8000);
-    ws.once('open', () => {
+    const cleanup = () => {
       clearTimeout(timeout);
+      ws.off('open', onOpen);
+      ws.off('error', onError);
+    };
+    const onOpen = () => {
+      cleanup();
       resolve();
-    });
-    ws.once('error', (error) => {
-      clearTimeout(timeout);
+    };
+    const onError = (error: Error) => {
+      cleanup();
       reject(error);
-    });
+    };
+    const timeout = setTimeout(() => {
+      cleanup();
+      reject(new Error('Desktop connection timeout'));
+    }, 8000);
+    ws.once('open', onOpen);
+    ws.once('error', onError);
   });
   mkdirSync('artifacts', { recursive: true });
   const snapshot = [];

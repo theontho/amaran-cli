@@ -195,7 +195,7 @@ impl Programs {
         if let Some(source) = &program.source
             && !matches!(source, MediaSource::Samples { .. })
         {
-            MediaProcess::command(source)?;
+            MediaProcess::check(source)?;
         }
         let generations: Vec<u64> = {
             let mut registry = self.registry.lock().unwrap();
@@ -522,6 +522,14 @@ async fn run(controller: &VerifiedController, job: &Arc<Job>) {
     }
 }
 
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn run_media(controller: &VerifiedController, job: &Arc<Job>) -> Result<()> {
     let program = &job.program;
     let cancel = &job.cancel;
@@ -530,18 +538,18 @@ async fn run_media(controller: &VerifiedController, job: &Arc<Job>) -> Result<()
         .clone()
         .ok_or_else(|| BleError::msg("Missing media source"))?;
     let source_signal = cancel.child();
+    let mut process = match source {
+        MediaSource::Samples { .. } => None,
+        source => Some(MediaProcess::spawn(&source)?),
+    };
     let mut timer = {
         let signal = source_signal.clone();
-        tokio::spawn(async move {
+        AbortOnDrop(tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(10)).await;
             signal.abort_with(BleError::msg(
                 "Media capture did not start within 10 seconds",
             ));
-        })
-    };
-    let mut process = match source {
-        MediaSource::Samples { .. } => None,
-        source => Some(MediaProcess::spawn(&source)?),
+        }))
     };
     let mut media_started: Option<i64> = None;
     let (mut smoothed, mut next) = (0.0f64, 0i64);
@@ -560,15 +568,14 @@ async fn run_media(controller: &VerifiedController, job: &Arc<Job>) -> Result<()
                 None => {
                     let started = monotonic_ms();
                     media_started = Some(started);
-                    timer.abort();
                     let signal = source_signal.clone();
                     let duration = program.duration;
-                    timer = tokio::spawn(async move {
+                    timer = AbortOnDrop(tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_secs_f64(duration)).await;
                         signal.abort_with(BleError::Aborted {
                             message: DURATION_END.into(),
                         });
-                    });
+                    }));
                     started
                 }
             };
@@ -612,14 +619,14 @@ async fn run_media(controller: &VerifiedController, job: &Arc<Job>) -> Result<()
         Ok(())
     }
     .await;
-    timer.abort();
+    drop(timer);
     if let Some(process) = process {
         process.stop().await;
     }
     match result {
         Err(BleError::Aborted { message }) if message == DURATION_END && !cancel.is_aborted() => {}
         Err(error) => return Err(error),
-        Ok(()) => {}
+        Ok(()) => cancel.check()?,
     }
     if job.status().frames == 0 {
         return Err(BleError::msg(

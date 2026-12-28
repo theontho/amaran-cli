@@ -102,6 +102,7 @@ pub fn proxy_fragments(kind: u8, data: &[u8], size: usize) -> Vec<Vec<u8>> {
     if data.len() <= size {
         return vec![with_header(kind, data)];
     }
+    let size = size.max(1);
     data.chunks(size)
         .enumerate()
         .map(|(index, chunk)| {
@@ -185,5 +186,23 @@ mod tests {
             })
         );
         assert!(assembler.push(&[0xc0, 2]).is_err());
+    }
+
+    #[test]
+    fn proxy_fragments_handles_zero_size_without_panicking() {
+        let fragments = proxy_fragments(PROXY_NETWORK, &[1, 2, 3], 0);
+        assert_eq!(fragments.len(), 3);
+        let mut assembler = ProxyAssembler::new();
+        let mut reassembled = None;
+        for fragment in &fragments {
+            reassembled = assembler.push(fragment).unwrap();
+        }
+        assert_eq!(
+            reassembled,
+            Some(ProxyPdu {
+                kind: PROXY_NETWORK,
+                data: vec![1, 2, 3]
+            })
+        );
     }
 }

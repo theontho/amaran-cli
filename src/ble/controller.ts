@@ -15,6 +15,7 @@ import {
 import { describeFan, FanSettingSchema, FanStateSchema } from './fan.js';
 import type { LocalLibrary, RuntimeUpdate, SteadyHistory } from './library.js';
 import { NativeGroups } from './nativeGroups.js';
+import { numberInRange } from './packets.js';
 import type { UnprovisionedDevice } from './provisioning.js';
 import type { ProductInfo } from './settings.js';
 import type { MeshConfig, MeshLight } from './storage.js';
@@ -27,7 +28,6 @@ import {
   type FixtureState,
   fanPacket,
   hsiPacket,
-  numberInRange,
   parseFanMode,
   powerPacket,
   validateFanRpm,

@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as cheerio from 'cheerio';
+import { extractTable } from './doc-extract-utils.js';
 
 const HTML_PATH = path.resolve('docs/api-extract.html');
 const OUTPUT_PATH = path.resolve('docs/API_REFERENCE.md');
@@ -18,49 +19,10 @@ function extractJson($: cheerio.CheerioAPI, codeBlock: cheerio.Cheerio<any>): st
   }
 
   try {
-    // Try to parse and re-stringify to ensure it's clean
     return JSON.stringify(JSON.parse(jsonText), null, 2);
   } catch (_e) {
-    // If parsing fails, return the raw text cleaned up a bit
     return jsonText.trim();
   }
-}
-
-function extractTable($: cheerio.CheerioAPI, table: cheerio.Cheerio<any>): string {
-  const headers: string[] = [];
-  table.find('thead th').each((_i, el) => {
-    headers.push(
-      $(el as any)
-        .text()
-        .trim()
-    );
-  });
-
-  const rows: string[][] = [];
-  table.find('tbody tr').each((_i, tr) => {
-    const row: string[] = [];
-    $(tr as any)
-      .find('td')
-      .each((_j, td) => {
-        row.push(
-          $(td as any)
-            .text()
-            .trim()
-            .replace(/\n/g, ' ')
-        );
-      });
-    rows.push(row);
-  });
-
-  if (headers.length === 0) return '';
-
-  let md = `| ${headers.join(' | ')} |\n`;
-  md += `| ${headers.map(() => '---').join(' | ')} |\n`;
-  rows.forEach((row) => {
-    md += `| ${row.join(' | ')} |\n`;
-  });
-
-  return md;
 }
 
 async function run() {
@@ -77,7 +39,7 @@ async function run() {
 
   $('h2.anchor').each((_i, el) => {
     const $el = $(el as any);
-    const name = $el.text().replace('​', '').trim(); // Remove zero-width space
+    const name = $el.text().replaceAll('\u200b', '').trim();
     markdown += `## ${name}\n\n`;
 
     const $blockquote = $el.next('blockquote');
@@ -85,9 +47,25 @@ async function run() {
       markdown += `> ${$blockquote.text().trim()}\n\n`;
     }
 
-    // Traverse until next h2
     let curr = $el.next();
     const seenContent = new Set<string>();
+
+    const recordJsonBlock = (block: cheerio.Cheerio<any>) => {
+      const json = extractJson($, block);
+      const codeBlock = `\`\`\`json\n${json}\n\`\`\`\n\n`;
+      if (!seenContent.has(codeBlock)) {
+        markdown += codeBlock;
+        seenContent.add(codeBlock);
+      }
+    };
+
+    const recordTableBlock = (block: cheerio.Cheerio<any>) => {
+      const tableMd = extractTable($, block);
+      if (tableMd && !seenContent.has(tableMd)) {
+        markdown += `${tableMd}\n\n`;
+        seenContent.add(tableMd);
+      }
+    };
 
     while (curr.length && !curr.is('h2')) {
       const text = curr.text().trim().toLowerCase();
@@ -98,50 +76,25 @@ async function run() {
         } else if (text === 'response') {
           markdown += '### Response\n\n';
         } else if (text) {
-          // Skip empty paragraphs or labels we already handle
-          if (text !== 'request' && text !== 'response') {
-            const pText = curr.text().trim();
-            if (!seenContent.has(pText)) {
-              markdown += `${pText}\n\n`;
-              seenContent.add(pText);
-            }
+          const pText = curr.text().trim();
+          if (!seenContent.has(pText)) {
+            markdown += `${pText}\n\n`;
+            seenContent.add(pText);
           }
         }
       } else if (curr.hasClass('language-json')) {
-        const json = extractJson($, curr);
-        const codeBlock = `\`\`\`json\n${json}\n\`\`\`\n\n`;
-        if (!seenContent.has(codeBlock)) {
-          markdown += codeBlock;
-          seenContent.add(codeBlock);
-        }
+        recordJsonBlock(curr);
       } else if (curr.is('table')) {
-        const tableMd = extractTable($, curr);
-        if (tableMd && !seenContent.has(tableMd)) {
-          markdown += `${tableMd}\n\n`;
-          seenContent.add(tableMd);
-        }
+        recordTableBlock(curr);
       }
 
-      // Also look inside divs if they contain the table or code
       if (curr.is('div')) {
-        const jsonBlock = curr.find('.language-json');
-        if (jsonBlock.length) {
-          const json = extractJson($, jsonBlock);
-          const codeBlock = `\`\`\`json\n${json}\n\`\`\`\n\n`;
-          if (!seenContent.has(codeBlock)) {
-            markdown += codeBlock;
-            seenContent.add(codeBlock);
-          }
-        }
-
-        const tableBlock = curr.find('table');
-        if (tableBlock.length) {
-          const tableMd = extractTable($, tableBlock);
-          if (tableMd && !seenContent.has(tableMd)) {
-            markdown += `${tableMd}\n\n`;
-            seenContent.add(tableMd);
-          }
-        }
+        curr.find('.language-json').each((_j, node) => {
+          recordJsonBlock($(node));
+        });
+        curr.find('table').each((_j, node) => {
+          recordTableBlock($(node));
+        });
       }
 
       curr = curr.next();

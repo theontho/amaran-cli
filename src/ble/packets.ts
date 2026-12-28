@@ -13,3 +13,14 @@ export function packet(type: number, bits = 0n): Buffer {
   data[0] = data.subarray(1).reduce((sum, value) => sum + value, 0) & 255;
   return data;
 }
+
+export function verifyTelinkChecksum(data: Buffer, message: string): void {
+  if ((data.subarray(1).reduce((sum, value) => sum + value, 0) & 255) !== data[0]) {
+    throw new Error(message);
+  }
+}
+
+export function telinkFieldReader(data: Buffer): (offset: bigint, mask: bigint) => number {
+  const bits = data.readBigUInt64LE() | (BigInt(data[8]) << 64n);
+  return (offset: bigint, mask: bigint) => Number((bits >> offset) & mask);
+}

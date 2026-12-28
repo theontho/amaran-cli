@@ -1,13 +1,15 @@
 import chalk from 'chalk';
 import type { Command } from 'commander';
-import type { CommandDeps, CommandOptions, Device } from '../../deviceControl/types.js';
+import type { CommandDeps, CommandOptions, Device, LightController } from '../../deviceControl/types.js';
 import {
   addStandardOptions,
   commandCallbackPromise,
   commandCallbackResult,
+  deviceDisplayName,
   fetchAllLightStates,
   getAppliedNumber,
-  getLightDevices,
+  getLightDevicesOrReport,
+  parseNumberInRangeOrExit,
   runDeviceAction,
 } from '../cmdUtils.js';
 
@@ -40,6 +42,46 @@ export function registerIntensity(program: Command, deps: CommandDeps) {
     .action(asyncCommand(handleIntensity(deps)));
 }
 
+function readIntensityValue(data: unknown): number | undefined {
+  let state = data;
+  if (state && typeof state === 'object' && 'data' in state) {
+    state = (state as { data: unknown }).data;
+  }
+  if (typeof state === 'number') return state;
+  if (state && typeof state === 'object' && 'intensity' in state) {
+    const val = (state as { intensity?: unknown }).intensity;
+    return typeof val === 'number' ? val : undefined;
+  }
+  return undefined;
+}
+
+async function printDeviceIntensity(device: Device, controller: LightController): Promise<void> {
+  const nodeId = device.node_id;
+  if (!nodeId) return;
+
+  await new Promise<void>((resolve, reject) => {
+    try {
+      controller.getIntensity(nodeId, (success, message, data) => {
+        const displayName = deviceDisplayName(device);
+        if (!success) {
+          process.exitCode = 1;
+          console.error(chalk.red(`✗ ${displayName}: Failed to get intensity: ${message}`));
+          resolve();
+          return;
+        }
+
+        const intensityVal = readIntensityValue(data);
+        const displayIntensity =
+          typeof intensityVal === 'number' && Number.isFinite(intensityVal) ? intensityVal / 10 : 'unknown';
+        console.log(chalk.green(`✓ ${displayName}: ${displayIntensity}%`));
+        resolve();
+      });
+    } catch (error) {
+      reject(error);
+    }
+  });
+}
+
 function handleIntensity(deps: CommandDeps) {
   return async (intensityStr: string | undefined, deviceQuery: string | undefined, options: CommandOptions) => {
     if (options.get) {
@@ -52,34 +94,10 @@ function handleIntensity(deps: CommandDeps) {
           deviceQuery: targetDevice,
           actionName: 'get intensity',
         },
-        async (device, controller) => {
-          return new Promise((resolve) => {
-            controller.getIntensity(device.node_id as string, (success, message, data) => {
-              const displayName = device.device_name || device.name || device.id || device.node_id || 'Unknown';
-              if (!success) {
-                console.error(chalk.red(`✗ ${displayName}: Failed to get intensity: ${message}`));
-                resolve();
-                return;
-              }
-              console.log(chalk.green(formatIntensityLine(displayName, data)));
-              resolve();
-            });
-          });
-        },
+        (device, controller) => printDeviceIntensity(device, controller),
         async (controller) => {
-          const devices = controller.getDevices();
-          if (devices.length === 0) {
-            console.log(chalk.yellow('No devices found'));
-            return;
-          }
-
-          // Filter for light devices only, skipping groups like 'ALL'
-          const lightDevices = getLightDevices(devices);
-
-          if (lightDevices.length === 0) {
-            console.log(chalk.yellow('No light devices found'));
-            return;
-          }
+          const lightDevices = getLightDevicesOrReport(controller);
+          if (!lightDevices) return;
 
           const fetched = await fetchAllLightStates(
             controller,
@@ -89,13 +107,13 @@ function handleIntensity(deps: CommandDeps) {
           );
 
           for (const entry of fetched) {
-            const displayName =
-              entry.device.device_name || entry.device.name || entry.device.id || entry.device.node_id || 'Unknown';
+            const displayName = deviceDisplayName(entry.device);
             if (entry.kind === 'disconnected') {
               console.log(chalk.yellow(`⚠ ${displayName}: Disconnected (away)`));
             } else if (entry.kind === 'unreachable') {
               console.log(chalk.yellow(`⚠ ${displayName}: Unreachable (silent/cooling)`));
             } else if (entry.kind === 'error') {
+              process.exitCode = 1;
               console.error(chalk.red(`✗ ${displayName}: Failed to get intensity: ${entry.error.message}`));
             } else {
               console.log(chalk.green(formatIntensityLine(displayName, entry.data)));
@@ -105,22 +123,16 @@ function handleIntensity(deps: CommandDeps) {
       );
     }
 
-    if (!intensityStr) {
+    if (intensityStr === undefined || intensityStr === '') {
       console.error(chalk.red('Error: value is required unless using --get'));
       process.exit(1);
     }
 
-    const intensity = Number(intensityStr);
-    if (!Number.isFinite(intensity) || intensity < (options.relative ? -100 : 0) || intensity > 100) {
-      console.error(
-        chalk.red(
-          options.relative
-            ? 'Relative intensity must be between -100 and 100'
-            : 'Intensity must be a number between 0 and 100'
-        )
-      );
-      process.exit(1);
-    }
+    const min = options.relative ? -100 : 0;
+    const errMsg = options.relative
+      ? 'Relative intensity must be between -100 and 100'
+      : 'Intensity must be a number between 0 and 100';
+    const intensity = parseNumberInRangeOrExit(intensityStr, min, 100, errMsg);
 
     // Convert 0-100 user input to 0-1000 API range
     const apiIntensity = intensity * 10;
@@ -133,7 +145,7 @@ function handleIntensity(deps: CommandDeps) {
         deviceQuery,
         actionName: 'set intensity',
         onSuccess: (device: Device) => {
-          const name = device.device_name || device.name || device.id || device.node_id || 'Unknown';
+          const name = deviceDisplayName(device);
           return options.relative
             ? `✓ ${name} intensity adjusted${appliedIntensity === undefined ? '' : ` to ${appliedIntensity}%`} (relative request ${intensity}%)`
             : `✓ ${name} intensity set to ${appliedIntensity ?? intensity}%`;

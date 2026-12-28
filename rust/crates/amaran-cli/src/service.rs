@@ -70,14 +70,17 @@ impl Runner for SystemRunner {
 pub enum Platform {
     Launchd,
     Systemd,
+    Unsupported,
 }
 
 impl Platform {
     pub fn current() -> Platform {
         if cfg!(target_os = "linux") {
             Platform::Systemd
-        } else {
+        } else if cfg!(target_os = "macos") {
             Platform::Launchd
+        } else {
+            Platform::Unsupported
         }
     }
 }
@@ -127,7 +130,7 @@ impl ServiceEnv<'_> {
                     logs.join("amaran-circadian-service-error.log"),
                 )
             }
-            Platform::Systemd => (
+            Platform::Systemd | Platform::Unsupported => (
                 self.config_dir.join("circadian.log"),
                 self.config_dir.join("circadian-error.log"),
             ),
@@ -155,7 +158,47 @@ impl ServiceEnv<'_> {
     }
 }
 
-/// `escapeXmlText`.
+/// `unescapeXmlText`.
+pub fn unescape_xml_text(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        if let Some(tail) = after.strip_prefix("&amp;") {
+            out.push('&');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&lt;") {
+            out.push('<');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&gt;") {
+            out.push('>');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&quot;") {
+            out.push('"');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&apos;") {
+            out.push('\'');
+            rest = tail;
+        } else {
+            out.push('&');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn require_supported(platform: Platform) -> Result<(), i32> {
+    if platform == Platform::Unsupported {
+        eprintln!(
+            "{}",
+            red("Service management requires macOS (launchd) or Linux (systemd)")
+        );
+        return Err(1);
+    }
+    Ok(())
+}
 pub fn escape_xml_text(value: &str) -> String {
     value
         .replace('&', "&amp;")
@@ -285,9 +328,19 @@ fn systemctl(env: &ServiceEnv<'_>, args: &[&str]) -> Result<String, String> {
 
 /// `service install`. Returns the exit code.
 pub fn install(env: &ServiceEnv<'_>, interval: &str, curve: &str) -> i32 {
+    if let Err(code) = require_supported(env.platform) {
+        return code;
+    }
     let parsed = parse_int(interval);
     if parsed.is_nan() || parsed < 10.0 {
         eprintln!("{}", red("Interval must be at least 10 seconds"));
+        return 1;
+    }
+    if !parsed.is_finite() || parsed > f64::from(u32::MAX) {
+        eprintln!(
+            "{}",
+            red(&format!("Interval must be at most {} seconds", u32::MAX))
+        );
         return 1;
     }
     let interval = parsed as u32;
@@ -316,11 +369,14 @@ pub fn install(env: &ServiceEnv<'_>, interval: &str, curve: &str) -> i32 {
         match env.platform {
             Platform::Launchd => {
                 let plist = ServiceEnv::plist_path(&home);
+                if let Some(dir) = plist.parent() {
+                    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+                }
                 std::fs::write(
                     &plist,
                     launchd_plist(exe, curve, interval, &stdout, &stderr),
                 )
-                .map_err(|e| node_write_error(&e, &plist))?;
+                .map_err(|e| node_fs_error(&e, "open", &plist.display().to_string()))?;
                 println!(
                     "{}",
                     green(&format!("✓ Created service file: {}", plist.display()))
@@ -344,9 +400,9 @@ pub fn install(env: &ServiceEnv<'_>, interval: &str, curve: &str) -> i32 {
                         &stderr,
                     ),
                 )
-                .map_err(|e| node_write_error(&e, &service))?;
+                .map_err(|e| node_fs_error(&e, "open", &service.display().to_string()))?;
                 std::fs::write(&timer, systemd_timer(interval))
-                    .map_err(|e| node_write_error(&e, &timer))?;
+                    .map_err(|e| node_fs_error(&e, "open", &timer.display().to_string()))?;
                 println!(
                     "{}",
                     green(&format!("✓ Created service file: {}", service.display()))
@@ -358,6 +414,7 @@ pub fn install(env: &ServiceEnv<'_>, interval: &str, curve: &str) -> i32 {
                 systemctl(env, &["daemon-reload"])?;
                 systemctl(env, &["enable", "--now", SYSTEMD_TIMER])?;
             }
+            Platform::Unsupported => unreachable!(),
         }
         Ok(())
     })();
@@ -387,18 +444,23 @@ pub fn install(env: &ServiceEnv<'_>, interval: &str, curve: &str) -> i32 {
     0
 }
 
-/// Node's `writeFileSync` error text, e.g. `ENOENT: no such file or directory, open '<path>'`.
-fn node_write_error(error: &std::io::Error, path: &Path) -> String {
+/// Node's `fs` error message, e.g. `ENOENT: no such file or directory, open 'x'`.
+pub(crate) fn node_fs_error(error: &std::io::Error, syscall: &str, path: &str) -> String {
     let (code, text) = match error.kind() {
         std::io::ErrorKind::NotFound => ("ENOENT", "no such file or directory"),
         std::io::ErrorKind::PermissionDenied => ("EACCES", "permission denied"),
+        std::io::ErrorKind::IsADirectory => ("EISDIR", "illegal operation on a directory"),
+        std::io::ErrorKind::NotADirectory => ("ENOTDIR", "not a directory"),
         _ => return error.to_string(),
     };
-    format!("{code}: {text}, open '{}'", path.display())
+    format!("{code}: {text}, {syscall} '{path}'")
 }
 
 /// `service uninstall`.
 pub fn uninstall(env: &ServiceEnv<'_>) -> i32 {
+    if let Err(code) = require_supported(env.platform) {
+        return code;
+    }
     let home = match env.home() {
         Ok(home) => home.to_path_buf(),
         Err(code) => return code,
@@ -421,7 +483,9 @@ pub fn uninstall(env: &ServiceEnv<'_>) -> i32 {
                 if !service.exists() && !timer.exists() {
                     return Ok(false);
                 }
-                systemctl(env, &["disable", "--now", SYSTEMD_TIMER])?;
+                if timer.exists() {
+                    systemctl(env, &["disable", "--now", SYSTEMD_TIMER])?;
+                }
                 for file in [&timer, &service] {
                     if file.exists() {
                         std::fs::remove_file(file).map_err(|e| e.to_string())?;
@@ -429,6 +493,7 @@ pub fn uninstall(env: &ServiceEnv<'_>) -> i32 {
                 }
                 systemctl(env, &["daemon-reload"])?;
             }
+            Platform::Unsupported => unreachable!(),
         }
         Ok(true)
     })();
@@ -462,24 +527,24 @@ pub fn uninstall(env: &ServiceEnv<'_>) -> i32 {
 /// `node` interpreter (agents installed by the TypeScript CLI).
 pub fn plist_program(plist: &str) -> Option<String> {
     let start = plist.find("<key>ProgramArguments</key>")?;
-    let rest = &plist[start..];
-    let open = rest.find("<array>")?;
+    let rest = plist[start + "<key>ProgramArguments</key>".len()..].trim_start();
+    let rest = rest.strip_prefix("<array>")?;
     let close = rest.find("</array>").unwrap_or(rest.len());
-    let array = rest.get(open..close)?;
-    let strings: Vec<&str> = array
+    let array = &rest[..close];
+    let strings: Vec<String> = array
         .split("<string>")
         .skip(1)
-        .filter_map(|s| s.split("</string>").next())
+        .filter_map(|s| s.split("</string>").next().map(unescape_xml_text))
         .collect();
-    let first = *strings.first()?;
+    let first = strings.first()?;
     let name = Path::new(first)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     if name == "node" || name == "nodejs" {
-        strings.get(1).map(|s| s.to_string())
+        strings.get(1).cloned()
     } else {
-        Some(first.to_string())
+        Some(first.clone())
     }
 }
 
@@ -536,8 +601,11 @@ fn last_lines(text: &str, count: usize) -> Vec<&str> {
     lines[lines.len().saturating_sub(count)..].to_vec()
 }
 
-/// `service status`. Always exits 0, like the TypeScript.
+/// `service status`.
 pub fn status(env: &ServiceEnv<'_>) -> i32 {
+    if let Err(code) = require_supported(env.platform) {
+        return code;
+    }
     let home = match env.home() {
         Ok(home) => home.to_path_buf(),
         Err(code) => return code,
@@ -554,6 +622,7 @@ pub fn status(env: &ServiceEnv<'_>) -> i32 {
             let installed = dir.join(SYSTEMD_TIMER).exists() && dir.join(SYSTEMD_SERVICE).exists();
             (dir.join(SYSTEMD_SERVICE), installed)
         }
+        Platform::Unsupported => unreachable!(),
     };
     if !installed {
         println!("{}", yellow("Circadian lighting service not installed"));
@@ -567,10 +636,11 @@ pub fn status(env: &ServiceEnv<'_>) -> i32 {
                     "{} {message}",
                     red("Failed to check circadian lighting service status:")
                 );
-                return 0;
+                return 1;
             }
         },
         Platform::Systemd => systemctl(env, &["is-active", "--quiet", SYSTEMD_TIMER]).is_ok(),
+        Platform::Unsupported => unreachable!(),
     };
     println!("{}", blue("Circadian Lighting Service Status:"));
     println!("  Installed: {}", green("✓"));
@@ -580,6 +650,7 @@ pub fn status(env: &ServiceEnv<'_>) -> i32 {
         let program = match env.platform {
             Platform::Launchd => plist_program(&content),
             Platform::Systemd => exec_start_program(&content),
+            Platform::Unsupported => unreachable!(),
         };
         if let Some(program) = program.filter(|p| !p.is_empty()) {
             println!("  Path: {program}");
@@ -593,24 +664,47 @@ pub fn status(env: &ServiceEnv<'_>) -> i32 {
         {
             println!("  Last run: {}", date_time_default(modified, &local_tz()));
         }
-        let content = read_file_tail(&log, SERVICE_LOG_TAIL_BYTES).unwrap_or_default();
-        let trimmed = content.trim();
-        let lines = last_lines(trimmed, 3);
-        if lines.first().is_some_and(|l| !l.is_empty()) {
-            println!("{}", gray("  Recent output:"));
-            for line in lines {
-                println!("{}", gray(&format!("    {line}")));
+        match read_file_tail(&log, SERVICE_LOG_TAIL_BYTES) {
+            Ok(content) => {
+                let trimmed = content.trim();
+                let lines = last_lines(trimmed, 3);
+                if lines.first().is_some_and(|l| !l.is_empty()) {
+                    println!("{}", gray("  Recent output:"));
+                    for line in lines {
+                        println!("{}", gray(&format!("    {line}")));
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                eprintln!(
+                    "{} {error}",
+                    red("Failed to check circadian lighting service status:")
+                );
+                return 1;
             }
         }
     }
-    if let Ok(content) = read_file_tail(&error_log, SERVICE_LOG_TAIL_BYTES) {
-        let trimmed = content.trim();
-        if !trimmed.is_empty() {
-            println!("{}", red("  Recent errors:"));
-            for line in last_lines(trimmed, 3) {
-                if !line.trim().is_empty() {
-                    println!("{}", red(&format!("    {line}")));
+    if error_log.exists() {
+        match read_file_tail(&error_log, SERVICE_LOG_TAIL_BYTES) {
+            Ok(content) => {
+                let trimmed = content.trim();
+                if !trimmed.is_empty() {
+                    println!("{}", red("  Recent errors:"));
+                    for line in last_lines(trimmed, 3) {
+                        if !line.trim().is_empty() {
+                            println!("{}", red(&format!("    {line}")));
+                        }
+                    }
                 }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                eprintln!(
+                    "{} {error}",
+                    red("Failed to check circadian lighting service status:")
+                );
+                return 1;
             }
         }
     }
@@ -619,44 +713,61 @@ pub fn status(env: &ServiceEnv<'_>) -> i32 {
 
 /// `service start` (`launchctl start` runs the job now; systemd resumes the timer).
 pub fn start(env: &ServiceEnv<'_>) -> i32 {
+    if let Err(code) = require_supported(env.platform) {
+        return code;
+    }
     let result = match env.platform {
         Platform::Launchd => env.runner.run("launchctl", &["start", LAUNCHD_LABEL]),
         Platform::Systemd => systemctl(env, &["start", SYSTEMD_TIMER]),
+        Platform::Unsupported => unreachable!(),
     };
     match result {
         Ok(_) => {
             println!("{}", green("✓ Circadian lighting service started"));
             env.append_service_log("Service start requested");
+            0
         }
-        Err(message) => eprintln!(
-            "{} {message}",
-            red("Failed to start circadian lighting service:")
-        ),
+        Err(message) => {
+            eprintln!(
+                "{} {message}",
+                red("Failed to start circadian lighting service:")
+            );
+            1
+        }
     }
-    0
 }
 
 /// `service stop` (`launchctl stop`; systemd pauses the timer until the next start or boot).
 pub fn stop(env: &ServiceEnv<'_>) -> i32 {
+    if let Err(code) = require_supported(env.platform) {
+        return code;
+    }
     let result = match env.platform {
         Platform::Launchd => env.runner.run("launchctl", &["stop", LAUNCHD_LABEL]),
         Platform::Systemd => systemctl(env, &["stop", SYSTEMD_TIMER]),
+        Platform::Unsupported => unreachable!(),
     };
     match result {
         Ok(_) => {
             println!("{}", green("✓ Circadian lighting service stopped"));
             env.append_service_log("Service stop requested");
+            0
         }
-        Err(message) => eprintln!(
-            "{} {message}",
-            red("Failed to stop circadian lighting service:")
-        ),
+        Err(message) => {
+            eprintln!(
+                "{} {message}",
+                red("Failed to stop circadian lighting service:")
+            );
+            1
+        }
     }
-    0
 }
 
 /// `service logs [--follow] [--errors]`.
 pub fn logs(env: &ServiceEnv<'_>, follow: bool, errors: bool) -> i32 {
+    if let Err(code) = require_supported(env.platform) {
+        return code;
+    }
     let home = match env.home() {
         Ok(home) => home.to_path_buf(),
         Err(code) => return code,
@@ -681,12 +792,18 @@ pub fn logs(env: &ServiceEnv<'_>, follow: bool, errors: bool) -> i32 {
         println!("{}", blue(&format!("Following {name}... (Ctrl+C to stop)")));
         if let Err(message) = env.runner.follow(&path) {
             eprintln!("{} {message}", red("Failed to read logs:"));
+            return 1;
         }
         return 0;
     }
     match std::fs::read(&path) {
-        Ok(bytes) => println!("{}", String::from_utf8_lossy(&bytes)),
-        Err(error) => eprintln!("{} {error}", red("Failed to read logs:")),
+        Ok(bytes) => {
+            println!("{}", String::from_utf8_lossy(&bytes));
+            0
+        }
+        Err(error) => {
+            eprintln!("{} {error}", red("Failed to read logs:"));
+            1
+        }
     }
-    0
 }

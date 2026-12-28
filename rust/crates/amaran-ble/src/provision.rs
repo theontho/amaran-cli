@@ -939,9 +939,6 @@ mod tests {
 
     #[async_trait]
     impl BlePeripheral for FakeLight {
-        fn id(&self) -> String {
-            "light".into()
-        }
         fn state(&self) -> PeripheralState {
             PeripheralState::Connected
         }

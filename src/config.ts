@@ -10,16 +10,24 @@ const legacyConfigPath = join(homedir(), '.amaran-cli.json');
 
 export const MaxLuxCalibrationSchema = z.union([
   z.number().positive(),
-  z.record(z.string(), z.number().positive()).transform((value) => {
+  z.record(z.string(), z.number().positive()).transform((value, ctx) => {
     const normalized: Record<string, number> = {};
+    let hasError = false;
     for (const [key, entry] of Object.entries(value)) {
-      const kelvin = Number(key);
-      if (!Number.isFinite(kelvin)) {
-        throw new Error(`Invalid maxLux color temperature: ${key}`);
+      const trimmed = key.trim();
+      const kelvin = trimmed.length > 0 ? Number(trimmed) : Number.NaN;
+      if (!Number.isFinite(kelvin) || kelvin <= 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [key],
+          message: `Invalid maxLux color temperature: ${key}`,
+        });
+        hasError = true;
+        continue;
       }
       normalized[String(kelvin)] = entry;
     }
-    return normalized;
+    return hasError ? z.NEVER : normalized;
   }),
 ]);
 export type MaxLuxCalibration = z.infer<typeof MaxLuxCalibrationSchema>;
@@ -189,11 +197,14 @@ export function getLegacyConfigPath(): string {
 }
 
 export function getConfigReadPath(): string | null {
-  return getReadableConfigPath();
+  const configPath = getConfigPath();
+  if (existsSync(configPath)) return configPath;
+  if (!process.env[CONFIG_DIR_ENV] && existsSync(legacyConfigPath)) return legacyConfigPath;
+  return null;
 }
 
 export function loadConfig(): Config | null {
-  const path = getReadableConfigPath();
+  const path = getConfigReadPath();
   if (!path) return null;
 
   try {
@@ -214,20 +225,9 @@ export function saveConfig(config: Config): void {
   const tempPath = join(dir, `.config.${process.pid}.${Date.now()}.tmp`);
   try {
     writeFileSync(tempPath, `${JSON.stringify(validated, null, 2)}\n`, { mode: 0o600 });
-    replaceFile(tempPath, path);
+    renameSync(tempPath, path);
   } catch (error) {
     rmSync(tempPath, { force: true });
     throw error;
   }
-}
-
-function getReadableConfigPath(): string | null {
-  const configPath = getConfigPath();
-  if (existsSync(configPath)) return configPath;
-  if (!process.env[CONFIG_DIR_ENV] && existsSync(legacyConfigPath)) return legacyConfigPath;
-  return null;
-}
-
-function replaceFile(sourcePath: string, targetPath: string): void {
-  renameSync(sourcePath, targetPath);
 }

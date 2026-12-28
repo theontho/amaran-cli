@@ -78,15 +78,10 @@ pub trait BleAdapter: Send + Sync {
     async fn clear_scan_cache(&self) {}
     /// A handle for a peripheral seen during the current scan.
     async fn peripheral(&self, id: &str) -> Result<Arc<dyn BlePeripheral>>;
-    /// Best-effort adapter recovery before the daemon exits for its supervisor.
-    async fn reset(&self) -> Result<()> {
-        Ok(())
-    }
 }
 
 #[async_trait]
 pub trait BlePeripheral: Send + Sync {
-    fn id(&self) -> String;
     fn state(&self) -> PeripheralState;
     /// Establishes the connection; may never complete on a stuck stack.
     async fn connect(&self) -> Result<()>;

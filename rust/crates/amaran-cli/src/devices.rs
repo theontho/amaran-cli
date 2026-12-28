@@ -22,23 +22,13 @@ pub fn node_id(device: &Device) -> Option<&str> {
     device.get("node_id").and_then(Value::as_str)
 }
 
-fn is_light_node_id(id: &str) -> bool {
-    match id.split_once('-') {
-        Some((a, b)) => {
-            let ok = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric());
-            ok(a) && ok(b)
-        }
-        None => false,
-    }
-}
-
 /// `isLightDevice`.
 pub fn is_light_device(device: &Device) -> bool {
     let device_type = device.get("device_type").and_then(Value::as_str);
     if device_type == Some("ble-group") {
         return false;
     }
-    node_id(device).is_some_and(is_light_node_id)
+    node_id(device).is_some_and(crate::desktop::is_light_node_id)
         || device.get("backend").and_then(Value::as_str) == Some("ble")
         || device_type == Some("ble-light")
 }
@@ -53,6 +43,9 @@ pub fn light_devices(devices: &[Device]) -> Vec<Device> {
 
 /// `findDevice`: exact node_id/id match first, then a case-insensitive name substring.
 pub fn find_device(devices: &[Device], query: &str) -> Option<Device> {
+    if query.is_empty() {
+        return None;
+    }
     let exact = devices.iter().find(|d| {
         d.get("node_id").and_then(Value::as_str) == Some(query)
             || d.get("id").and_then(Value::as_str) == Some(query)
@@ -73,20 +66,20 @@ pub fn find_device(devices: &[Device], query: &str) -> Option<Device> {
 
 /// `getAppliedNumber`: the value of `field` if every reported state agrees on it.
 pub fn applied_number(data: Option<&Value>, field: &str) -> Option<f64> {
-    let Some(Value::Object(map)) = data else {
+    let Some(data @ Value::Object(map)) = data else {
         return None;
     };
     let states: Vec<&Value> = match map.get("states") {
         Some(Value::Object(states)) => states.values().collect(),
         Some(Value::Array(states)) => states.iter().collect(),
-        _ => vec![data?],
+        _ => vec![data],
     };
     let values: Vec<Option<f64>> = states
         .iter()
         .map(|s| {
             s.as_object()
                 .and_then(|o| o.get(field))
-                .and_then(|v| v.as_f64().filter(|_| v.is_number()))
+                .and_then(Value::as_f64)
         })
         .collect();
     let first = (*values.first()?)?;
@@ -120,6 +113,7 @@ mod tests {
             "Key Light"
         );
         assert_eq!(display_name(&find_device(&all, "DESK").unwrap()), "Desk");
+        assert!(find_device(&all, "").is_none());
         assert!(find_device(&all, "nope").is_none());
     }
 

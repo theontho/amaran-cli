@@ -157,10 +157,6 @@ fn report_matches(context: &str, actual: Result<DesktopImportReport>, expected: 
     }
 }
 
-fn n(value: &Value) -> f64 {
-    value.as_f64().unwrap()
-}
-
 // ----- golden vectors -----
 
 #[test]
@@ -171,7 +167,7 @@ fn desktop_states_match_typescript() {
             &light,
             case["mode"].as_i64().unwrap(),
             &case["value"],
-            n(&case["updated"]),
+            case["updated"].as_f64().unwrap(),
         );
         check(&case.to_string(), result, &case["result"]);
     }
@@ -185,7 +181,7 @@ fn desktop_effect_states_match_typescript() {
             &light,
             case["type"].as_i64().unwrap(),
             &case["value"],
-            n(&case["updated"]),
+            case["updated"].as_f64().unwrap(),
         );
         check(&case.to_string(), result, &case["result"]);
     }

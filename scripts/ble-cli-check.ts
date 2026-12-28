@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { z } from 'zod';
 import { SavedStateSchema } from '../src/ble/library.js';
+import { DEFAULT_BLE_URL, writeArtifactJson } from './ble-script-utils.js';
 
-const base = process.env.AMARAN_BLE_URL ?? 'http://127.0.0.1:2708';
+const base = DEFAULT_BLE_URL;
 const Schema = z.object({
   prefix: z.string(),
   initial: z.record(SavedStateSchema),
@@ -39,7 +40,7 @@ if (phase === 'prepare') {
   const initial = await snapshot();
   assert.ok(Object.values(initial).every((state) => state.mode === 'cct'));
   const filename = `artifacts/cli-check-${Date.now()}.json`;
-  writeFileSync(filename, JSON.stringify({ prefix, initial, grouped: initial }, null, 2), { mode: 0o600 });
+  writeArtifactJson(filename, { prefix, initial, grouped: initial });
   const created: [string, string][] = [];
   try {
     cli('scene', 'save', `${prefix} scene`);
@@ -64,7 +65,7 @@ if (phase === 'prepare') {
     created.push(['quickshot', `${prefix} quickshot`]);
     cli('ble', 'gm', 'back', '--', '-30');
     assert.equal((await snapshot()).back.gm, -30);
-    writeFileSync(filename, JSON.stringify({ prefix, initial, grouped }, null, 2), { mode: 0o600 });
+    writeArtifactJson(filename, { prefix, initial, grouped });
     console.log(`Prepared persistent CLI checks: ${filename}`);
   } catch (error) {
     const failures: unknown[] = [error];

@@ -27,14 +27,21 @@ pub async fn discover_unprovisioned(adapter: &dyn BleAdapter) -> Result<Vec<Unpr
             ))
         })?;
     }
+    let mut advertisements = match deadline(
+        adapter.start_scan(MESH_PROVISIONING_SERVICE),
+        5000,
+        "Provisioning scan start",
+    )
+    .await
+    {
+        Ok(advertisements) => advertisements,
+        Err(error) => {
+            let _ = deadline(adapter.stop_scan(), 3000, "Provisioning scan stop").await;
+            return Err(error);
+        }
+    };
     let mut devices: IndexMap<String, UnprovisionedDevice> = IndexMap::new();
     let scanned = async {
-        let mut advertisements = deadline(
-            adapter.start_scan(MESH_PROVISIONING_SERVICE),
-            5000,
-            "Provisioning scan start",
-        )
-        .await?;
         let end = tokio::time::Instant::now() + Duration::from_millis(5000);
         let mut open = true;
         loop {
@@ -59,7 +66,8 @@ pub async fn discover_unprovisioned(adapter: &dyn BleAdapter) -> Result<Vec<Unpr
         Ok::<(), BleError>(())
     }
     .await;
-    deadline(adapter.stop_scan(), 3000, "Provisioning scan stop").await?;
+    let stopped = deadline(adapter.stop_scan(), 3000, "Provisioning scan stop").await;
     scanned?;
+    stopped?;
     Ok(devices.into_values().collect())
 }

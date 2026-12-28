@@ -4,8 +4,11 @@ import type { CommandDeps, CommandOptions, Device, LightController } from '../..
 import {
   addStandardOptions,
   commandCallbackPromise,
+  deviceDisplayName,
+  failValidation,
   fetchAllLightStates,
-  getLightDevices,
+  getLightDevicesOrReport,
+  parseNumberInRangeOrExit,
   runDeviceAction,
 } from '../cmdUtils.js';
 
@@ -28,8 +31,13 @@ function formatHsiLine(displayName: string, config: Record<string, unknown>): st
 }
 
 async function fetchHsiConfig(device: Device, controller: LightController): Promise<Record<string, unknown>> {
-  return new Promise((resolve) => {
-    controller.getNodeConfig(device.node_id as string, async (_success, _message, data) => {
+  return new Promise((resolve, reject) => {
+    controller.getNodeConfig(device.node_id as string, async (success, message, data) => {
+      if (!success && device.backend === 'ble') {
+        reject(new Error(message));
+        return;
+      }
+
       const config = {
         ...(((data as Record<string, unknown>)?.data as Record<string, unknown>) ||
           (data as Record<string, unknown>) ||
@@ -87,39 +95,30 @@ function handleHsi(deps: CommandDeps) {
     options: CommandOptions
   ) => {
     if (options.get) {
-      // If getting, handle potential argument shifting
-      // If only the first arg is provided, it's likely the device name
-      let targetDevice = deviceQuery;
-      if (!targetDevice && hueStr && !satStr && !intStr) {
-        targetDevice = hueStr;
+      if (satStr !== undefined || intStr !== undefined || deviceQuery !== undefined) {
+        failValidation('Unexpected positional arguments with --get; usage: hsi --get [device]');
       }
 
       return runDeviceAction(
         {
           deps,
           options,
-          deviceQuery: targetDevice,
+          deviceQuery: hueStr,
           actionName: 'get HSI color',
         },
         async (device, controller) => {
-          const displayName = device.device_name || device.name || device.id || device.node_id || 'Unknown';
-          const config = await fetchHsiConfig(device, controller);
-          console.log(chalk.green(formatHsiLine(displayName, config)));
+          const displayName = deviceDisplayName(device);
+          try {
+            const config = await fetchHsiConfig(device, controller);
+            console.log(chalk.green(formatHsiLine(displayName, config)));
+          } catch (error) {
+            process.exitCode = 1;
+            console.error(chalk.red(`✗ ${displayName}: Failed to get HSI color: ${(error as Error).message}`));
+          }
         },
         async (controller) => {
-          const devices = controller.getDevices();
-          if (devices.length === 0) {
-            console.log(chalk.yellow('No devices found'));
-            return;
-          }
-
-          // Filter for light devices only, skipping groups like 'ALL'
-          const lightDevices = getLightDevices(devices);
-
-          if (lightDevices.length === 0) {
-            console.log(chalk.yellow('No light devices found'));
-            return;
-          }
+          const lightDevices = getLightDevicesOrReport(controller);
+          if (!lightDevices) return;
 
           const fetched = await fetchAllLightStates(
             controller,
@@ -129,13 +128,13 @@ function handleHsi(deps: CommandDeps) {
           );
 
           for (const entry of fetched) {
-            const displayName =
-              entry.device.device_name || entry.device.name || entry.device.id || entry.device.node_id || 'Unknown';
+            const displayName = deviceDisplayName(entry.device);
             if (entry.kind === 'disconnected') {
               console.log(chalk.yellow(`⚠ ${displayName}: Disconnected (away)`));
             } else if (entry.kind === 'unreachable') {
               console.log(chalk.yellow(`⚠ ${displayName}: Unreachable (silent/cooling)`));
             } else if (entry.kind === 'error') {
+              process.exitCode = 1;
               console.error(chalk.red(`✗ ${displayName}: Failed to get HSI color: ${entry.error.message}`));
             } else {
               console.log(chalk.green(formatHsiLine(displayName, entry.data)));
@@ -146,26 +145,16 @@ function handleHsi(deps: CommandDeps) {
     }
 
     if (!hueStr || !satStr || !intStr) {
-      console.error(chalk.red('Hue, saturation, and intensity are required unless using --get'));
-      process.exit(1);
+      failValidation('Hue, saturation, and intensity are required unless using --get');
     }
 
-    const hue = parseInt(hueStr, 10);
-    const saturation = parseInt(satStr, 10);
-    const intensity = parseInt(intStr, 10);
-
-    if (Number.isNaN(hue) || hue < 0 || hue > 360) {
-      console.error(chalk.red('Hue must be between 0 and 360'));
-      process.exit(1);
-    }
-    if (Number.isNaN(saturation) || saturation < 0 || saturation > 100) {
-      console.error(chalk.red('Saturation must be between 0 and 100'));
-      process.exit(1);
-    }
-    if (Number.isNaN(intensity) || intensity < 0 || intensity > 100) {
-      console.error(chalk.red('Intensity must be between 0 and 100'));
-      process.exit(1);
-    }
+    const [hue, saturation, intensity] = (
+      [
+        [hueStr, 360, 'Hue must be between 0 and 360'],
+        [satStr, 100, 'Saturation must be between 0 and 100'],
+        [intStr, 100, 'Intensity must be between 0 and 100'],
+      ] as const
+    ).map(([raw, max, msg]) => parseNumberInRangeOrExit(raw, 0, max, msg, true));
 
     const apiIntensity = intensity * 10;
 
@@ -176,7 +165,7 @@ function handleHsi(deps: CommandDeps) {
         deviceQuery,
         actionName: 'set HSI color',
         onSuccess: (device: Device) =>
-          `✓ ${device.device_name || device.name || device.id || device.node_id || 'Unknown'} color set to H:${hue} S:${saturation} I:${intensity}`,
+          `✓ ${deviceDisplayName(device)} color set to H:${hue} S:${saturation} I:${intensity}`,
       },
       (device, controller) => {
         return commandCallbackPromise((callback) =>

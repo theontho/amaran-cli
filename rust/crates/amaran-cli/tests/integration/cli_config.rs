@@ -159,19 +159,8 @@ fn desktop_backend_is_selected_by_the_flag() {
         "autoStartApp": false,
     }));
     // A fake `lsof` keeps discovery away from a real Amaran Desktop.
-    let bin = cli.dir.path().join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    std::fs::write(bin.join("lsof"), "#!/bin/sh\nexit 0\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(bin.join("lsof"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let path = format!(
-        "{}:{}",
-        bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
+    cli.fake_lsof("");
+    let path = cli.path_with_bin();
     let run = cli.run_env(
         &["list", "--backend", "desktop", "--url", "ws://127.0.0.1:2"],
         &[("PATH", &path)],
@@ -280,6 +269,8 @@ fn reads_the_legacy_file_and_writes_the_platform_path() {
     let platform = if cfg!(target_os = "macos") {
         cli.home()
             .join("Library/Application Support/amaran-cli/config.json")
+    } else if cfg!(windows) {
+        cli.home().join("AppData/Roaming/amaran-cli/config.json")
     } else {
         cli.home().join(".config/amaran-cli/config.json")
     };
@@ -392,7 +383,12 @@ fn live_capture_stays_with_the_cli() {
     // The device index is validated before anything is started.
     let run = cli.run(&["ble", "microphone", "65", "--url", UNREACHABLE]);
     assert_eq!(run.status, 1);
-    assert!(!run.stderr.is_empty());
+    assert!(
+        run.stderr.contains("Media device must be between 0 and 64"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.stderr.contains("Unable to reach"), "{}", run.stderr);
     // So is the camera crop: starting a job would replace programs already
     // running on the targets, so a bad crop must fail before the daemon is reached.
     let run = cli.run(&[

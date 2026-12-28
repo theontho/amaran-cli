@@ -4,7 +4,6 @@
 #![allow(dead_code)]
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -23,6 +22,7 @@ use amaran_mesh::packets::{Packet, packet, packet_bits};
 use amaran_mesh::product::{ProductInfo, decode_product_info};
 use amaran_mesh::proxy::{DEFAULT_FRAGMENT_SIZE, ProxyAssembler, proxy_fragments};
 use amaran_mesh::telink::{cct_packet, decode_fan, decode_state, hsi_packet};
+use amaran_mesh::util::decode_hex_key;
 use amaran_mesh::{
     FanMode, FanState, FixtureState, LightModel, MeshConfig, MeshCrypto, MeshLight, Mode,
     NetworkMessage,
@@ -64,10 +64,6 @@ pub fn temp_dir() -> tempfile::TempDir {
         .prefix("amaran-ble-")
         .tempdir()
         .unwrap()
-}
-
-pub fn path(dir: &tempfile::TempDir) -> PathBuf {
-    dir.path().to_path_buf()
 }
 
 /// Converts a command packet into the matching status reply.
@@ -321,6 +317,8 @@ pub struct FakeLink {
     pub send_write_timeouts: AtomicUsize,
     /// Fail this many upcoming fan reads.
     pub fail_fan_reads: AtomicUsize,
+    /// Fail this many upcoming product info reads.
+    pub fail_product_reads: AtomicUsize,
     /// Errors returned by upcoming connects (front first).
     pub connect_errors: Mutex<VecDeque<BleError>>,
     pub status: Mutex<Option<ConnectionStatus>>,
@@ -336,6 +334,7 @@ pub struct FakeLink {
     pub silent: Mutex<std::collections::HashSet<u16>>,
     /// Addresses of state reads, in order.
     pub read_order: Mutex<Vec<u16>>,
+    pub wakes: AtomicUsize,
 }
 
 pub type ConfigResponder = Box<dyn FnMut(u16, &[u8]) -> Result<Vec<u8>> + Send>;
@@ -360,6 +359,7 @@ impl FakeLink {
             read_write_timeouts: AtomicUsize::new(0),
             send_write_timeouts: AtomicUsize::new(0),
             fail_fan_reads: AtomicUsize::new(0),
+            fail_product_reads: AtomicUsize::new(0),
             connect_errors: Mutex::new(VecDeque::new()),
             status: Mutex::new(None),
             configuration: Mutex::new(None),
@@ -368,6 +368,7 @@ impl FakeLink {
             read_gate: Mutex::new(None),
             silent: Mutex::new(std::collections::HashSet::new()),
             read_order: Mutex::new(Vec::new()),
+            wakes: AtomicUsize::new(0),
         })
     }
 
@@ -413,6 +414,9 @@ impl MeshLink for FakeLink {
     }
     fn connection_status(&self) -> Option<ConnectionStatus> {
         self.status.lock().unwrap().clone()
+    }
+    fn wake(&self) {
+        self.wakes.fetch_add(1, Ordering::SeqCst);
     }
     async fn connect(&self) -> Result<()> {
         self.connects.fetch_add(1, Ordering::SeqCst);
@@ -467,6 +471,9 @@ impl MeshLink for FakeLink {
         Ok(decode_fan(&encode_fan(&self.fixtures.fan(address)))?.unwrap())
     }
     async fn read_product_info(&self, _address: u16) -> Result<ProductInfo> {
+        if Self::take(&self.fail_product_reads) {
+            return Err(BleError::msg("BLE access response timed out"));
+        }
         Ok(decode_product_info(&product_packet())?.unwrap())
     }
     fn supports_configuration(&self) -> bool {
@@ -489,15 +496,7 @@ impl MeshLink for FakeLink {
 
 // ----- Bluetooth adapter fake speaking real mesh PDUs -----
 
-fn parse_key(hex: &str) -> [u8; 16] {
-    let mut key = [0u8; 16];
-    for (i, byte) in key.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap();
-    }
-    key
-}
-
-fn hex_bytes(hex: &str) -> Vec<u8> {
+pub fn hex_bytes(hex: &str) -> Vec<u8> {
     (0..hex.len() / 2)
         .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
         .collect()
@@ -506,9 +505,11 @@ fn hex_bytes(hex: &str) -> Vec<u8> {
 /// A Secure Network Beacon for IV index `iv` (key derivation per Mesh Profile 3.8.6.3.4).
 pub fn beacon(net_key: &str, iv: u32) -> Vec<u8> {
     let s1 = |m: &[u8]| cmac(&[0u8; 16], m);
-    let beacon_key = cmac(&cmac(&s1(b"nkbk"), &parse_key(net_key)), b"id128\x01");
+    let raw_key = decode_hex_key(net_key).unwrap();
+    let crypto = MeshCrypto::new(net_key, APP_KEY).unwrap();
+    let beacon_key = cmac(&cmac(&s1(b"nkbk"), &raw_key), b"id128\x01");
     let mut data = vec![1u8, 0];
-    data.extend(hex_bytes(NETWORK_ID));
+    data.extend(crypto.network_id());
     data.extend(iv.to_be_bytes());
     let signature = cmac(&beacon_key, &data[1..14]);
     data.extend(&signature[..8]);
@@ -559,7 +560,7 @@ impl FakePeripheral {
             id: id.into(),
             rssi: -50,
             state: Mutex::new(PeripheralState::Disconnected),
-            closed: watch::channel(true).0,
+            closed: watch::channel(false).0,
             cancel: watch::channel(0).0,
             notify: Mutex::new(None),
             assembler: Mutex::new(ProxyAssembler::new()),
@@ -659,7 +660,7 @@ impl FakePeripheral {
         // Segmented access message: SZMIC 0, AKF 0, 12-byte segments.
         let sequence = self.next_sequence();
         let upper = encrypt(
-            &parse_key(key),
+            &decode_hex_key(key).unwrap(),
             &nonce(2, 0, sequence, source, destination, 0),
             data,
             Mic::Small,
@@ -768,9 +769,6 @@ impl FakePeripheral {
 
 #[async_trait]
 impl BlePeripheral for FakePeripheral {
-    fn id(&self) -> String {
-        self.id.clone()
-    }
     fn state(&self) -> PeripheralState {
         *self.state.lock().unwrap()
     }
@@ -792,6 +790,7 @@ impl BlePeripheral for FakePeripheral {
         self.cancels.fetch_add(1, Ordering::SeqCst);
         *self.state.lock().unwrap() = PeripheralState::Disconnected;
         self.cancel.send_modify(|n| *n += 1);
+        self.closed.send_replace(true);
     }
     async fn discover_proxy(&self) -> Result<ProxyCharacteristics> {
         Ok(ProxyCharacteristics {

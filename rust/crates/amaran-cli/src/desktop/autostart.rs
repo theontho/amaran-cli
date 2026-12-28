@@ -10,7 +10,7 @@ use crate::config::{Config, load_config};
 use crate::console::iso_now;
 use crate::style::{gray, green, red, yellow};
 
-const CHECK_COMMAND: &str = "ps aux | grep -i \"amaran desktop\" | grep -v grep";
+const CHECK_COMMAND: &str = "ps aux | grep -i \"amaran desktop\" | grep -v grep || [ $? -eq 1 ]";
 
 const START_METHODS: [&str; 6] = [
     "open -a \"amaran Desktop\" 2>/dev/null",
@@ -27,8 +27,11 @@ fn log_autostart(message: &str, debug: bool) {
     if debug {
         println!("{}", gray(&line));
     }
-    let home = std::env::var_os("HOME").unwrap_or_default();
-    let path = std::path::Path::new(&home).join(".amaran-cli-autostart.log");
+    let home = crate::config::home_dir();
+    if home.as_os_str().is_empty() {
+        return;
+    }
+    let path = home.join(".amaran-cli-autostart.log");
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -54,23 +57,27 @@ fn load_autostart_config(debug: bool) -> Option<Config> {
 }
 
 /// `exec(command)`: stdout, or the `Command failed` error for a non-zero exit.
-fn shell(command: &str) -> Result<String, String> {
-    let output = Command::new("/bin/sh")
-        .args(["-c", command])
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err(format!(
-            "Command failed: {command}\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+async fn shell(command: &'static str) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let output = Command::new("/bin/sh")
+            .args(["-c", command])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            return Err(format!(
+                "Command failed: {command}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// `isAmaranAppRunning`.
-pub fn is_amaran_app_running(debug: bool) -> bool {
-    match shell(CHECK_COMMAND) {
+pub async fn is_amaran_app_running(debug: bool) -> bool {
+    match shell(CHECK_COMMAND).await {
         Err(error) => {
             if debug {
                 log_autostart(
@@ -113,7 +120,7 @@ pub async fn start_amaran_app(debug: bool) -> bool {
     }
     log_autostart("Attempting to start Amaran desktop app...", debug);
     for method in START_METHODS {
-        if shell(method).is_ok() {
+        if shell(method).await.is_ok() {
             log_autostart(&format!("Successfully started app using: {method}"), debug);
             if debug {
                 println!(
@@ -166,7 +173,7 @@ pub async fn handle_autostart(debug: bool) -> bool {
         }
         return false;
     }
-    if is_amaran_app_running(debug) {
+    if is_amaran_app_running(debug).await {
         log_autostart("App is already running - no action needed", debug);
         return true;
     }

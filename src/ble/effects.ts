@@ -1,4 +1,4 @@
-import { numberInRange, packet } from './packets.js';
+import { numberInRange, packet, telinkFieldReader } from './packets.js';
 import type { FixtureState } from './telink.js';
 
 export const EFFECTS = {
@@ -100,8 +100,7 @@ export function decodeEffect(data: Buffer): FixtureState {
   const id = data[8];
   const effect = Object.entries(EFFECTS).find(([, value]) => value === id)?.[0] as EffectName | undefined;
   if (!effect) throw new Error(`Unsupported native effect reply ${id}`);
-  const bits = data.readBigUInt64LE();
-  const field = (offset: bigint, mask: bigint) => Number((bits >> offset) & mask);
+  const field = telinkFieldReader(data);
   const compact = [6, 7, 8, 9].includes(id);
   const variant = compact ? field(60n, 15n) : 0;
   if (variant > 1) throw new Error('Unsupported GEL effect variant on these fixtures');

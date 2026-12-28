@@ -274,6 +274,47 @@ fn mesh_config_rejects_overlaps_duplicates_and_bad_fields() {
 }
 
 #[test]
+fn atomic_json_cleans_up_temp_files_on_failure_and_supports_concurrency() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocked = dir.path().join("blocked");
+    fs::create_dir(&blocked).unwrap();
+    assert!(atomic_json(&blocked, &json!({"ok": true})).is_err());
+    assert!(atomic_json(&blocked, &json!({"ok": true})).is_err());
+    assert_eq!(
+        fs::read_dir(dir.path()).unwrap().count(),
+        1,
+        "failed rename must not leak temporary files"
+    );
+
+    let shared = dir.path().join("concurrent.json");
+    std::thread::scope(|scope| {
+        for i in 0..8u32 {
+            let path = &shared;
+            scope.spawn(move || {
+                for j in 0..5u32 {
+                    atomic_json(path, &json!({"worker": i, "iter": j})).unwrap();
+                }
+            });
+        }
+    });
+    assert!(shared.exists());
+    assert_eq!(
+        fs::read_dir(dir.path()).unwrap().count(),
+        2,
+        "no leftover temp files after concurrent atomic_json calls"
+    );
+}
+
+#[test]
+fn sequence_store_treats_out_of_range_pid_as_stale() {
+    let dir = directory();
+    let lock = dir.path().join(LOCK_FILE);
+    fs::write(&lock, "999999999999\n").unwrap();
+    let store = SequenceStore::open(dir.path(), "test", 32766).unwrap();
+    drop(store);
+}
+
+#[test]
 fn mesh_config_validate_matches_from_json_directly_for_small_and_large_configs() {
     use amaran_mesh::{LightModel, MeshLight};
 

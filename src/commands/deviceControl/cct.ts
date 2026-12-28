@@ -1,14 +1,17 @@
 import chalk from 'chalk';
 import type { Command } from 'commander';
 import { VALIDATION_RANGES } from '../../deviceControl/constants.js';
-import type { CommandDeps, CommandOptions, Device } from '../../deviceControl/types.js';
+import type { CommandDeps, CommandOptions, Device, LightController } from '../../deviceControl/types.js';
 import {
   addStandardOptions,
   commandCallbackPromise,
   commandCallbackResult,
+  deviceDisplayName,
   fetchAllLightStates,
   getAppliedNumber,
-  getLightDevices,
+  getLightDevicesOrReport,
+  parseIntensityOptionOrExit,
+  parseNumberInRangeOrExit,
   runDeviceAction,
 } from '../cmdUtils.js';
 
@@ -57,6 +60,52 @@ export function registerCct(program: Command, deps: CommandDeps) {
     .action(asyncCommand(handleCct(deps)));
 }
 
+function readCctState(data: unknown): { cct?: number; intensity?: number } {
+  let state = data;
+  if (state && typeof state === 'object' && 'data' in state) {
+    state = (state as { data: unknown }).data;
+  }
+  if (typeof state === 'number') return { cct: state };
+  if (state && typeof state === 'object') {
+    const record = state as Record<string, unknown>;
+    return {
+      cct: typeof record.cct === 'number' && Number.isFinite(record.cct) ? record.cct : undefined,
+      intensity:
+        typeof record.intensity === 'number' && Number.isFinite(record.intensity) ? record.intensity : undefined,
+    };
+  }
+  return {};
+}
+
+async function printDeviceCct(device: Device, controller: LightController): Promise<void> {
+  const nodeId = device.node_id;
+  if (!nodeId) return;
+
+  await new Promise<void>((resolve, reject) => {
+    try {
+      controller.getCCT(nodeId, (success, message, data) => {
+        const displayName = deviceDisplayName(device);
+        if (!success) {
+          process.exitCode = 1;
+          console.error(chalk.red(`✗ ${displayName}: Failed to get CCT: ${message}`));
+          resolve();
+          return;
+        }
+
+        const { cct, intensity } = readCctState(data);
+        let output = `✓ ${displayName}: ${cct ?? 'unknown'}K`;
+        if (intensity !== undefined) {
+          output += ` at ${intensity / 10}% intensity`;
+        }
+        console.log(chalk.green(output));
+        resolve();
+      });
+    } catch (error) {
+      reject(error);
+    }
+  });
+}
+
 function handleCct(deps: CommandDeps) {
   return async (tempStr: string | undefined, deviceQuery: string | undefined, options: CommandOptions) => {
     if (options.get) {
@@ -69,34 +118,10 @@ function handleCct(deps: CommandDeps) {
           deviceQuery: targetDevice,
           actionName: 'get temperature',
         },
-        async (device, controller) => {
-          return new Promise((resolve) => {
-            controller.getCCT(device.node_id as string, (success, message, data) => {
-              const displayName = device.device_name || device.name || device.id || device.node_id || 'Unknown';
-              if (!success) {
-                console.error(chalk.red(`✗ ${displayName}: Failed to get CCT: ${message}`));
-                resolve();
-                return;
-              }
-              console.log(chalk.green(formatCctLine(displayName, data)));
-              resolve();
-            });
-          });
-        },
+        (device, controller) => printDeviceCct(device, controller),
         async (controller) => {
-          const devices = controller.getDevices();
-          if (devices.length === 0) {
-            console.log(chalk.yellow('No devices found'));
-            return;
-          }
-
-          // Filter for light devices only, skipping groups like 'ALL'
-          const lightDevices = getLightDevices(devices);
-
-          if (lightDevices.length === 0) {
-            console.log(chalk.yellow('No light devices found'));
-            return;
-          }
+          const lightDevices = getLightDevicesOrReport(controller);
+          if (!lightDevices) return;
 
           const fetched = await fetchAllLightStates(
             controller,
@@ -106,13 +131,13 @@ function handleCct(deps: CommandDeps) {
           );
 
           for (const entry of fetched) {
-            const displayName =
-              entry.device.device_name || entry.device.name || entry.device.id || entry.device.node_id || 'Unknown';
+            const displayName = deviceDisplayName(entry.device);
             if (entry.kind === 'disconnected') {
               console.log(chalk.yellow(`⚠ ${displayName}: Disconnected (away)`));
             } else if (entry.kind === 'unreachable') {
               console.log(chalk.yellow(`⚠ ${displayName}: Unreachable (silent/cooling)`));
             } else if (entry.kind === 'error') {
+              process.exitCode = 1;
               console.error(chalk.red(`✗ ${displayName}: Failed to get CCT: ${entry.error.message}`));
             } else {
               console.log(chalk.green(formatCctLine(displayName, entry.data)));
@@ -122,44 +147,18 @@ function handleCct(deps: CommandDeps) {
       );
     }
 
-    if (!tempStr) {
+    if (tempStr === undefined || tempStr === '') {
       console.error(chalk.red('Error: temperature is required unless using --get'));
       process.exit(1);
     }
 
-    const temperature = Number(tempStr);
-    if (
-      !Number.isFinite(temperature) ||
-      temperature < (options.relative ? -7500 : VALIDATION_RANGES.cct.min) ||
-      temperature > (options.relative ? 7500 : VALIDATION_RANGES.cct.max)
-    ) {
-      console.error(
-        chalk.red(
-          options.relative
-            ? 'Relative CCT must be between -7500K and 7500K'
-            : `Temperature must be between ${VALIDATION_RANGES.cct.min}K and ${VALIDATION_RANGES.cct.max}K`
-        )
-      );
-      process.exit(1);
-    }
-
-    let intensity: number | undefined;
-    if (options.intensity) {
-      intensity = parseInt(options.intensity as string, 10);
-      if (
-        Number.isNaN(intensity) ||
-        intensity < VALIDATION_RANGES.intensity.min ||
-        intensity > VALIDATION_RANGES.intensity.max
-      ) {
-        console.error(
-          chalk.red(
-            `Intensity must be a number between ${VALIDATION_RANGES.intensity.min} and ${VALIDATION_RANGES.intensity.max}`
-          )
-        );
-        process.exit(1);
-      }
-      intensity = intensity * 10;
-    }
+    const minCct = options.relative ? -7500 : VALIDATION_RANGES.cct.min;
+    const maxCct = options.relative ? 7500 : VALIDATION_RANGES.cct.max;
+    const cctErr = options.relative
+      ? 'Relative CCT must be between -7500K and 7500K'
+      : `Temperature must be between ${VALIDATION_RANGES.cct.min}K and ${VALIDATION_RANGES.cct.max}K`;
+    const temperature = parseNumberInRangeOrExit(tempStr, minCct, maxCct, cctErr);
+    const intensity = parseIntensityOptionOrExit(options.intensity);
 
     let appliedTemperature = temperature;
     let appliedIntensity = intensity;
@@ -171,7 +170,7 @@ function handleCct(deps: CommandDeps) {
         deviceQuery,
         actionName: 'set temperature',
         onSuccess: (device: Device) => {
-          const displayName = device.device_name || device.name || device.id || device.node_id || 'Unknown';
+          const displayName = deviceDisplayName(device);
           let msg = options.relative
             ? `✓ ${displayName} temperature adjusted${observedTemperature ? ` to ${appliedTemperature}K` : ''} (relative request ${temperature}K)`
             : `✓ ${displayName} temperature set to ${appliedTemperature}K`;

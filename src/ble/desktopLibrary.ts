@@ -560,6 +560,7 @@ function parsePresetsFast(raw: unknown[]): ParsedPreset[] {
 }
 
 function planDesktopImportWith(config: MeshConfig, prefix: string, read: DesktopQueryReader) {
+  const cleanPrefix = prefix.trim();
   const fixtures = parseFixturesFast(read('SELECT uuid, mac_address, code FROM fixtures'));
   const lightByMac = new Map<string, MeshLight>();
   for (const item of config.lights) {
@@ -605,26 +606,35 @@ function planDesktopImportWith(config: MeshConfig, prefix: string, read: Desktop
     'Desktop scenes are workspaces, not lighting snapshots; they are imported as local groups. Native subscriptions and fan profiles are not changed.',
   ];
   const plan: LibraryImport = { groups: [], entries: [] };
+  const groupNames = new Set<string>();
+  const quickshotNames = new Set<string>();
   const presetNames = new Set<string>();
-  const nextDuplicateByBase = new Map<string, number>();
-  const importedName = (name: string): string => {
-    const base = `${prefix}: ${name}`;
-    const trimmedBase = base.slice(0, 80);
+  const nextDuplicateByUsed = new WeakMap<Set<string>, Map<string, number>>();
+  const importedName = (used: Set<string>, name: string): string => {
+    const trimmed = name.trim();
+    const base = trimmed ? `${cleanPrefix}: ${trimmed}` : cleanPrefix;
+    const trimmedBase = base.slice(0, 80).trim();
     let candidate = trimmedBase;
     const baseKey = trimmedBase.toLowerCase();
     let lower = baseKey;
-    if (presetNames.has(lower)) {
+    if (used.has(lower)) {
+      let nextDuplicateByBase = nextDuplicateByUsed.get(used);
+      if (!nextDuplicateByBase) {
+        nextDuplicateByBase = new Map();
+        nextDuplicateByUsed.set(used, nextDuplicateByBase);
+      }
       const canReuseCounter = baseKey.length === trimmedBase.length;
       let duplicate = canReuseCounter ? (nextDuplicateByBase.get(baseKey) ?? 2) : 2;
-      while (presetNames.has(lower)) {
+      while (used.has(lower)) {
         const suffix = ` (${duplicate})`;
-        candidate = `${base.slice(0, 80 - suffix.length)}${suffix}`;
+        const head = base.slice(0, 80 - suffix.length).trimEnd();
+        candidate = `${head}${suffix}`.trim();
         lower = candidate.toLowerCase();
         duplicate++;
       }
       if (canReuseCounter) nextDuplicateByBase.set(baseKey, duplicate);
     }
-    presetNames.add(lower);
+    used.add(lower);
     return candidate;
   };
   const resolve = (names: string[]): string[] => {
@@ -644,7 +654,7 @@ function planDesktopImportWith(config: MeshConfig, prefix: string, read: Desktop
     try {
       plan.groups.push({
         id: `group:desktop:scene:${scene.uuid}`,
-        name: `${prefix}: workspace ${scene.name}`,
+        name: importedName(groupNames, `workspace ${scene.name}`),
         members: resolve(sceneDetailsByScene.get(scene.uuid) ?? []),
       });
     } catch (error) {
@@ -661,7 +671,7 @@ function planDesktopImportWith(config: MeshConfig, prefix: string, read: Desktop
       }
       plan.groups.push({
         id: `group:desktop:group:${group.uuid}`,
-        name: `${prefix}: ${workspace ? `${workspace.name} / ` : ''}${group.name}`,
+        name: importedName(groupNames, `${workspace ? `${workspace.name} / ` : ''}${group.name}`),
         members: resolve(members),
       });
     } catch (error) {
@@ -686,7 +696,7 @@ function planDesktopImportWith(config: MeshConfig, prefix: string, read: Desktop
       }
       plan.entries.push({
         collection: 'quickshots',
-        entry: { id: `desktop:quickshot:${shot.uuid}`, name: `${prefix}: ${shot.name}`, states },
+        entry: { id: `desktop:quickshot:${shot.uuid}`, name: importedName(quickshotNames, shot.name), states },
       });
     } catch (error) {
       errors.push(`Quickshot ${shot.name}: ${(error as Error).message}`);
@@ -735,7 +745,7 @@ function planDesktopImportWith(config: MeshConfig, prefix: string, read: Desktop
         collection: 'presets',
         entry: {
           id: `desktop:preset:${preset.id}`,
-          name: importedName(preset.name),
+          name: importedName(presetNames, preset.name),
           states: { [selected.light.key]: selected.state },
         },
       });

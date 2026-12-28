@@ -1,10 +1,19 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { realpathSync, writeFileSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
 import { z } from 'zod';
 import { SavedStateSchema } from '../src/ble/library.js';
+import {
+  createDaemonRequest,
+  DEFAULT_BLE_URL,
+  type OverrideSnapshot,
+  readLightState,
+  restoreOverrides,
+  snapshotOverrides,
+  writeArtifactJson,
+} from './ble-script-utils.js';
 
-const base = process.env.AMARAN_BLE_URL ?? 'http://127.0.0.1:2708';
+const base = DEFAULT_BLE_URL;
 const database = process.argv[2];
 if (!database) throw new Error('Supply the matching Desktop database path');
 const run = Date.now();
@@ -13,21 +22,8 @@ const records: unknown[] = [],
 const cleanup: string[] = [],
   jobs: string[] = [];
 let baseline: { id: string; states: Record<string, z.infer<typeof SavedStateSchema>> } | undefined;
-let overrides: Record<string, number> = {};
-async function request(route: string, body?: object, method = body ? 'POST' : 'GET') {
-  const response = await fetch(`${base}${route}`, {
-    method,
-    headers: { connection: 'close', ...(body ? { 'content-type': 'application/json' } : {}) },
-    ...(body ? { body: JSON.stringify(body) } : {}),
-    signal: AbortSignal.timeout(60_000),
-  });
-  const data = z
-    .object({ ok: z.boolean(), result: z.unknown().optional(), error: z.string().optional() })
-    .parse(await response.json());
-  if (!response.ok || !data.ok) throw new Error(`${route}: ${data.error ?? response.status}`);
-  records.push({ route, body, result: data.result });
-  return data.result;
-}
+let overrides: OverrideSnapshot = {};
+const request = createDaemonRequest(base, records);
 const Status = z.object({ id: z.string(), state: z.string(), frames: z.number(), error: z.string().optional() });
 async function start(body: object) {
   const status = Status.parse(await request('/programs', body));
@@ -44,16 +40,11 @@ async function wait(id: string, condition: (state: z.infer<typeof Status>) => bo
   }
   throw new Error('Timed out waiting for program');
 }
-async function state(key: string) {
-  return SavedStateSchema.parse(await request(`/lights/${key}/state`));
+function state(key: string) {
+  return readLightState(request, key);
 }
 try {
-  overrides = Object.fromEntries(
-    Object.entries(z.record(z.number()).parse(await request('/overrides', { targets: 'all' }))).map(([key, ms]) => [
-      key,
-      ms ? Date.now() + ms : 0,
-    ])
-  );
+  overrides = await snapshotOverrides(request);
   for (const key of ['desk', 'front', 'back']) {
     const light = await state(key);
     assert.ok(!light.sleep && light.mode === 'cct' && light.intensity <= 50, 'Begin awake in CCT at 5% or less');
@@ -142,10 +133,8 @@ try {
   const audioDone = await wait(audio.id, (status) => status.state === 'completed');
   assert.ok(audioDone.frames > 0);
   const file = `artifacts/timeline-check-${run}.json`;
-  writeFileSync(file, JSON.stringify({ duration: 1, steps: [{ at: 0, action: 'brightness', args: { value: 1 } }] }), {
-    mode: 0o600,
-  });
-  execFileSync(process.execPath, ['dist/cli.js', 'ble', 'program', file, '--targets', 'back'], {
+  writeArtifactJson(file, { duration: 1, steps: [{ at: 0, action: 'brightness', args: { value: 1 } }] });
+  execFileSync(process.execPath, ['dist/cli.js', 'ble', 'program', file, '--targets', 'back', '--url', base], {
     stdio: 'pipe',
     timeout: 20_000,
   });
@@ -179,15 +168,8 @@ try {
       failures.push(`Cleanup ${route}: ${error}`);
     }
   }
-  if (!failures.length)
-    for (const [key, until] of Object.entries(overrides)) {
-      try {
-        await request('/overrides', { targets: [key], minutes: Math.max(0, (until - Date.now()) / 60_000) });
-      } catch (error) {
-        failures.push(`Restore override ${key}: ${error}`);
-      }
-    }
-  writeFileSync(`artifacts/non-ota-check-${run}.json`, JSON.stringify({ records, failures }, null, 2), { mode: 0o600 });
+  if (!failures.length) await restoreOverrides(request, overrides, failures);
+  writeArtifactJson(`artifacts/non-ota-check-${run}.json`, { records, failures });
 }
 if (failures.length) throw new Error(failures.join('\n'));
 console.log(`Non-OTA checks passed; original state restored: artifacts/non-ota-check-${run}.json`);

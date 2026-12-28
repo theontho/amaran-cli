@@ -140,7 +140,7 @@ pub struct NetworkMessage {
 /// Largest 24-bit mesh sequence number.
 pub const MAX_SEQUENCE: u32 = 0xff_ffff;
 
-fn check_sequence(sequence: u32) -> Result<()> {
+pub(crate) fn check_sequence(sequence: u32) -> Result<()> {
     if sequence > MAX_SEQUENCE {
         return Err(Error::invalid("Mesh sequence number exceeds 24 bits"));
     }

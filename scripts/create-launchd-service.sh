@@ -5,9 +5,20 @@
 
 set -e
 
+# Resolve node binary for launchd's minimal PATH environment
+NODE_BIN="$(command -v node || true)"
+if [ -z "$NODE_BIN" ]; then
+    for candidate in /opt/homebrew/bin/node /usr/local/bin/node /usr/bin/node; do
+        if [ -x "$candidate" ]; then
+            NODE_BIN="$candidate"
+            break
+        fi
+    done
+fi
+
 # Check if amaran-cli is globally installed first
 if command -v amaran-cli >/dev/null 2>&1; then
-    AMARAN_CLI=$(which amaran-cli)
+    AMARAN_CLI=$(command -v amaran-cli)
     IS_GLOBAL=true
     echo "Found global installation: $AMARAN_CLI"
 else
@@ -16,7 +27,12 @@ else
     PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
     AMARAN_CLI="$PROJECT_DIR/dist/cli.js"
     IS_GLOBAL=false
-    
+
+    if [ -z "$NODE_BIN" ]; then
+        echo "Error: node binary not found in PATH or standard locations"
+        exit 1
+    fi
+
     # Check if the CLI is built
     if [ ! -f "$AMARAN_CLI" ]; then
         echo "Error: amaran-cli not found at $AMARAN_CLI"
@@ -31,38 +47,27 @@ fi
 # Plist file path
 PLIST_NAME="com.hmmfn.amaran.circadian-service"
 PLIST_PATH="$HOME/Library/LaunchAgents/$PLIST_NAME.plist"
+mkdir -p "$(dirname "$PLIST_PATH")" "$HOME/Library/Logs"
 
-# Create the plist content
+EXTRA_ARGS=""
+EXTRA_KEYS=""
 if [ "$IS_GLOBAL" = true ]; then
-    # For global installation, use the executable directly
-    cat > "$PLIST_PATH" << EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>$PLIST_NAME</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>$AMARAN_CLI</string>
-        <string>auto-cct</string>
-    </array>
-    <key>StartInterval</key>
-    <integer>60</integer>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <false/>
-    <key>StandardOutPath</key>
-    <string>$HOME/Library/Logs/amaran-circadian-service.log</string>
-    <key>StandardErrorPath</key>
-    <string>$HOME/Library/Logs/amaran-circadian-service-error.log</string>
-</dict>
-</plist>
-EOF
+    LAUNCHD_PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    if [ -n "$NODE_BIN" ]; then
+        LAUNCHD_PATH="$(dirname "$NODE_BIN"):$LAUNCHD_PATH"
+    fi
+    EXTRA_KEYS="    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>$LAUNCHD_PATH</string>
+    </dict>"
 else
-    # For local development, use node to run the script
-    cat > "$PLIST_PATH" << EOF
+    EXTRA_ARGS="        <string>$NODE_BIN</string>"
+    EXTRA_KEYS="    <key>WorkingDirectory</key>
+    <string>$PROJECT_DIR</string>"
+fi
+
+cat > "$PLIST_PATH" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -71,8 +76,8 @@ else
     <string>$PLIST_NAME</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/local/bin/node</string>
-        <string>$AMARAN_CLI</string>
+${EXTRA_ARGS:+$EXTRA_ARGS
+}        <string>$AMARAN_CLI</string>
         <string>auto-cct</string>
     </array>
     <key>StartInterval</key>
@@ -85,12 +90,10 @@ else
     <string>$HOME/Library/Logs/amaran-circadian-service.log</string>
     <key>StandardErrorPath</key>
     <string>$HOME/Library/Logs/amaran-circadian-service-error.log</string>
-    <key>WorkingDirectory</key>
-    <string>$PROJECT_DIR</string>
+$EXTRA_KEYS
 </dict>
 </plist>
 EOF
-fi
 
 echo "Created launchd plist at: $PLIST_PATH"
 echo "Installation type: $([ "$IS_GLOBAL" = true ] && echo "Global" || echo "Local development")"
@@ -110,5 +113,3 @@ echo ""
 echo "Logs:"
 echo "  Output:  tail -f $HOME/Library/Logs/amaran-circadian-service.log"
 echo "  Errors:  tail -f $HOME/Library/Logs/amaran-circadian-service-error.log"
-
-chmod +x /Users/mac/Documents/src/amaran-cli/scripts/create-launchd-service.sh

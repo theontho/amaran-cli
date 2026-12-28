@@ -25,23 +25,26 @@ pub const DEFAULT_PORT: u16 = 2708;
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const CONFIG_DIR_ENV: &str = "AMARAN_CLI_CONFIG_DIR";
 
+fn nonempty_env(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 /// The app config directory, as `getConfigDir()` in `src/config.ts` resolves it.
 pub fn default_config_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os(CONFIG_DIR_ENV).filter(|dir| !dir.is_empty()) {
-        return PathBuf::from(dir);
+    if let Some(dir) = nonempty_env(CONFIG_DIR_ENV) {
+        return dir;
     }
-    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let home = nonempty_env("HOME").unwrap_or_else(|| PathBuf::from("."));
     if cfg!(target_os = "macos") {
         return home.join("Library/Application Support/amaran-cli");
     }
     if cfg!(windows) {
-        let appdata =
-            std::env::var_os("APPDATA").map_or_else(|| home.join("AppData/Roaming"), PathBuf::from);
+        let appdata = nonempty_env("APPDATA").unwrap_or_else(|| home.join("AppData/Roaming"));
         return appdata.join("amaran-cli");
     }
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|dir| !dir.is_empty())
-        .map_or_else(|| home.join(".config"), PathBuf::from);
+    let config = nonempty_env("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
     config.join("amaran-cli")
 }
 
@@ -57,9 +60,9 @@ pub fn load_lux_settings(config_dir: &Path, allow_legacy: bool) -> Result<LuxSet
     let mut path = config_dir.join("config.json");
     if !path.exists()
         && allow_legacy
-        && let Some(home) = std::env::var_os("HOME")
+        && let Some(home) = nonempty_env("HOME")
     {
-        path = PathBuf::from(home).join(".amaran-cli.json");
+        path = home.join(".amaran-cli.json");
     }
     if !path.exists() {
         return Ok(LuxSettings::default());
@@ -184,7 +187,7 @@ pub async fn run(
     shutdown: impl Future<Output = ()> + Send + 'static,
     listening: impl FnOnce(SocketAddr),
 ) -> Result<DaemonExit> {
-    let explicit_dir = options.config_dir.is_some() || std::env::var_os(CONFIG_DIR_ENV).is_some();
+    let explicit_dir = options.config_dir.is_some() || nonempty_env(CONFIG_DIR_ENV).is_some();
     let config_dir = options
         .config_dir
         .clone()
@@ -290,7 +293,7 @@ pub async fn run(
             }
         })
     };
-    tokio::spawn(async move {
+    let shutdown_task = tokio::spawn(async move {
         shutdown.await;
         let _ = exit_tx.send_if_modified(|exit| {
             if exit.is_none() {
@@ -322,6 +325,7 @@ pub async fn run(
         () = drain_limit => Ok(()),
     };
     recovery.abort();
+    shutdown_task.abort();
     let exit = exit_rx
         .borrow_and_update()
         .clone()

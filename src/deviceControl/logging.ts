@@ -30,19 +30,3 @@ export function enableGlobalTimestamps(): void {
 
   isGlobalTimestampsEnabled = true;
 }
-
-/**
- * Logs a message with a timestamp (legacy, now handled by global console).
- */
-export function logWithTimestamp(message: string, color?: (msg: string) => string): void {
-  const formattedMsg = color ? color(message) : message;
-  console.log(formattedMsg);
-}
-
-/**
- * Logs an error message with a timestamp (legacy, now handled by global console).
- */
-export function errorWithTimestamp(message: string, color?: (msg: string) => string): void {
-  const formattedMsg = color ? color(message) : message;
-  console.error(formattedMsg);
-}

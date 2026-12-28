@@ -34,20 +34,13 @@ where
     T: Into<OsString> + Clone,
 {
     let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
-    if args.iter().skip(1).any(|a| a == "--service-mode") {
-        service_log::rotate_default_service_logs();
-        console::enable_timestamps();
-        // A normal run is not an error: keep the per-run marker out of the error log.
-        println!("{}", style::blue("Circadian lighting service started"));
-    }
-
     let mut command = cli::command();
     let matches = match command.try_get_matches_from_mut(&args) {
         Ok(matches) => matches,
         Err(error) => {
             let _ = error.print();
             return match error.kind() {
-                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => 0,
+                ErrorKind::DisplayHelp => 0,
                 _ => 1,
             };
         }
@@ -67,6 +60,12 @@ where
         eprintln!("{}", command.render_help());
         return 1;
     };
+    if parsed.service_mode {
+        service_log::rotate_default_service_logs();
+        console::enable_timestamps();
+        // A normal run is not an error: keep the per-run marker out of the error log.
+        println!("{}", style::blue("Circadian lighting service started"));
+    }
 
     // The daemon serves HTTP while driving Bluetooth and the circadian loop: give it worker
     // threads. Every other command is a short client run.

@@ -1,28 +1,19 @@
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
-import { z } from 'zod';
 import { COLOR_EFFECTS, WHITE_EFFECTS } from '../src/ble/effects.js';
 import { SavedStateSchema } from '../src/ble/library.js';
 import type { FixtureState } from '../src/ble/telink.js';
+import { createDaemonRequest, DEFAULT_BLE_URL, writeArtifactJson } from './ble-script-utils.js';
 import { captureWebcam } from './webcam.js';
 
-const base = process.env.AMARAN_BLE_URL ?? 'http://127.0.0.1:2708';
+const base = DEFAULT_BLE_URL;
 const run = Date.now();
 const original: Record<string, FixtureState> = {};
 const results: unknown[] = [];
 const errors: string[] = [];
 let changed = false;
+const daemonRequest = createDaemonRequest(base);
 async function request(key: string, action: string, body?: object) {
-  const response = await fetch(`${base}/lights/${key}/${action}`, {
-    method: body ? 'POST' : 'GET',
-    ...(body ? { body: JSON.stringify(body), headers: { 'content-type': 'application/json' } } : {}),
-    signal: AbortSignal.timeout(60_000),
-  });
-  const data = z
-    .object({ ok: z.boolean(), result: z.unknown().optional(), error: z.string().optional() })
-    .parse(await response.json());
-  if (!response.ok || !data.ok) throw new Error(`${key}/${action}: ${data.error ?? response.status}`);
-  const state = SavedStateSchema.parse(data.result);
+  const state = SavedStateSchema.parse(await daemonRequest(`/lights/${encodeURIComponent(key)}/${action}`, body));
   results.push({ key, action, body, state });
   return state;
 }
@@ -74,9 +65,7 @@ try {
         errors.push(`Restore ${key}: ${error}`);
       }
     }
-  writeFileSync(`artifacts/effects-${run}-results.json`, JSON.stringify({ original, results, errors }, null, 2), {
-    mode: 0o600,
-  });
+  writeArtifactJson(`artifacts/effects-${run}-results.json`, { original, results, errors });
 }
 if (errors.length) throw new Error(errors.join('\n'));
 console.log(`All native effect settings verified at zero output; artifacts/effects-${run}-results.json`);

@@ -1,11 +1,14 @@
-import { Command } from 'commander';
-import { describe, expect, it, vi } from 'vitest';
-import registerAutoCct from '../commands/daylightSimulation/autoCct.js';
-import registerConfig from '../commands/deviceControl/config.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { calculateCCT } from '../daylightSimulation/cctUtil.js';
 import { interpolateMaxLux, parseMaxLuxMap } from '../daylightSimulation/mathUtil.js';
-import type { CommandDeps, LightController } from '../deviceControl/types.js';
+import type { LightController } from '../deviceControl/types.js';
+import { createTestProgram, spyUnexpectedFetch } from './cliTestUtils.js';
 
 describe('Max Lux Map Feature', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   describe('Math Utils', () => {
     const map = {
       2700: 8000,
@@ -24,8 +27,6 @@ describe('Max Lux Map Feature', () => {
     });
 
     it('interpolates correctly within range', () => {
-      // 4150 is exactly half way between 2700 and 5600.
-      // 2700->8000, 5600->10000. Diff = 2000. Half = 1000. Result 9000.
       expect(interpolateMaxLux(4150, map)).toBeCloseTo(9000);
     });
 
@@ -44,19 +45,16 @@ describe('Max Lux Map Feature', () => {
 
   describe('Config Command Integration', () => {
     it('saves parsed map to config', async () => {
-      const program = new Command();
-      program.exitOverride();
       const saveConfig = vi.fn();
-      const deps = {
-        asyncCommand:
-          <T extends unknown[]>(fn: (...args: T) => Promise<void>) =>
-          (...args: T) =>
-            fn(...args),
-        loadConfig: () => ({}),
-        saveConfig,
-      } as unknown as CommandDeps;
-
-      registerConfig(program, deps);
+      const { program } = createTestProgram(
+        {},
+        {
+          createController: async () => {
+            throw new Error('Unexpected createController call');
+          },
+          saveConfig,
+        }
+      );
 
       await program.parseAsync(['node', 'test', 'config', '--max-lux', '2700:8000,5600:10000']);
 
@@ -70,60 +68,44 @@ describe('Max Lux Map Feature', () => {
   });
 
   describe('AutoCCT Integration', () => {
-    // Mock cctUtil to control the "current" CCT
-    vi.mock('../daylightSimulation/cctUtil', () => ({
-      calculateCCT: vi.fn(() => ({ cct: 4150, intensity: 500, lightOutput: 4500 })), // 4500 lux target
-      parseCurveType: vi.fn(() => 'HANN'),
-      CurveType: { HANN: 'hann' },
-    }));
-
-    vi.mock('../daylightSimulation/geoipUtil', () => ({
-      getLocationFromIP: vi.fn(() => ({ ll: [0, 0] })),
-    }));
-
     it('uses interpolated max lux for intensity calculation', async () => {
-      const setCCT = vi.fn(
-        (_: string, _cct: number, _intensity: number, cb?: (success: boolean, message: string) => void) => {
-          cb?.(true, 'ok');
-        }
+      const fetchSpy = spyUnexpectedFetch();
+      const setCCT = vi.fn<LightController['setCCT']>((_id, _cct, _i, cb) => cb?.(true, 'ok'));
+      const disconnect = vi.fn(async () => undefined);
+
+      const { program } = createTestProgram(
+        {
+          getDevices: () => [{ node_id: 'AAA-111' }],
+          getLightSleepStatus: (_id, cb) => cb?.(true, 'ok', { sleep: false }),
+          setCCT,
+          disconnect,
+        },
+        { findDevice: () => ({ node_id: 'AAA-111' }) }
       );
-      const disconnect = vi.fn(async () => Promise.resolve());
-      const controllerStub = {
-        getDevices: () => [{ node_id: 'AAA-111' }],
-        getLightSleepStatus: (_id: unknown, cb: (success: boolean, msg: string, data: { sleep: boolean }) => void) =>
-          cb(true, 'ok', { sleep: false }),
-        setCCT,
-        disconnect,
-        on: vi.fn(),
-        off: vi.fn(),
-      } as unknown as LightController;
 
-      const _actionSpy = vi.fn();
+      const time = '2024-03-21T08:00:00Z';
+      const maxLuxMap = { 2700: 80000, 5600: 200000, 6500: 220000 };
+      const baseline = calculateCCT(0, 0, new Date(time));
+      const expectedMaxLux = interpolateMaxLux(baseline.cct, maxLuxMap);
+      const expectedIntensity = Math.round(((baseline.lightOutput ?? 0) / expectedMaxLux) * 1000);
 
-      // Mock dependencies
-      const deps: CommandDeps = {
-        createController: async () => controllerStub,
-        findDevice: () => ({ node_id: 'AAA-111' }),
-        asyncCommand: (<T extends unknown[]>(fn: (...args: T) => Promise<void>) =>
-          (...args: T) =>
-            fn(...args)) as CommandDeps['asyncCommand'],
-        loadConfig: () => ({}),
-      };
+      await program.parseAsync([
+        'node',
+        'test',
+        'auto-cct',
+        '--lat',
+        '0',
+        '--lon',
+        '0',
+        '--time',
+        time,
+        '--max-lux',
+        '2700:80000,5600:200000,6500:220000',
+      ]);
 
-      const program = new Command();
-      program.exitOverride();
-      registerAutoCct(program, deps);
-
-      // Max Lux Map: 2700:8000, 5600:10000.
-      // Target CCT from mock is 4150.
-      // Interpolated Max Lux should be 9000 (midpoint).
-      // Target Output is 4500.
-      // Intensity should be 4500 / 9000 = 0.5 = 50%.
-      // 50% * 10 = 500 raw intensity.
-
-      await program.parseAsync(['node', 'test', 'auto-cct', '--max-lux', '2700:8000,5600:10000']);
-
-      expect(setCCT).toHaveBeenCalledWith('AAA-111', 4150, 500, expect.any(Function));
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(setCCT).toHaveBeenCalledWith('AAA-111', baseline.cct, expectedIntensity, expect.any(Function));
+      expect(expectedIntensity).toBe(409);
     });
   });
 });

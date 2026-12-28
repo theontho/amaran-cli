@@ -49,16 +49,29 @@ export type MeshLight = MeshConfig['lights'][number];
 export const meshDirectory = (): string => path.join(getConfigDir(), 'ble');
 
 export function atomicJson(filename: string, data: unknown): void {
+  const json = `${JSON.stringify(data, null, 2)}\n`;
   mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
   const temporary = `${filename}.${process.pid}.tmp`;
   const fd = openSync(temporary, 'wx', 0o600);
+  let renamed = false;
   try {
-    writeFileSync(fd, `${JSON.stringify(data, null, 2)}\n`);
-    fsyncSync(fd);
+    try {
+      writeFileSync(fd, json);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temporary, filename);
+    renamed = true;
   } finally {
-    closeSync(fd);
+    if (!renamed) {
+      try {
+        unlinkSync(temporary);
+      } catch {
+        // Best-effort cleanup of failed temporary write.
+      }
+    }
   }
-  renameSync(temporary, filename);
   const directory = openSync(path.dirname(filename), 'r');
   try {
     fsyncSync(directory);
@@ -112,18 +125,16 @@ export class SequenceStore {
         throw new Error(
           'Mesh sequence state is missing. Restore it from backup; never restart counters on an existing mesh.'
         );
-      if (existsSync(this.filename)) {
-        const saved = z
-          .object({
-            networkId: z.string(),
-            source: z.number().int(),
-            next: z.number().int().min(0).max(0x1000000),
-          })
-          .parse(JSON.parse(readFileSync(this.filename, 'utf8')));
-        if (saved.networkId !== networkId || saved.source !== source)
-          throw new Error('Mesh sequence identity changed; refusing to reuse counters');
-        this.next = saved.next;
-      }
+      const saved = z
+        .object({
+          networkId: z.string(),
+          source: z.number().int(),
+          next: z.number().int().min(0).max(0x1000000),
+        })
+        .parse(JSON.parse(readFileSync(this.filename, 'utf8')));
+      if (saved.networkId !== networkId || saved.source !== source)
+        throw new Error('Mesh sequence identity changed; refusing to reuse counters');
+      this.next = saved.next;
       this.end = this.next;
     } catch (error) {
       this.close();
@@ -135,8 +146,9 @@ export class SequenceStore {
     if (this.closed) throw new Error('Sequence store is closed');
     if (this.next > 0xffffff) throw new Error('Mesh sequence exhausted; reprovision before sending more commands');
     if (this.next === this.end) {
-      this.end = Math.min(this.next + 128, 0x1000000);
-      atomicJson(this.filename, { networkId: this.networkId, source: this.source, next: this.end });
+      const nextEnd = Math.min(this.next + 128, 0x1000000);
+      atomicJson(this.filename, { networkId: this.networkId, source: this.source, next: nextEnd });
+      this.end = nextEnd;
     }
     return this.next++;
   }

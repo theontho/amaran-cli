@@ -5,13 +5,35 @@ import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import chalk from 'chalk';
 import type { Command } from 'commander';
+import { CURVE_HELP_TEXT, DEFAULT_CURVE, DEFAULT_CURVE_TYPE } from '../../daylightSimulation/constants.js';
+import type { CommandDeps, CommandOptions } from '../../deviceControl/types.js';
+import { escapeXmlText, parseStrictInteger } from '../parseUtils.js';
+import { parseCliNumberOrExit } from './scheduleHelpers.js';
+
+const SERVICE_LABEL = 'com.hmmfn.amaran.circadian-service';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
-import { CURVE_HELP_TEXT, DEFAULT_CURVE, DEFAULT_CURVE_TYPE } from '../../daylightSimulation/constants.js';
-import type { CommandDeps, CommandOptions } from '../../deviceControl/types.js';
-import { escapeXmlText } from '../parseUtils.js';
+function requireHomeDir(): string {
+  const homeDir = process.env.HOME;
+  if (!homeDir) {
+    console.error(chalk.red('HOME environment variable not set'));
+    process.exit(1);
+  }
+  return homeDir;
+}
+
+function getLaunchAgentPaths() {
+  const homeDir = requireHomeDir();
+  return {
+    homeDir,
+    plistName: SERVICE_LABEL,
+    plistPath: path.join(homeDir, 'Library', 'LaunchAgents', `${SERVICE_LABEL}.plist`),
+    logPath: path.join(homeDir, 'Library', 'Logs', 'amaran-circadian-service.log'),
+    errorLogPath: path.join(homeDir, 'Library', 'Logs', 'amaran-circadian-service-error.log'),
+  };
+}
 
 const SERVICE_LOG_TAIL_BYTES = 64 * 1024;
 
@@ -59,120 +81,106 @@ export function registerService(program: Command, deps: CommandDeps) {
     .command('service')
     .description('Manage auto-cct circadian lighting background service');
 
-  // Install service
   serviceCommand
     .command('install')
     .description('Install auto-cct as a circadian lighting background service (runs every minute)')
     .option('-i, --interval <seconds>', 'Interval in seconds (default: 60)', '60')
     .option('-C, --curve <curve>', `${CURVE_HELP_TEXT} (default: ${DEFAULT_CURVE})`, DEFAULT_CURVE)
-    .action(asyncCommand(handleInstall(deps)));
+    .action(asyncCommand(handleInstall));
 
-  // Uninstall service
   serviceCommand
     .command('uninstall')
     .description('Uninstall circadian lighting background service')
-    .action(asyncCommand(handleUninstall()));
+    .action(asyncCommand(handleUninstall));
 
-  // Status command
   serviceCommand
     .command('status')
     .description('Check circadian lighting service status')
-    .action(asyncCommand(handleStatus()));
+    .action(asyncCommand(handleStatus));
 
-  // Start service
-  serviceCommand.command('start').description('Start circadian lighting service').action(asyncCommand(handleStart()));
+  serviceCommand
+    .command('start')
+    .description('Start circadian lighting service')
+    .action(asyncCommand(() => controlService('start', 'started')));
 
-  // Stop service
-  serviceCommand.command('stop').description('Stop circadian lighting service').action(asyncCommand(handleStop()));
+  serviceCommand
+    .command('stop')
+    .description('Stop circadian lighting service')
+    .action(asyncCommand(() => controlService('stop', 'stopped')));
 
-  // Logs command
   serviceCommand
     .command('logs')
     .description('Show circadian lighting service logs')
     .option('-f, --follow', 'Follow log output')
     .option('-e, --errors', 'Show error logs instead')
-    .action(asyncCommand(handleLogs()));
+    .action(asyncCommand(handleLogs));
 }
 
-function handleInstall(_deps: CommandDeps) {
-  return async (options: CommandOptions) => {
-    // dynamic import for ESM
-    const { parseCurveType } = await import('../../daylightSimulation/cctUtil.js');
+async function handleInstall(options: CommandOptions) {
+  const { parseCurveType } = await import('../../daylightSimulation/cctUtil.js');
 
-    const interval = parseInt(options.interval ?? '60', 10);
-    if (Number.isNaN(interval) || interval < 10) {
-      console.error(chalk.red('Interval must be at least 10 seconds'));
-      process.exit(1);
-    }
+  const interval = parseCliNumberOrExit(options.interval ?? '60', 'Interval', parseStrictInteger);
+  if (interval < 10) {
+    console.error(chalk.red('Interval must be at least 10 seconds'));
+    process.exit(1);
+  }
 
-    // Validate curve option
-    let curveType: string;
-    if (options.curve) {
-      try {
-        curveType = parseCurveType(options.curve);
-      } catch (error) {
-        console.error(chalk.red((error as Error).message));
-        process.exit(1);
-      }
-    } else {
-      curveType = DEFAULT_CURVE_TYPE;
-    }
-
-    // Determine CLI path - check if globally installed or local
-    let cliPath: string;
-    let isGlobal = false;
-
-    // Check if running from global installation
+  let curveType: string;
+  if (options.curve) {
     try {
-      const { stdout } = await runCommand('which', ['amaran-cli']);
-      const globalPath = stdout.trim();
-      if (globalPath && fs.existsSync(globalPath)) {
-        cliPath = globalPath;
-        isGlobal = true;
-        console.log(chalk.blue(`✓ Detected global installation: ${cliPath}`));
-      } else {
-        throw new Error('Not found in PATH');
-      }
-    } catch {
-      // Fall back to local development path
-      const projectDir = path.resolve(__dirname, '..', '..', '..');
-      cliPath = path.join(projectDir, 'dist', 'cli.js');
-
-      // Check if CLI is built locally
-      if (!fs.existsSync(cliPath)) {
-        console.error(chalk.red('CLI not found. Please either:'));
-        console.error(chalk.red('  1. Install globally: npm install -g .'));
-        console.error(chalk.red('  2. Or build locally: npm run build'));
-        process.exit(1);
-      }
-      console.log(chalk.blue(`✓ Using local development build: ${cliPath}`));
-    }
-
-    const homeDir = process.env.HOME;
-    if (!homeDir) {
-      console.error(chalk.red('HOME environment variable not set'));
+      curveType = parseCurveType(options.curve);
+    } catch (error) {
+      console.error(chalk.red((error as Error).message));
       process.exit(1);
     }
+  } else {
+    curveType = DEFAULT_CURVE_TYPE;
+  }
 
-    const plistName = 'com.hmmfn.amaran.circadian-service';
-    const plistPath = path.join(homeDir, 'Library', 'LaunchAgents', `${plistName}.plist`);
-    const logDir = path.join(homeDir, 'Library', 'Logs');
-    const nodePath = process.execPath;
+  let cliPath: string | undefined;
+  let isGlobal = false;
 
-    // Ensure log directory exists
-    if (!fs.existsSync(logDir)) {
-      fs.mkdirSync(logDir, { recursive: true });
+  try {
+    const { stdout } = await runCommand('which', ['amaran-cli']);
+    const globalPath = stdout.trim();
+    if (globalPath && fs.existsSync(globalPath)) {
+      cliPath = globalPath;
+      isGlobal = true;
+      console.log(chalk.blue(`✓ Detected global installation: ${cliPath}`));
     }
+  } catch {
+    // Fall back to the local build below when `which` exits non-zero or is unavailable.
+  }
 
-    const escapedPlistName = escapeXmlText(plistName);
-    const escapedNodePath = escapeXmlText(nodePath);
-    const escapedCliPath = escapeXmlText(cliPath);
-    const escapedCurveType = escapeXmlText(curveType);
-    const escapedStdoutPath = escapeXmlText(path.join(logDir, 'amaran-circadian-service.log'));
-    const escapedStderrPath = escapeXmlText(path.join(logDir, 'amaran-circadian-service-error.log'));
-    const escapedWorkingDirectory = escapeXmlText(path.dirname(path.dirname(cliPath)));
+  if (!cliPath) {
+    const projectDir = path.resolve(__dirname, '..', '..', '..');
+    cliPath = path.join(projectDir, 'dist', 'cli.js');
 
-    const plistContent = `<?xml version="1.0" encoding="UTF-8"?>
+    if (!fs.existsSync(cliPath)) {
+      console.error(chalk.red('CLI not found. Please either:'));
+      console.error(chalk.red('  1. Install globally: npm install -g .'));
+      console.error(chalk.red('  2. Or build locally: npm run build'));
+      process.exit(1);
+    }
+    console.log(chalk.blue(`✓ Using local development build: ${cliPath}`));
+  }
+
+  const { homeDir, plistName, plistPath, logPath, errorLogPath } = getLaunchAgentPaths();
+  const logDir = path.join(homeDir, 'Library', 'Logs');
+  const nodePath = process.execPath;
+
+  fs.mkdirSync(logDir, { recursive: true });
+  fs.mkdirSync(path.dirname(plistPath), { recursive: true });
+
+  const escapedPlistName = escapeXmlText(plistName);
+  const escapedNodePath = escapeXmlText(nodePath);
+  const escapedCliPath = escapeXmlText(cliPath);
+  const escapedCurveType = escapeXmlText(curveType);
+  const escapedStdoutPath = escapeXmlText(logPath);
+  const escapedStderrPath = escapeXmlText(errorLogPath);
+  const escapedWorkingDirectory = escapeXmlText(path.dirname(path.dirname(cliPath)));
+
+  const plistContent = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -208,184 +216,155 @@ function handleInstall(_deps: CommandDeps) {
 </dict>
 </plist>`;
 
-    try {
-      // Write plist file
-      fs.writeFileSync(plistPath, plistContent);
-      console.log(chalk.green(`✓ Created service file: ${plistPath}`));
+  try {
+    fs.writeFileSync(plistPath, plistContent);
+    console.log(chalk.green(`✓ Created service file: ${plistPath}`));
 
-      // Load the service
-      await runCommand('launchctl', ['load', plistPath]);
-      console.log(chalk.green(`✓ Circadian lighting service installed and started`));
-      console.log(chalk.blue(`  Installation type: ${isGlobal ? 'Global' : 'Local development'}`));
-      console.log(chalk.blue(`  CLI path: ${cliPath}`));
-      console.log(chalk.blue(`  Running auto-cct every ${interval} seconds`));
-      console.log(chalk.blue(`  Curve type: ${curveType}`));
-      console.log(chalk.gray(`  Logs: ${path.join(logDir, 'amaran-circadian-service.log')}`));
-      console.log(chalk.gray(`  Errors: ${path.join(logDir, 'amaran-circadian-service-error.log')}`));
-      appendServiceLog(`Service installed (${isGlobal ? 'global' : 'local'}) interval=${interval}s curve=${curveType}`);
-    } catch (error) {
-      const err = error as Error;
-      console.error(chalk.red('Failed to install circadian lighting service:'), err.message);
-      process.exit(1);
-    }
-  };
+    await runCommand('launchctl', ['load', plistPath]);
+    console.log(chalk.green(`✓ Circadian lighting service installed and started`));
+    console.log(chalk.blue(`  Installation type: ${isGlobal ? 'Global' : 'Local development'}`));
+    console.log(chalk.blue(`  CLI path: ${cliPath}`));
+    console.log(chalk.blue(`  Running auto-cct every ${interval} seconds`));
+    console.log(chalk.blue(`  Curve type: ${curveType}`));
+    console.log(chalk.gray(`  Logs: ${logPath}`));
+    console.log(chalk.gray(`  Errors: ${errorLogPath}`));
+    appendServiceLog(`Service installed (${isGlobal ? 'global' : 'local'}) interval=${interval}s curve=${curveType}`);
+  } catch (error) {
+    const err = error as Error;
+    console.error(chalk.red('Failed to install circadian lighting service:'), err.message);
+    process.exit(1);
+  }
 }
 
-function handleUninstall() {
-  return async () => {
-    const homeDir = process.env.HOME;
-    if (!homeDir) {
-      console.error(chalk.red('HOME environment variable not set'));
-      process.exit(1);
-    }
+async function handleUninstall() {
+  const { plistPath } = getLaunchAgentPaths();
 
-    const plistName = 'com.hmmfn.amaran.circadian-service';
-    const plistPath = path.join(homeDir, 'Library', 'LaunchAgents', `${plistName}.plist`);
-
-    try {
-      if (fs.existsSync(plistPath)) {
-        // Unload the service
-        await runCommand('launchctl', ['unload', plistPath]);
-        // Remove the plist file
-        fs.unlinkSync(plistPath);
-        console.log(chalk.green('✓ Circadian lighting service uninstalled successfully'));
-        appendServiceLog('Service uninstalled');
-      } else {
-        console.log(chalk.yellow('Circadian lighting service not found (already uninstalled)'));
-      }
-    } catch (error) {
-      const err = error as Error;
-      console.error(chalk.red('Failed to uninstall circadian lighting service:'), err.message);
-      process.exit(1);
+  try {
+    if (fs.existsSync(plistPath)) {
+      await runCommand('launchctl', ['unload', plistPath]);
+      fs.unlinkSync(plistPath);
+      console.log(chalk.green('✓ Circadian lighting service uninstalled successfully'));
+      appendServiceLog('Service uninstalled');
+    } else {
+      console.log(chalk.yellow('Circadian lighting service not found (already uninstalled)'));
     }
-  };
+  } catch (error) {
+    const err = error as Error;
+    console.error(chalk.red('Failed to uninstall circadian lighting service:'), err.message);
+    process.exit(1);
+  }
 }
 
-function handleStatus() {
-  return async () => {
-    const homeDir = process.env.HOME;
-    if (!homeDir) {
-      console.error(chalk.red('HOME environment variable not set'));
-      process.exit(1);
-    }
+async function handleStatus() {
+  const { plistName, plistPath, logPath, errorLogPath } = getLaunchAgentPaths();
 
-    const plistName = 'com.hmmfn.amaran.circadian-service';
-    const plistPath = path.join(homeDir, 'Library', 'LaunchAgents', `${plistName}.plist`);
-    const logPath = path.join(homeDir, 'Library', 'Logs', 'amaran-circadian-service.log');
-    const errorLogPath = path.join(homeDir, 'Library', 'Logs', 'amaran-circadian-service-error.log');
-
-    try {
-      if (!fs.existsSync(plistPath)) {
-        console.log(chalk.yellow('Circadian lighting service not installed'));
-        return;
-      }
-
-      // Check if service is loaded
-      const { stdout } = await runCommand('launchctl', ['list']);
-      const isLoaded = stdout.includes(plistName);
-
-      console.log(chalk.blue('Circadian Lighting Service Status:'));
-      console.log(`  Installed: ${chalk.green('✓')}`);
-      console.log(`  Running: ${isLoaded ? chalk.green('✓') : chalk.red('✗')}`);
-      console.log(`  Config: ${plistPath}`);
-
-      if (fs.existsSync(plistPath)) {
-        const content = fs.readFileSync(plistPath, 'utf8');
-        const match = content.match(
-          /<key>ProgramArguments<\/key>\s*<array>\s*<string>.*?<\/string>\s*<string>(.*?)<\/string>/s
-        );
-        if (match?.[1]) {
-          console.log(`  Path: ${match[1]}`);
-        }
-      }
-
-      if (fs.existsSync(logPath)) {
-        const logStats = fs.statSync(logPath);
-        console.log(`  Last run: ${logStats.mtime.toLocaleString()}`);
-
-        // Show last few lines of log using bounded tail read
-        const lastLines = readLastLogLines(logPath, 3);
-        if (lastLines.length > 0 && lastLines[0]) {
-          console.log(chalk.gray('  Recent output:'));
-          for (const line of lastLines) {
-            console.log(chalk.gray(`    ${line}`));
-          }
-        }
-      }
-
-      if (fs.existsSync(errorLogPath)) {
-        const errorLines = readLastLogLines(errorLogPath, 3);
-        if (errorLines.length > 0) {
-          console.log(chalk.red('  Recent errors:'));
-          for (const line of errorLines) {
-            if (line.trim()) console.log(chalk.red(`    ${line}`));
-          }
-        }
-      }
-    } catch (error) {
-      const err = error as Error;
-      console.error(chalk.red('Failed to check circadian lighting service status:'), err.message);
-    }
-  };
-}
-
-function handleStart() {
-  return async () => {
-    const plistName = 'com.hmmfn.amaran.circadian-service';
-    try {
-      await runCommand('launchctl', ['start', plistName]);
-      console.log(chalk.green('✓ Circadian lighting service started'));
-      appendServiceLog('Service start requested');
-    } catch (error) {
-      const err = error as Error;
-      console.error(chalk.red('Failed to start circadian lighting service:'), err.message);
-    }
-  };
-}
-
-function handleStop() {
-  return async () => {
-    const plistName = 'com.hmmfn.amaran.circadian-service';
-    try {
-      await runCommand('launchctl', ['stop', plistName]);
-      console.log(chalk.green('✓ Circadian lighting service stopped'));
-      appendServiceLog('Service stop requested');
-    } catch (error) {
-      const err = error as Error;
-      console.error(chalk.red('Failed to stop circadian lighting service:'), err.message);
-    }
-  };
-}
-
-function handleLogs() {
-  return async (options: CommandOptions) => {
-    const homeDir = process.env.HOME;
-    if (!homeDir) {
-      console.error(chalk.red('HOME environment variable not set'));
-      process.exit(1);
-    }
-
-    const logFile = options.errors ? 'amaran-circadian-service-error.log' : 'amaran-circadian-service.log';
-    const logPath = path.join(homeDir, 'Library', 'Logs', logFile);
-
-    if (!fs.existsSync(logPath)) {
-      console.log(chalk.yellow(`No ${options.errors ? 'error ' : ''}logs found`));
+  try {
+    if (!fs.existsSync(plistPath)) {
+      console.log(chalk.yellow('Circadian lighting service not installed'));
       return;
     }
 
-    try {
-      if (options.follow) {
-        console.log(chalk.blue(`Following ${logFile}... (Ctrl+C to stop)`));
-        spawn('tail', ['-F', logPath], { stdio: 'inherit' });
-      } else {
-        const content = fs.readFileSync(logPath, 'utf8');
-        console.log(content);
-      }
-    } catch (error) {
-      const err = error as Error;
-      console.error(chalk.red('Failed to read logs:'), err.message);
+    const { stdout } = await runCommand('launchctl', ['list']);
+    const isLoaded = stdout.includes(plistName);
+
+    console.log(chalk.blue('Circadian Lighting Service Status:'));
+    console.log(`  Installed: ${chalk.green('✓')}`);
+    console.log(`  Running: ${isLoaded ? chalk.green('✓') : chalk.red('✗')}`);
+    console.log(`  Config: ${plistPath}`);
+
+    const content = fs.readFileSync(plistPath, 'utf8');
+    const match = content.match(
+      /<key>ProgramArguments<\/key>\s*<array>\s*<string>.*?<\/string>\s*<string>(.*?)<\/string>/s
+    );
+    if (match?.[1]) {
+      console.log(`  Path: ${match[1]}`);
     }
-  };
+
+    if (fs.existsSync(logPath)) {
+      const logStats = fs.statSync(logPath);
+      console.log(`  Last run: ${logStats.mtime.toLocaleString()}`);
+
+      const lastLines = readLastLogLines(logPath, 3);
+      if (lastLines.length > 0 && lastLines[0]) {
+        console.log(chalk.gray('  Recent output:'));
+        for (const line of lastLines) {
+          console.log(chalk.gray(`    ${line}`));
+        }
+      }
+    }
+
+    if (fs.existsSync(errorLogPath)) {
+      const errorLines = readLastLogLines(errorLogPath, 3).filter((line) => line.trim());
+      if (errorLines.length > 0) {
+        console.log(chalk.red('  Recent errors:'));
+        for (const line of errorLines) {
+          console.log(chalk.red(`    ${line}`));
+        }
+      }
+    }
+  } catch (error) {
+    const err = error as Error;
+    console.error(chalk.red('Failed to check circadian lighting service status:'), err.message);
+    process.exit(1);
+  }
+}
+
+async function controlService(action: 'start' | 'stop', pastTense: string) {
+  try {
+    await runCommand('launchctl', [action, SERVICE_LABEL]);
+    console.log(chalk.green(`✓ Circadian lighting service ${pastTense}`));
+    appendServiceLog(`Service ${action} requested`);
+  } catch (error) {
+    const err = error as Error;
+    console.error(chalk.red(`Failed to ${action} circadian lighting service:`), err.message);
+    process.exit(1);
+  }
+}
+
+async function handleLogs(options: CommandOptions) {
+  const { homeDir } = getLaunchAgentPaths();
+  const logFile = options.errors ? 'amaran-circadian-service-error.log' : 'amaran-circadian-service.log';
+  const logPath = path.join(homeDir, 'Library', 'Logs', logFile);
+
+  if (!fs.existsSync(logPath)) {
+    console.log(chalk.yellow(`No ${options.errors ? 'error ' : ''}logs found`));
+    return;
+  }
+
+  try {
+    if (options.follow) {
+      console.log(chalk.blue(`Following ${logFile}... (Ctrl+C to stop)`));
+      await followLogFile(logPath);
+    } else {
+      const content = fs.readFileSync(logPath, 'utf8');
+      console.log(content);
+    }
+  } catch (error) {
+    const err = error as Error;
+    console.error(chalk.red('Failed to read logs:'), err.message);
+    process.exit(1);
+  }
+}
+
+function followLogFile(logPath: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('tail', ['-F', logPath], { stdio: 'inherit' });
+    let settled = false;
+    child.on('error', (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      if (code === 0 || code === null) {
+        resolve();
+      } else {
+        reject(new Error(`tail exited with code ${code}`));
+      }
+    });
+  });
 }
 
 function appendServiceLog(message: string): void {
@@ -407,12 +386,12 @@ function appendServiceLog(message: string): void {
   }
 }
 
-// Helper function to run shell commands
 function runCommand(command: string, args: string[]): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { stdio: 'pipe' });
     let stdout = '';
     let stderr = '';
+    let settled = false;
 
     child.stdout.on('data', (data) => {
       stdout += data.toString();
@@ -422,7 +401,15 @@ function runCommand(command: string, args: string[]): Promise<{ stdout: string; 
       stderr += data.toString();
     });
 
+    child.on('error', (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    });
+
     child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
       if (code === 0) {
         resolve({ stdout, stderr });
       } else {
