@@ -15,10 +15,21 @@ import {
   parseCurveType,
 } from './curves/index.js';
 import { interpolateMaxLux } from './mathUtil.js';
+import { SolarDayCache, type SolarDayEntry, type SolarPointContext } from './solarCache.js';
 import { type CCTOptions, type CCTResult, CurveType, type WeatherOptions } from './types.js';
 
 // Re-export for backward compatibility
-export { type CCTOptions, type CCTResult, CurveType, type WeatherOptions, getAvailableCurves, parseCurveType };
+export {
+  type CCTOptions,
+  type CCTResult,
+  CurveType,
+  type SolarDayEntry,
+  type SolarPointContext,
+  type WeatherOptions,
+  getAvailableCurves,
+  parseCurveType,
+  SolarDayCache,
+};
 
 function isValidSunTimes(sunrise: Date | undefined, sunset: Date | undefined, solarNoon: Date | undefined): boolean {
   return (
@@ -47,7 +58,8 @@ function calculateScientificCCT(
   maxIntensity: number,
   curveType: CurveType,
   times: SunCalc.GetTimesResult,
-  weather?: WeatherOptions
+  weather?: WeatherOptions,
+  solarContext?: SolarPointContext
 ): CCTResult {
   const sunrise = times.sunrise;
   const sunset = times.sunset;
@@ -97,10 +109,9 @@ function calculateScientificCCT(
     }
   }
 
-  const pos = getPosition(date, lat, lon);
-  const altitude = pos.altitude;
-  const noonPos = getPosition(_solarNoon, lat, lon);
-  const maxAltitude = noonPos.altitude;
+  const altitude = solarContext?.getAltitude ? solarContext.getAltitude() : getPosition(date, lat, lon).altitude;
+  const maxAltitude =
+    solarContext?.maxAltitude !== undefined ? solarContext.maxAltitude : getPosition(_solarNoon, lat, lon).altitude;
 
   let factors: [number, number, number, number];
   switch (curveType) {
@@ -147,7 +158,8 @@ function calculateEmpiricalCCT(
   minIntensity: number,
   maxIntensity: number,
   curveType: CurveType,
-  times: SunCalc.GetTimesResult
+  times: SunCalc.GetTimesResult,
+  solarContext?: SolarPointContext
 ): CCTResult {
   const curve = CURVE_FUNCTIONS[curveType];
   const sunrise = times.sunrise;
@@ -195,10 +207,10 @@ function calculateEmpiricalCCT(
 
   // Fallback for empirical curves when night times are not available
   try {
-    const pos = getPosition(date, lat, lon);
-    if (pos.altitude <= 0) return { cct: minK, intensity: minIntensity, lightOutput: 0 };
+    const altitude = solarContext?.getAltitude ? solarContext.getAltitude() : getPosition(date, lat, lon).altitude;
+    if (altitude <= 0) return { cct: minK, intensity: minIntensity, lightOutput: 0 };
 
-    const f = Math.max(0, Math.sin(pos.altitude));
+    const f = Math.max(0, Math.sin(altitude));
     return {
       cct: Math.round(minK + (maxK - minK) * f),
       intensity: Math.round(minIntensity + (maxIntensity - minIntensity) * f),
@@ -219,9 +231,10 @@ function calculateCCTCore(
   minIntensity: number,
   maxIntensity: number,
   curveType: CurveType,
-  weather?: WeatherOptions
+  weather?: WeatherOptions,
+  solarContext?: SolarPointContext
 ): CCTResult {
-  const times = getTimes(date, lat, lon);
+  const times = solarContext?.times ?? getTimes(date, lat, lon);
 
   const isScientific =
     curveType === CurveType.CIE_DAYLIGHT ||
@@ -232,10 +245,22 @@ function calculateCCTCore(
     curveType === CurveType.HAZY;
 
   if (isScientific) {
-    return calculateScientificCCT(lat, lon, date, minK, maxK, minIntensity, maxIntensity, curveType, times, weather);
+    return calculateScientificCCT(
+      lat,
+      lon,
+      date,
+      minK,
+      maxK,
+      minIntensity,
+      maxIntensity,
+      curveType,
+      times,
+      weather,
+      solarContext
+    );
   }
 
-  return calculateEmpiricalCCT(lat, lon, date, minK, maxK, minIntensity, maxIntensity, curveType, times);
+  return calculateEmpiricalCCT(lat, lon, date, minK, maxK, minIntensity, maxIntensity, curveType, times, solarContext);
 }
 
 export function calculateCCT(
@@ -243,7 +268,8 @@ export function calculateCCT(
   lon: number,
   date: Date = new Date(),
   opts?: CCTOptions,
-  curveType: CurveType = DEFAULT_CURVE
+  curveType: CurveType = DEFAULT_CURVE,
+  solarContext?: SolarPointContext
 ): CCTResult {
   const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
   const cctMinK = clamp(opts?.cctMinK ?? CCT_DEFAULTS.cctMinK, 1000, 20000);
@@ -260,7 +286,18 @@ export function calculateCCT(
   const maxIntensity = Math.round(maxPct * 10);
 
   // Apply weather modifiers if provided
-  let result = calculateCCTCore(lat, lon, date, minK, maxK, minIntensity, maxIntensity, curveType, opts?.weather);
+  let result = calculateCCTCore(
+    lat,
+    lon,
+    date,
+    minK,
+    maxK,
+    minIntensity,
+    maxIntensity,
+    curveType,
+    opts?.weather,
+    solarContext
+  );
 
   // Apply weather modifiers if provided and there is actual light output
   if (opts?.weather && result.lightOutput && result.lightOutput > 0) {

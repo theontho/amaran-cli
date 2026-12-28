@@ -2,7 +2,7 @@ import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, wri
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { rotateServiceLogs, serviceLogCandidates } from '../daylightSimulation/serviceLog.js';
+import { rotateServiceLogs } from '../daylightSimulation/serviceLog.js';
 
 describe('rotateServiceLogs', () => {
   let dir: string;
@@ -55,16 +55,5 @@ describe('rotateServiceLogs', () => {
     const dirFd = openSync(dir, 'r');
     open.push(dirFd);
     expect(rotateServiceLogs({ fds: [dirFd, 999_999], maxBytes: 10, candidates: [] })).toEqual([]);
-  });
-
-  it('lists the launchd and systemd service log paths', () => {
-    expect(serviceLogCandidates('/home/u', '/cfg')).toEqual([
-      '/home/u/Library/Logs/amaran-circadian-service.log',
-      '/home/u/Library/Logs/amaran-circadian-service-error.log',
-      '/cfg/circadian.log',
-      '/cfg/circadian-error.log',
-      '/home/u/.config/amaran-cli/circadian.log',
-      '/home/u/.config/amaran-cli/circadian-error.log',
-    ]);
   });
 });

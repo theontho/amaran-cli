@@ -143,4 +143,34 @@ describe('LightController basic light commands', () => {
     expect(state?.cct).toBe(3300);
     expect(state?.intensity).toBe(200);
   }, 5000);
+
+  it('retires concurrent callbacks when error responses omit node_id', async () => {
+    const controller = await fixture.createReadyController();
+    const outcomes: Array<[boolean, string | undefined]> = [];
+
+    const done = new Promise<void>((resolve) => {
+      const check = () => {
+        if (outcomes.length === 2) resolve();
+      };
+      controller.getCCT('NODE-1', (success, msg) => {
+        outcomes.push([success, msg]);
+        check();
+      });
+      controller.getCCT('NODE-2', (success, msg) => {
+        outcomes.push([success, msg]);
+        check();
+      });
+    });
+
+    const handleMessage = (controller as unknown as { handleMessage(raw: string): void }).handleMessage.bind(
+      controller
+    );
+    handleMessage(JSON.stringify({ action: 'get_cct', code: 1, message: 'err-1' }));
+    handleMessage(JSON.stringify({ action: 'get_cct', code: 1, message: 'err-2' }));
+    await done;
+    expect(outcomes).toEqual([
+      [false, 'err-1'],
+      [false, 'err-2'],
+    ]);
+  }, 5000);
 });

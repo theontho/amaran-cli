@@ -84,21 +84,27 @@ export async function discoverUnprovisioned(): Promise<UnprovisionedDevice[]> {
       });
     }
   };
-  let scanning = false;
+  let scanCleanupRequired = false;
+  let started = false;
+  let stopFailure: unknown;
   noble.on('discover', discover);
   try {
+    scanCleanupRequired = true;
     await deadline(noble.startScanningAsync(['1827'], true), 5000, 'Provisioning scan start');
-    scanning = true;
+    started = true;
     await delay(5000);
   } finally {
     noble.removeListener('discover', discover);
-    if (scanning) {
+    if (scanCleanupRequired) {
       try {
         await deadline(noble.stopScanningAsync(), 3000, 'Provisioning scan stop');
+      } catch (err) {
+        if (started) stopFailure = err;
       } finally {
         clearScanCache(noble);
       }
     }
   }
+  if (stopFailure !== undefined) throw stopFailure;
   return [...devices.values()];
 }

@@ -9,6 +9,9 @@ keywords.workspace = true
 categories.workspace = true
 description = "Bluetooth mesh transport, verified controller and HTTP daemon for Aputure Amaran lights"
 
+[lib]
+doctest = false
+
 [features]
 default = ["btleplug"]
 # Real Bluetooth through btleplug (BlueZ over D-Bus on Linux, CoreBluetooth on macOS).
@@ -20,11 +23,13 @@ amaran-mesh.workspace = true
 async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
 btleplug = { version = "0.13", optional = true }
+flate2 = "1"
 futures = "0.3"
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 indexmap = { version = "2", features = ["serde"] }
+jiff = "0.2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal", "net", "process", "io-util"] }
 tokio-util = "0.7"
 uuid = { version = "1", features = ["v4"] }

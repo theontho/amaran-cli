@@ -31,16 +31,7 @@ pub fn parse_max_lux_map(input: &str) -> Option<MaxLux> {
     }
 }
 
-/// `interpolateMaxLux`: linear interpolation between the two closest calibration points, clamped to the ends.
-/// Returns 0 for an empty map.
-pub fn interpolate_max_lux(cct: f64, points: &[(f64, f64)]) -> f64 {
-    let mut points: Vec<(f64, f64)> = points
-        .iter()
-        .copied()
-        .filter(|(c, l)| !c.is_nan() && !l.is_nan())
-        .collect();
-    points.sort_by(|a, b| a.0.total_cmp(&b.0));
-
+fn interpolate_sorted(cct: f64, points: &[(f64, f64)]) -> f64 {
     match points.len() {
         0 => return 0.0,
         1 => return points[0].1,
@@ -62,6 +53,37 @@ pub fn interpolate_max_lux(cct: f64, points: &[(f64, f64)]) -> f64 {
         }
     }
     last.1
+}
+
+fn is_clean_sorted(points: &[(f64, f64)]) -> bool {
+    let mut prev: Option<f64> = None;
+    for &(c, l) in points {
+        if c.is_nan() || l.is_nan() {
+            return false;
+        }
+        if let Some(p) = prev
+            && c < p
+        {
+            return false;
+        }
+        prev = Some(c);
+    }
+    true
+}
+
+/// `interpolateMaxLux`: linear interpolation between the two closest calibration points, clamped to the ends.
+/// Returns 0 for an empty map.
+pub fn interpolate_max_lux(cct: f64, points: &[(f64, f64)]) -> f64 {
+    if is_clean_sorted(points) {
+        return interpolate_sorted(cct, points);
+    }
+    let mut sorted: Vec<(f64, f64)> = points
+        .iter()
+        .copied()
+        .filter(|(c, l)| !c.is_nan() && !l.is_nan())
+        .collect();
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    interpolate_sorted(cct, &sorted)
 }
 
 /// Effective capacity at a CCT: the single value, or the interpolated map value.

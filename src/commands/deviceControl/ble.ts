@@ -7,10 +7,10 @@ import type { CommandDeps, CommandOptions } from '../../deviceControl/types.js';
 import {
   addStandardOptions,
   commandCallbackResult,
+  mapWithConcurrency,
   requireBleController,
   runBleJsonCommand,
   runDeviceAction,
-  runWithController,
 } from '../cmdUtils.js';
 import { parseTargetList } from '../parseUtils.js';
 import { registerPrograms } from './program.js';
@@ -21,7 +21,19 @@ export default function registerBle(program: Command, deps: CommandDeps): void {
   registerPrograms(ble, deps);
   addStandardOptions(
     ble.command('health').description('Show daemon connectivity, feature flags and fixture capabilities')
-  ).action(asyncCommand((options: CommandOptions) => runBleJsonCommand(deps, options, (b, cb) => b.getHealth(cb))));
+  ).action(
+    asyncCommand(async (options: CommandOptions) => {
+      const controller = await deps.createController(options.url, options.clientId, options.debug, 'ble');
+      try {
+        const bleController = requireBleController(controller);
+        const initial = bleController.getInitialHealth();
+        const result = initial ? { data: initial } : await commandCallbackResult((cb) => bleController.getHealth(cb));
+        console.log(JSON.stringify(result, null, 2));
+      } finally {
+        await controller.disconnect();
+      }
+    })
+  );
   addStandardOptions(
     ble
       .command('wait-ready')
@@ -34,9 +46,14 @@ export default function registerBle(program: Command, deps: CommandDeps): void {
         throw new Error('Timeout must be between 0 and 60 seconds');
       const controller = await deps.createController(options.url, options.clientId, options.debug, 'ble');
       try {
-        const result = (await commandCallbackResult((cb) =>
-          requireBleController(controller).waitReady(Math.round(seconds * 1000), cb)
-        )) as { data?: { connected?: boolean; connection?: { lastError?: string } } };
+        const bleController = requireBleController(controller);
+        const initial = bleController.getInitialHealth();
+        const waitMs = Math.round(seconds * 1000);
+        const result = (
+          initial && (initial.connected === true || waitMs === 0)
+            ? { data: initial }
+            : await commandCallbackResult((cb) => bleController.waitReady(waitMs, cb))
+        ) as { data?: { connected?: boolean; connection?: { lastError?: string } } };
         if (result.data?.connected !== true) {
           const reason = result.data?.connection?.lastError;
           throw new Error(`BLE daemon is not connected after waiting ${seconds}s${reason ? `: ${reason}` : ''}`);
@@ -131,12 +148,15 @@ export default function registerBle(program: Command, deps: CommandDeps): void {
       .option('--open', 'Open the dashboard in the default browser')
   ).action(
     asyncCommand(async (options: CommandOptions) => {
-      await runWithController(
-        deps,
-        options,
-        (controller) => commandCallbackResult((cb) => requireBleController(controller).getHealth(cb)),
-        'ble'
-      );
+      const controller = await deps.createController(options.url, options.clientId, options.debug, 'ble');
+      try {
+        const bleController = requireBleController(controller);
+        if (!bleController.getInitialHealth()) {
+          await commandCallbackResult((cb) => bleController.getHealth(cb));
+        }
+      } finally {
+        await controller.disconnect();
+      }
       const configured = deps.loadConfig?.();
       const baseUrl = String(options.url || configured?.bleUrl || 'http://localhost:2708').replace(/\/+$/, '');
       const url = `${baseUrl}/dashboard`;
@@ -255,19 +275,16 @@ export default function registerBle(program: Command, deps: CommandDeps): void {
           );
         },
         async (controller) => {
-          for (const device of controller
+          const ble = requireBleController(controller);
+          const devices = controller
             .getDevices()
-            .filter((item) => item.device_type === 'ble-light' && item.disconnected !== true))
-            console.log(
-              device.node_id,
-              JSON.stringify(
-                await commandCallbackResult((cb) =>
-                  requireBleController(controller).getProductInfo(device.node_id as string, cb)
-                ),
-                null,
-                2
-              )
-            );
+            .filter((item) => item.device_type === 'ble-light' && item.disconnected !== true);
+          const infos = await mapWithConcurrency(devices, 6, (device) =>
+            commandCallbackResult((cb) => ble.getProductInfo(device.node_id as string, cb))
+          );
+          for (let i = 0; i < devices.length; i++) {
+            console.log(devices[i].node_id, JSON.stringify(infos[i], null, 2));
+          }
         }
       );
     })

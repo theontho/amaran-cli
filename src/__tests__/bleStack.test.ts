@@ -1,10 +1,12 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, utimesSync } from 'node:fs';
+import http, { type IncomingMessage } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Command } from 'commander';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { BleUnavailableError } from '../ble/availability.js';
+import { BleUnavailableError, type ConnectionStatus } from '../ble/availability.js';
 import { kelvinToHSI } from '../ble/colors.js';
 import { capabilities, type MeshLink, VerifiedController, validateAction } from '../ble/controller.js';
 import { cmac, MeshCrypto } from '../ble/crypto.js';
@@ -12,7 +14,7 @@ import { DashboardStore } from '../ble/dashboard.js';
 import { EFFECTS, effectPacket } from '../ble/effects.js';
 import { LocalLibrary } from '../ble/library.js';
 import { packet } from '../ble/packets.js';
-import { createBleServer } from '../ble/server.js';
+import { bodyOf, createBleServer } from '../ble/server.js';
 import { decodeProductInfo } from '../ble/settings.js';
 import { atomicJson, type MeshConfig, MeshConfigSchema, SequenceStore } from '../ble/storage.js';
 import {
@@ -915,7 +917,8 @@ describe('verified command execution', () => {
       fan.mode = 4;
     });
     let reads = 0;
-    link.readFan.mockImplementation(async () => ({ ...fan, highTemperature: ++reads >= 8 }));
+    // 1 pre-read + 5 verification reads = 6; the 7th read is the recovery probe before Smart recovery.
+    link.readFan.mockImplementation(async () => ({ ...fan, highTemperature: ++reads >= 7 }));
     await expect(fastController(config, link).fan('desk', 'medium')).rejects.toThrow('Thermal protection');
     expect(link.send).toHaveBeenCalledOnce();
   });
@@ -1829,6 +1832,1831 @@ describe('verified command execution', () => {
       expect(circadianTick).toHaveBeenCalledOnce();
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('short-circuits steady-state automaticCct writes while preserving thermal and cooling safety', async () => {
+    const link = fakeLink();
+    const desk = link.states.get(6);
+    const back = link.states.get(10);
+    if (!desk || !back) throw new Error('Missing fixtures');
+    desk.sleep = false;
+    desk.mode = 'cct';
+    desk.cct = 5600;
+    desk.intensity = 500;
+    back.sleep = false;
+    back.mode = 'hsi';
+    back.hue = 31;
+    back.sat = 58;
+    back.intensity = 50;
+
+    const delays: number[] = [];
+    const controller = new VerifiedController(config, link, undefined, {
+      delayMs: (ms) => {
+        delays.push(ms);
+        return Promise.resolve();
+      },
+    });
+
+    // Exact CCT steady-state match: 0 sends, 0 settle sleeps, 1 readState, 1 readFan
+    const cctResult = await controller.automaticCct('desk', { kelvin: 5600, brightness: 50 });
+    expect(cctResult).toMatchObject({
+      skipped: false,
+      strategy: 'cct',
+      state: { sleep: false, mode: 'cct', cct: 5600, intensity: 500 },
+    });
+    expect(link.send).not.toHaveBeenCalled();
+    expect(link.readState).toHaveBeenCalledTimes(1);
+    expect(link.readFan).toHaveBeenCalledTimes(1);
+    expect(delays).toEqual([]);
+
+    // Exact HSI steady-state match (2000K on 150c => hue 31, sat 58): 0 sends, 0 settle sleeps
+    link.readState.mockClear();
+    link.readFan.mockClear();
+    const hsiResult = await controller.automaticCct('back', { kelvin: 2000, brightness: 5 });
+    expect(hsiResult).toMatchObject({
+      skipped: false,
+      strategy: 'hsi',
+      state: { sleep: false, mode: 'hsi', hue: 31, sat: 58, intensity: 50 },
+    });
+    expect(link.send).not.toHaveBeenCalled();
+    expect(link.readState).toHaveBeenCalledTimes(1);
+    expect(link.readFan).toHaveBeenCalledTimes(1);
+    expect(delays).toEqual([]);
+
+    // Fan safety is still enforced on steady-state matches (thermal-protection and stopped-cooling).
+    const deskFan = link.fans.get(6);
+    if (!deskFan) throw new Error('Missing desk fan');
+    deskFan.highTemperature = true;
+    await expect(controller.automaticCct('desk', { kelvin: 5600, brightness: 50 })).resolves.toMatchObject({
+      skipped: true,
+      reason: 'thermal-protection',
+    });
+    deskFan.highTemperature = false;
+    deskFan.mode = FAN_MODES.off;
+    await expect(controller.automaticCct('desk', { kelvin: 5600, brightness: 50 })).resolves.toMatchObject({
+      skipped: true,
+      reason: 'stopped-cooling',
+    });
+    expect(link.send).not.toHaveBeenCalled();
+  });
+
+  it('batches multi-light restoreNow into one settle sleep per phase and retries mismatched readbacks', async () => {
+    const fourConfig: MeshConfig = {
+      ...config,
+      lights: [
+        { key: 'l1', name: 'Light 1', address: 6, mac: '', model: '200x-s' },
+        { key: 'l2', name: 'Light 2', address: 10, mac: '', model: '150c' },
+        { key: 'l3', name: 'Light 3', address: 14, mac: '', model: '200x-s' },
+        { key: 'l4', name: 'Light 4', address: 18, mac: '', model: '150c' },
+      ],
+    };
+    const states = new Map(fourConfig.lights.map((light) => [light.address, { ...initial, sleep: false }]));
+    const delays: number[] = [];
+    let dropOnceOnL2 = true;
+    const link: MeshLink = {
+      ready: true,
+      connect: vi.fn(async () => undefined),
+      disconnect: vi.fn(async () => undefined),
+      readState: vi.fn(async (address: number) => {
+        const s = states.get(address);
+        if (!s) throw new Error('Missing');
+        return { ...s, observedAt: new Date().toISOString() };
+      }),
+      send: vi.fn(async (address: number, payload: Buffer) => {
+        if (address === 10 && payload[9] === 0x82 && dropOnceOnL2) {
+          dropOnceOnL2 = false;
+          return; // Simulate dropped packet on first burst write
+        }
+        const s = states.get(address);
+        if (!s) throw new Error('Missing');
+        const bits = payload.readBigUInt64LE() | (BigInt(payload[8]) << 64n);
+        const intensity = Number((bits >> 62n) & 1023n);
+        if (payload[9] === 0x8c) s.sleep = !payload[8];
+        else if (payload[9] === 0x8f) s.intensity = intensity;
+        else if (payload[9] === 0x82 || payload[9] === 0x81 || payload[9] === 0x87) {
+          const reply = Buffer.from(payload);
+          reply[9] &= 127;
+          reply[1] |= 1;
+          reply[0] = reply.subarray(1).reduce((sum, byte) => sum + byte, 0) & 255;
+          const decoded = decodeState(reply);
+          if (decoded) states.set(address, decoded);
+        }
+      }),
+    };
+    const controller = new VerifiedController(fourConfig, link, undefined, {
+      delayMs: (ms) => {
+        delays.push(ms);
+        return Promise.resolve();
+      },
+    });
+
+    // Awake 4-light restore with 1 dropped packet: 1 burst settle sleep + 1 single-light retry sleep = 2 (not 4+)
+    const awakeScene: Record<string, FixtureState> = Object.fromEntries(
+      fourConfig.lights.map((l) => [
+        l.key,
+        { sleep: false, mode: 'cct' as const, cct: 4500, intensity: 600, gm: 0, observedAt: new Date().toISOString() },
+      ])
+    );
+    const awakeRestored = await controller.restore(awakeScene);
+    expect(Object.keys(awakeRestored)).toEqual(['l1', 'l2', 'l3', 'l4']);
+    for (const light of fourConfig.lights) {
+      expect(awakeRestored[light.key]).toMatchObject({ sleep: false, cct: 4500, intensity: 600 });
+    }
+    expect(delays).toEqual([200, 200]);
+
+    // Sleeping 4-light restore with intensity > 0: 3 batched phase sleeps (not 12!) and zero bright flashes
+    delays.length = 0;
+    (link.send as ReturnType<typeof vi.fn>).mockClear();
+    const sleepingScene: Record<string, FixtureState> = Object.fromEntries(
+      fourConfig.lights.map((l) => [
+        l.key,
+        { sleep: true, mode: 'cct' as const, cct: 3200, intensity: 250, gm: 0, observedAt: new Date().toISOString() },
+      ])
+    );
+    const sleepRestored = await controller.restore(sleepingScene);
+    for (const light of fourConfig.lights) {
+      expect(sleepRestored[light.key]).toMatchObject({ sleep: true, cct: 3200, intensity: 250 });
+    }
+    expect(delays).toEqual([200, 200, 200]);
+    const cctWrites = (link.send as ReturnType<typeof vi.fn>).mock.calls.filter(([, p]) => (p as Buffer)[9] === 0x82);
+    for (const [, p] of cctWrites) {
+      const buf = p as Buffer;
+      expect(Number(((buf.readBigUInt64LE() | (BigInt(buf[8]) << 64n)) >> 62n) & 1023n)).toBe(0);
+    }
+  });
+
+  it('isolates silent lights in TS dashboardSnapshot, skips cooling lights, and recovers when online', async () => {
+    const link = fakeLink();
+    let deskSilent = true;
+    const origReadState = link.readState.getMockImplementation();
+    link.readState.mockImplementation(async (address: number) => {
+      if (address === 6 && deskSilent) throw new Error('BLE access response timed out');
+      if (!origReadState) throw new Error('Missing mock');
+      return origReadState(address);
+    });
+    const controller = fastController(config, link);
+    const server = createBleServer(controller);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Missing server address');
+    const base = `http://127.0.0.1:${address.port}`;
+    try {
+      // Poll 1: desk fails, back still succeeds and dashboard stays 200 OK.
+      const poll1 = await fetch(`${base}/dashboard/status`);
+      expect(poll1.status).toBe(200);
+      const body1 = (await poll1.json()) as {
+        ok: boolean;
+        verified: boolean;
+        result: { connected: boolean; lighting: Record<string, FixtureState>; fans: Record<string, FanState> };
+      };
+      expect(body1).toMatchObject({ ok: true, verified: true, result: { connected: true } });
+      expect(body1.result.lighting.desk).toBeUndefined();
+      expect(body1.result.lighting.back).toBeDefined();
+      expect(body1.result.fans.back).toBeDefined();
+      expect(controller.isCooling('desk')).toBe(true);
+      expect(controller.orderKeys(['desk', 'back'])).toEqual(['back', 'desk']);
+
+      // Poll 2 (within cooldown): desk is skipped completely without any BLE probe!
+      link.readState.mockClear();
+      const poll2 = await fetch(`${base}/dashboard/status`);
+      expect(poll2.status).toBe(200);
+      expect(link.readState.mock.calls.map(([addr]) => addr)).toEqual([10]);
+
+      // Advance past cooldown and bring desk back online -> Poll 3 recovers desk cleanly.
+      deskSilent = false;
+      const now = performance.now();
+      vi.spyOn(performance, 'now').mockReturnValue(now + 130_000);
+      expect(controller.isCooling('desk')).toBe(false);
+      expect(controller.wasSilent('desk')).toBe(true);
+      const poll3 = await fetch(`${base}/dashboard/status`);
+      expect(poll3.status).toBe(200);
+      const body3 = (await poll3.json()) as { result: { lighting: Record<string, FixtureState> } };
+      expect(body3.result.lighting.desk).toBeDefined();
+      expect(body3.result.lighting.back).toBeDefined();
+      expect(controller.wasSilent('desk')).toBe(false);
+    } finally {
+      await controller.stop();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});
+
+describe('LocalLibrary runtime dirty-checking and batched persistence', () => {
+  it('skips disk rewrites for no-op saveSteady, setOverride, and setAutomaticOff', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'amaran-lib-dirty-'));
+    dirs.push(dir);
+    const lib = new LocalLibrary(dir);
+    const file = path.join(dir, 'library.json');
+    const sentinel = new Date('2000-01-01T00:00:00.000Z');
+    const resetMtime = () => utimesSync(file, sentinel, sentinel);
+
+    lib.saveSteady('desk', {
+      sleep: false,
+      intensity: 500,
+      mode: 'cct',
+      cct: 4200,
+      gm: 0,
+      observedAt: '2026-01-01T12:00:00.000Z',
+    });
+    lib.setOverride('desk', 123456);
+    lib.setAutomaticOff('back', true);
+    resetMtime();
+
+    // Differing only in observedAt must not rewrite library.json.
+    lib.saveSteady('desk', {
+      sleep: false,
+      intensity: 500,
+      mode: 'cct',
+      cct: 4200,
+      gm: 0,
+      observedAt: '2026-01-01T12:05:00.000Z',
+    });
+    expect(statSync(file).mtimeMs).toBe(sentinel.getTime());
+    expect(JSON.parse(readFileSync(file, 'utf8')).steady.desk.observedAt).toBe('2026-01-01T12:00:00.000Z');
+
+    // No-op override and automaticOff mutations must not rewrite library.json.
+    lib.setOverride('desk', 123456);
+    lib.setAutomaticOff('back', true);
+    lib.setAutomaticOff('desk', false);
+    expect(statSync(file).mtimeMs).toBe(sentinel.getTime());
+
+    // Actual lighting change persists to disk and survives reload.
+    lib.saveSteady('desk', {
+      sleep: false,
+      intensity: 600,
+      mode: 'cct',
+      cct: 4200,
+      gm: 0,
+      observedAt: '2026-01-01T12:06:00.000Z',
+    });
+    expect(statSync(file).mtimeMs).toBeGreaterThan(sentinel.getTime());
+    const reloaded = new LocalLibrary(dir);
+    expect(reloaded.getSteady('desk')?.intensity).toBe(600);
+    expect(reloaded.getOverride('desk')).toBe(123456);
+    expect(reloaded.getAutomaticOff('back')).toBe(true);
+  });
+
+  it('batches disk commits across hold, batch, transition, and preserves steady states on mid-transition abort', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'amaran-lib-batch-'));
+    dirs.push(dir);
+    const lib = new LocalLibrary(dir);
+    const link = fakeLink();
+    for (const light of config.lights) {
+      const state = link.states.get(light.address);
+      if (state) state.sleep = false;
+    }
+    const ctrl = fastController(config, link, lib);
+    const updateSpy = vi.spyOn(lib, 'updateRuntime');
+
+    await ctrl.override(['desk', 'back'], 30);
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+
+    updateSpy.mockClear();
+    await ctrl.batch(['desk', 'back'], 'cct', { kelvin: 4000, brightness: 50 });
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+
+    updateSpy.mockClear();
+    await ctrl.transition(['desk', 'back'], 'cct', { kelvin: 5000, brightness: 60 }, 5);
+    // 1 commit before frame loop (steadyStarts + hold) + restoreNow hold + restoreNow steadyBatch (at most 3, never 10*2+!).
+    expect(updateSpy.mock.calls.length).toBeLessThanOrEqual(3);
+
+    const reloaded = new LocalLibrary(dir);
+    expect(reloaded.getOverride('desk')).toBeGreaterThan(0);
+    expect(reloaded.getOverride('back')).toBeGreaterThan(0);
+    expect(reloaded.getSteady('desk')?.cct).toBeDefined();
+    expect(reloaded.getSteady('back')?.cct).toBeDefined();
+
+    // Mid-transition abort still leaves pre-transition steady state persisted on disk.
+    const abortDir = mkdtempSync(path.join(tmpdir(), 'amaran-lib-abort-'));
+    dirs.push(abortDir);
+    const abortLib = new LocalLibrary(abortDir);
+    const abortLink = fakeLink();
+    for (const light of config.lights) {
+      const state = abortLink.states.get(light.address);
+      if (state) {
+        state.sleep = false;
+        state.cct = 3200;
+      }
+    }
+    const abort = new AbortController();
+    let sends = 0;
+    const origSend = abortLink.send;
+    abortLink.send = vi.fn(async (address: number, payload: Buffer) => {
+      sends++;
+      if (sends === 3) abort.abort(new Error('mid-transition drop'));
+      return origSend(address, payload);
+    });
+    const abortCtrl = fastController(config, abortLink, abortLib);
+    await expect(
+      abortCtrl.transition(['desk', 'back'], 'cct', { kelvin: 5600, brightness: 80 }, 5, abort.signal)
+    ).rejects.toThrow('Transition interrupted');
+    const reloadedAbort = new LocalLibrary(abortDir);
+    expect(reloadedAbort.getSteady('desk')?.cct).toBe(3200);
+    expect(reloadedAbort.getSteady('back')?.cct).toBe(3200);
+  });
+
+  it('quantizes automatic hold persistence while keeping explicit override exact-ms precision', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'amaran-hold-quant-'));
+    dirs.push(dir);
+    const lib = new LocalLibrary(dir);
+    const file = path.join(dir, 'library.json');
+    const link = fakeLink();
+    for (const light of config.lights) {
+      const state = link.states.get(light.address);
+      if (state) {
+        state.sleep = false;
+        state.intensity = 500;
+      }
+    }
+    const ctrl = fastController(config, link, lib);
+    const sentinel = new Date('2000-01-01T00:00:00.000Z');
+    const resetMtime = () => utimesSync(file, sentinel, sentinel);
+
+    let now = 1_700_000_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+
+    // First manual command writes override (t0 + 30m) + steady state once.
+    await ctrl.execute('desk', 'brightness', { value: 50 });
+    const firstExpiry = lib.getOverride('desk');
+    expect(firstExpiry).toBe(now + 30 * 60_000);
+    resetMtime();
+
+    // Rapid repeated commands within the 60s quantize window must NOT rewrite library.json.
+    for (let i = 0; i < 20; i++) {
+      now += 500;
+      await ctrl.execute('desk', 'brightness', { value: 50 });
+    }
+    expect(statSync(file).mtimeMs).toBe(sentinel.getTime());
+    expect(lib.getOverride('desk')).toBe(firstExpiry);
+
+    // Once >= 60s elapses, automatic hold advances and persists.
+    now += 55_000;
+    await ctrl.execute('desk', 'brightness', { value: 50 });
+    expect(statSync(file).mtimeMs).toBeGreaterThan(sentinel.getTime());
+    const advancedExpiry = lib.getOverride('desk');
+    expect(advancedExpiry).toBe(now + 30 * 60_000);
+
+    // Never shortens an existing longer explicit override.
+    await ctrl.override(['desk'], 120);
+    const longExpiry = lib.getOverride('desk');
+    expect(longExpiry).toBe(now + 120 * 60_000);
+    resetMtime();
+    now += 120_000;
+    await ctrl.execute('desk', 'brightness', { value: 50 });
+    expect(lib.getOverride('desk')).toBe(longExpiry);
+    expect(statSync(file).mtimeMs).toBe(sentinel.getTime());
+
+    // Explicit override(replace=true) always persists exact ms precision immediately, even +500ms later.
+    now += 500;
+    await ctrl.override(['desk'], 10);
+    expect(lib.getOverride('desk')).toBe(now + 10 * 60_000);
+    expect(statSync(file).mtimeMs).toBeGreaterThan(sentinel.getTime());
+
+    // Short hold uses durationMs / 4 quantize threshold and refreshes immediately once expired.
+    ctrl.setManualOverrideMinutes(0.2); // 12_000ms -> quantizeGap = 3_000ms
+    await ctrl.override(['desk'], 0);
+    await ctrl.execute('desk', 'brightness', { value: 50 });
+    const shortExpiry = lib.getOverride('desk');
+    expect(shortExpiry).toBe(now + 12_000);
+    resetMtime();
+    now += 2_000;
+    await ctrl.execute('desk', 'brightness', { value: 50 });
+    expect(lib.getOverride('desk')).toBe(shortExpiry);
+    expect(statSync(file).mtimeMs).toBe(sentinel.getTime());
+    // Expire the short hold -> next command persists immediately.
+    now += 15_000;
+    await ctrl.execute('desk', 'brightness', { value: 50 });
+    expect(lib.getOverride('desk')).toBe(now + 12_000);
+    expect(statSync(file).mtimeMs).toBeGreaterThan(sentinel.getTime());
+  });
+
+  it('skips steady persistence on 2Hz media program frames and restores snapshot cleanly on mid-run stop', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'amaran-prog-zerofsync-'));
+    dirs.push(dir);
+    const lib = new LocalLibrary(dir);
+    const file = path.join(dir, 'library.json');
+    const link = fakeLink();
+    for (const light of config.lights) {
+      const state = link.states.get(light.address);
+      if (state) {
+        state.sleep = false;
+        state.cct = 4300;
+        state.intensity = 400;
+      }
+    }
+    const ctrl = fastController(config, link, lib);
+    // Pre-seed steady state on disk.
+    await ctrl.batch(['desk', 'back'], 'cct', { kelvin: 4300, brightness: 40 });
+    const steadyBefore = lib.getSteady('desk');
+
+    const { Programs } = await import('../ble/programs.js');
+    const programs = new Programs(ctrl, () => ['desk', 'back'], { timeScale: 0.01 });
+    const job = await programs.start({
+      kind: 'audio',
+      targets: 'all',
+      duration: 600,
+      source: { kind: 'samples', media: 'audio' },
+    });
+    const waitUntil = async (pred: () => boolean) => {
+      const end = Date.now() + 4000;
+      while (!pred()) {
+        if (Date.now() > end) throw new Error('Timed out');
+        await new Promise((r) => setTimeout(r, 2));
+      }
+    };
+    await waitUntil(() => programs.get(job.id).state === 'running');
+
+    const sentinel = new Date('2000-01-01T00:00:00.000Z');
+    utimesSync(file, sentinel, sentinel);
+
+    for (let i = 0; i < 6; i++) {
+      programs.sample(job.id, { rms: ((i % 5) + 1) / 5 });
+      await waitUntil(() => programs.get(job.id).frames >= i + 1);
+    }
+
+    // Zero library.json writes during media frames, and prior steady state was not overwritten.
+    expect(statSync(file).mtimeMs).toBe(sentinel.getTime());
+    expect(lib.getSteady('desk')?.intensity).toBe(steadyBefore?.intensity);
+
+    // Mid-run stop restores the pre-program snapshot cleanly.
+    const stopped = await programs.stop(job.id);
+    expect(stopped.state).toBe('cancelled');
+    expect(link.states.get(6)?.cct).toBe(4300);
+    expect(link.states.get(6)?.intensity).toBe(400);
+    expect(link.states.get(10)?.cct).toBe(4300);
+    expect(link.states.get(10)?.intensity).toBe(400);
+    await programs.close();
+  });
+
+  it('skips disk rewrites in LocalLibrary.setNativeGroup when native configuration is unchanged', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'amaran-lib-native-noop-'));
+    dirs.push(dir);
+    const lib = new LocalLibrary(dir);
+    const file = path.join(dir, 'library.json');
+    const group = lib.createGroup('Studio');
+    lib.updateGroup(group.id, 'desk', false);
+    lib.setNativeGroup(group.id, { address: 0xc100, status: 'pending', managed: ['desk'] });
+
+    const sentinel = new Date('2000-01-01T00:00:00.000Z');
+    utimesSync(file, sentinel, sentinel);
+    lib.setNativeGroup(group.id, { address: 0xc100, status: 'pending', managed: ['desk'] });
+    expect(statSync(file).mtimeMs).toBe(sentinel.getTime());
+
+    lib.setNativeGroup(group.id, { address: 0xc100, status: 'ready', managed: ['desk'] });
+    expect(statSync(file).mtimeMs).toBeGreaterThan(sentinel.getTime());
+  });
+});
+
+describe('PR 12 batched auto-cct, scene fan batching, and pipelined productInfoBatch', () => {
+  it('serves POST /auto-cct with single disk commit, safety skips, and partial offline isolation', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'amaran-autocct-batch-'));
+    dirs.push(dir);
+    const fourConfig: MeshConfig = {
+      ...config,
+      lights: [
+        { key: 'l1', name: 'Light 1', mac: '', address: 6, model: '200x-s' },
+        { key: 'l2', name: 'Light 2', mac: '', address: 10, model: '150c' },
+        { key: 'l3', name: 'Light 3', mac: '', address: 14, model: '200x-s' },
+        { key: 'l4', name: 'Light 4', mac: '', address: 18, model: '150c' },
+        { key: 'l5', name: 'Light 5', mac: '', address: 22, model: '200x-s' },
+      ],
+    };
+    const states = new Map<number, FixtureState>(
+      fourConfig.lights.map((light) => [
+        light.address,
+        {
+          sleep: false,
+          intensity: 400,
+          mode: 'cct',
+          cct: 3200,
+          gm: light.model === '150c' ? 0 : undefined,
+          observedAt: new Date().toISOString(),
+        },
+      ])
+    );
+    const fans = new Map<number, FanState>(
+      fourConfig.lights.map((light) => [
+        light.address,
+        {
+          mode: light.key === 'l3' ? FAN_MODES.off : FAN_MODES.smart,
+          speed: light.key === 'l3' ? 0 : 1200,
+          temperature: light.key === 'l4' ? 90 : 38,
+          highTemperature: light.key === 'l4',
+          supported: {
+            silent: true,
+            low: true,
+            medium: true,
+            high: true,
+            off: true,
+            max: true,
+            smart: true,
+            manual: true,
+          },
+        },
+      ])
+    );
+    const link: MeshLink = {
+      ready: true,
+      connect: vi.fn(async () => undefined),
+      disconnect: vi.fn(async () => undefined),
+      readState: vi.fn(async (address: number) => {
+        if (address === 22) throw new Error('BLE access response timed out');
+        const s = states.get(address);
+        if (!s) throw new Error('Missing');
+        return { ...s, observedAt: new Date().toISOString() };
+      }),
+      readFan: vi.fn(async (address: number) => {
+        const f = fans.get(address);
+        if (!f) throw new Error('Missing');
+        return structuredClone(f);
+      }),
+      send: vi.fn(async (address: number, payload: Buffer) => {
+        const s = states.get(address);
+        if (!s) return;
+        if (payload[9] === 0x82 || payload[9] === 0x81) {
+          const reply = Buffer.from(payload);
+          reply[9] &= 127;
+          reply[1] |= 1;
+          reply[0] = reply.subarray(1).reduce((sum, byte) => sum + byte, 0) & 255;
+          const decoded = decodeState(reply);
+          if (decoded) states.set(address, decoded);
+        }
+      }),
+    };
+    const lib = new LocalLibrary(dir);
+    const updateSpy = vi.spyOn(lib, 'updateRuntime');
+    const ctrl = fastController(fourConfig, link, lib);
+    const server = createBleServer(ctrl, lib);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') throw new Error('Missing server address');
+    const base = `http://127.0.0.1:${addr.port}`;
+    try {
+      const health = (await (await fetch(`${base}/health`)).json()) as {
+        features: Record<string, boolean>;
+      };
+      expect(health.features.automaticCctBatch).toBe(true);
+
+      const resp = await fetch(`${base}/auto-cct`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          targets: [
+            { key: 'l1', kelvin: 5000, brightness: 60 },
+            { key: 'l2', kelvin: 2000, brightness: 20 },
+            { key: 'l3', kelvin: 5000, brightness: 60 },
+            { key: 'l4', kelvin: 5000, brightness: 60 },
+            { key: 'l5', kelvin: 5000, brightness: 60 },
+          ],
+        }),
+      });
+      expect(resp.status).toBe(200);
+      const body = (await resp.json()) as {
+        ok: boolean;
+        verified: boolean;
+        result: { results: Record<string, Record<string, unknown>> };
+      };
+      expect(body.ok).toBe(true);
+      expect(body.verified).toBe(true);
+      expect(Object.keys(body.result.results)).toEqual(['l1', 'l2', 'l3', 'l4', 'l5']);
+      expect(body.result.results.l1).toMatchObject({ skipped: false, strategy: 'cct', state: { cct: 5000 } });
+      expect(body.result.results.l2).toMatchObject({ skipped: false, strategy: 'hsi' });
+      expect(body.result.results.l3).toEqual({ skipped: true, reason: 'stopped-cooling' });
+      expect(body.result.results.l4).toEqual({ skipped: true, reason: 'thermal-protection' });
+      expect(body.result.results.l5).toMatchObject({ error: expect.stringContaining('timed out') });
+      expect(updateSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      await ctrl.stop();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('batches scene fan restore, skips non-effect pre-reads, and enforces thermal protection + Smart recovery', async () => {
+    const fourConfig: MeshConfig = {
+      ...config,
+      lights: [
+        { key: 'l1', name: 'Light 1', mac: '', address: 6, model: '200x-s' },
+        { key: 'l2', name: 'Light 2', mac: '', address: 10, model: '150c' },
+        { key: 'l3', name: 'Light 3', mac: '', address: 14, model: '200x-s' },
+        { key: 'l4', name: 'Light 4', mac: '', address: 18, model: '150c' },
+      ],
+    };
+    const states = new Map<number, FixtureState>(
+      fourConfig.lights.map((light) => [
+        light.address,
+        {
+          sleep: false,
+          intensity: 400,
+          mode: 'cct',
+          cct: 3200,
+          gm: light.model === '150c' ? 0 : undefined,
+          observedAt: new Date().toISOString(),
+        },
+      ])
+    );
+    const fans = new Map<number, FanState>(
+      fourConfig.lights.map((light) => [
+        light.address,
+        {
+          mode: FAN_MODES.smart,
+          speed: 1200,
+          temperature: 38,
+          highTemperature: false,
+          supported: {
+            silent: true,
+            low: true,
+            medium: true,
+            high: true,
+            off: true,
+            max: true,
+            smart: true,
+            manual: true,
+          },
+        },
+      ])
+    );
+    const delays: number[] = [];
+    let rejectFanAddress: number | undefined;
+    const link: MeshLink = {
+      ready: true,
+      connect: vi.fn(async () => undefined),
+      disconnect: vi.fn(async () => undefined),
+      readState: vi.fn(async (address: number) => {
+        const s = states.get(address);
+        if (!s) throw new Error('Missing');
+        return { ...s, observedAt: new Date().toISOString() };
+      }),
+      readFan: vi.fn(async (address: number) => {
+        const f = fans.get(address);
+        if (!f) throw new Error('Missing');
+        return structuredClone(f);
+      }),
+      send: vi.fn(async (address: number, payload: Buffer) => {
+        const s = states.get(address);
+        if (!s) return;
+        if (payload[9] === 0x89) {
+          const f = fans.get(address);
+          if (f && address !== rejectFanAddress && !f.highTemperature) {
+            f.mode = payload[8];
+            f.speed = payload[8] === FAN_MODES.off ? 0 : 1200;
+          }
+          return;
+        }
+        if (payload[9] === 0x8c) s.sleep = !payload[8];
+        else if (payload[9] === 0x82) {
+          const reply = Buffer.from(payload);
+          reply[9] &= 127;
+          reply[1] |= 1;
+          reply[0] = reply.subarray(1).reduce((sum, byte) => sum + byte, 0) & 255;
+          const decoded = decodeState(reply);
+          if (decoded) states.set(address, decoded);
+        }
+      }),
+    };
+    const lib = new LocalLibrary();
+    const ctrl = new VerifiedController(fourConfig, link, lib, {
+      delayMs: (ms) => {
+        delays.push(ms);
+        return Promise.resolve();
+      },
+    });
+
+    // smart -> silent: 1 shared 300ms fan settle + 1 shared 200ms lighting settle, 0 pre-read readState calls!
+    const scene = Object.fromEntries(
+      fourConfig.lights.map((light) => [
+        light.key,
+        {
+          sleep: false,
+          intensity: 600,
+          mode: 'cct' as const,
+          cct: 4500,
+          gm: light.model === '150c' ? 0 : undefined,
+          observedAt: new Date().toISOString(),
+          fan: { mode: 'silent' as const },
+        },
+      ])
+    );
+    await ctrl.restore(scene);
+    expect(delays).toEqual([300, 200]);
+    expect(vi.mocked(link.readState)).toHaveBeenCalledTimes(4); // verify only, zero pre-reads!
+    expect(lib.getSteady('l1')?.cct).toBe(4500);
+
+    // silent -> silent (no-op fan): 0 fan writes and 0 300ms sleeps!
+    delays.length = 0;
+    vi.mocked(link.send).mockClear();
+    await ctrl.restore(scene);
+    expect(delays).toEqual([200]);
+    expect(vi.mocked(link.send).mock.calls.filter(([, p]) => (p as Buffer)[9] === 0x89)).toHaveLength(0);
+
+    // Thermal protection refuses batched fan restore without attempting Smart recovery.
+    const hotFan = fans.get(10);
+    if (hotFan) hotFan.highTemperature = true;
+    await expect(ctrl.restore(scene)).rejects.toThrow('Thermal protection');
+    if (hotFan) hotFan.highTemperature = false;
+
+    // Unverified fan change triggers Smart automatic cooling recovery.
+    rejectFanAddress = 14;
+    const highScene = Object.fromEntries(
+      fourConfig.lights.map((light) => [light.key, { ...scene[light.key], fan: { mode: 'high' as const } }])
+    );
+    const l3Fan = fans.get(14);
+    if (l3Fan) l3Fan.mode = FAN_MODES.smart;
+    await expect(ctrl.restore(highScene)).rejects.toThrow('Smart automatic cooling is confirmed');
+  });
+
+  it('serves GET /lights/group:.../info and GET /lights/all/info via productInfoBatch', async () => {
+    const link = fakeLink();
+    Object.assign(link, {
+      readProductInfo: vi.fn(async () => ({
+        driverSoftware: 0,
+        driverHardware: 12,
+        controllerSoftware: 11,
+        controllerHardware: 13,
+        cctMin: 2700,
+        cctMax: 6500,
+        protocolVersion: 39,
+        effects: { manual: true, music: true, picker: true, program: true, touchbar: true },
+      })),
+    });
+    const ctrl = fastController(config, link);
+    const lib = new LocalLibrary();
+    const group = lib.createGroup('Studio');
+    lib.updateGroup(group.id, 'desk', false);
+    lib.updateGroup(group.id, 'back', false);
+    const server = createBleServer(ctrl, lib);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') throw new Error('Missing server address');
+    const base = `http://127.0.0.1:${addr.port}`;
+    try {
+      const groupResp = (await (await fetch(`${base}/lights/${encodeURIComponent(group.id)}/info`)).json()) as {
+        ok: boolean;
+        verified: boolean;
+        result: Record<string, unknown>;
+      };
+      expect(groupResp.ok).toBe(true);
+      expect(groupResp.verified).toBe(true);
+      expect(Object.keys(groupResp.result)).toEqual(['desk', 'back']);
+
+      const allResp = (await (await fetch(`${base}/lights/all/info`)).json()) as {
+        ok: boolean;
+        verified: boolean;
+        result: Record<string, unknown>;
+      };
+      expect(allResp.ok).toBe(true);
+      expect(allResp.verified).toBe(true);
+      expect(Object.keys(allResp.result)).toEqual(['desk', 'back']);
+    } finally {
+      await ctrl.stop();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('rejects stopped-cooling restore when LEDs are emitting (off and manual 0 RPM) without sending fan packets', async () => {
+    const link = fakeLink();
+    for (const light of config.lights) {
+      const fan = link.fans.get(light.address);
+      if (fan) {
+        fan.supported.off = true;
+        fan.supported.manual = true;
+      }
+      const state = link.states.get(light.address);
+      if (state) {
+        state.sleep = false;
+        state.intensity = 800;
+      }
+    }
+    const ctrl = fastController(config, link);
+
+    await expect(
+      ctrl.restore({
+        desk: {
+          sleep: false,
+          intensity: 800,
+          mode: 'cct',
+          cct: 4500,
+          observedAt: new Date().toISOString(),
+          fan: { mode: 'off' },
+        },
+      })
+    ).rejects.toThrow('stopped cooling');
+    expect(link.send.mock.calls.filter(([, p]) => p[9] === 0x89)).toHaveLength(0);
+
+    await expect(
+      ctrl.restore({
+        desk: {
+          sleep: false,
+          intensity: 800,
+          mode: 'cct',
+          cct: 4500,
+          observedAt: new Date().toISOString(),
+          fan: { mode: 'manual', rpm: 0 },
+        },
+      })
+    ).rejects.toThrow('stopped cooling');
+    expect(link.send.mock.calls.filter(([, p]) => p[9] === 0x89)).toHaveLength(0);
+
+    // Sleeping scene with stopped cooling succeeds with zero extra readState calls beyond lighting verification.
+    link.readState.mockClear();
+    link.send.mockClear();
+    await ctrl.restore({
+      desk: {
+        sleep: true,
+        intensity: 800,
+        mode: 'cct',
+        cct: 4500,
+        observedAt: new Date().toISOString(),
+        fan: { mode: 'off' },
+      },
+    });
+    expect(link.fans.get(6)?.mode).toBe(FAN_MODES.off);
+    // 3 lighting verify reads (phase1 cct@0, power off, sleep brightness=800), zero extra stopped-fan lighting reads.
+    expect(link.readState).toHaveBeenCalledTimes(3);
+  });
+
+  it('recovers sibling fixtures to Smart on multi-light verification failure, thermal error, and mid-settle abort', async () => {
+    const makePairLink = () => {
+      const link = fakeLink();
+      for (const light of config.lights) {
+        const state = link.states.get(light.address);
+        if (state) state.sleep = false;
+        const fan = link.fans.get(light.address);
+        if (fan) {
+          fan.supported.high = true;
+          fan.supported.silent = true;
+          fan.supported.medium = true;
+          fan.supported.smart = true;
+        }
+      }
+      return link;
+    };
+    const sceneWithFan = (mode: 'high' | 'silent') =>
+      Object.fromEntries(
+        config.lights.map((light) => [
+          light.key,
+          {
+            sleep: false,
+            intensity: 500,
+            mode: 'cct' as const,
+            cct: 4500,
+            gm: light.model === '150c' ? 0 : undefined,
+            observedAt: new Date().toISOString(),
+            fan: { mode },
+          },
+        ])
+      );
+
+    // (a) Light A and Light B both fail verification: BOTH must receive Smart recovery.
+    {
+      const link = makePairLink();
+      for (const light of config.lights) {
+        const fan = link.fans.get(light.address);
+        if (fan) fan.mode = FAN_MODES.medium;
+      }
+      const origSend = link.send.getMockImplementation();
+      if (!origSend) throw new Error('Missing send');
+      link.send.mockImplementation(async (address: number, payload: Buffer) => {
+        if (payload[9] === 0x89 && payload[8] === FAN_MODES.high) return;
+        await origSend(address, payload);
+      });
+      const ctrl = fastController(config, link);
+      await expect(ctrl.restore(sceneWithFan('high'))).rejects.toThrow('Smart automatic cooling is confirmed');
+      const smartSends = link.send.mock.calls
+        .filter(([, p]) => p[9] === 0x89 && p[8] === FAN_MODES.smart)
+        .map(([address]) => address);
+      expect(smartSends).toEqual([6, 10]);
+      expect(link.fans.get(6)?.mode).toBe(FAN_MODES.smart);
+      expect(link.fans.get(10)?.mode).toBe(FAN_MODES.smart);
+    }
+
+    // (b) Light A hits highTemperature thermal error while Light B fails verification:
+    // Light B still receives Smart recovery, Light A is untouched, and FanThermalError is thrown.
+    {
+      const link = makePairLink();
+      for (const light of config.lights) {
+        const fan = link.fans.get(light.address);
+        if (fan) fan.mode = FAN_MODES.medium;
+      }
+      const origSend = link.send.getMockImplementation();
+      if (!origSend) throw new Error('Missing send');
+      link.send.mockImplementation(async (address: number, payload: Buffer) => {
+        if (payload[9] === 0x89 && payload[8] === FAN_MODES.high) {
+          if (address === 6) {
+            const fan = link.fans.get(6);
+            if (fan) fan.highTemperature = true;
+          }
+          return;
+        }
+        await origSend(address, payload);
+      });
+      const ctrl = fastController(config, link);
+      await expect(ctrl.restore(sceneWithFan('high'))).rejects.toThrow('Thermal protection');
+      const smartSends = link.send.mock.calls
+        .filter(([, p]) => p[9] === 0x89 && p[8] === FAN_MODES.smart)
+        .map(([address]) => address);
+      expect(smartSends).toEqual([10]);
+      expect(link.fans.get(10)?.mode).toBe(FAN_MODES.smart);
+    }
+
+    // (c) Signal aborts during the 300ms settle after sending to 2 lights:
+    // BOTH lights receive Smart recovery before abort error is returned.
+    {
+      const link = makePairLink();
+      const abort = new AbortController();
+      const ctrl = new VerifiedController(config, link, undefined, {
+        delayMs: (ms: number, sig?: AbortSignal) => {
+          if (ms === 300 && sig) {
+            abort.abort(new Error('aborted during settle'));
+            sig.throwIfAborted();
+          }
+          return Promise.resolve();
+        },
+      });
+      await expect(ctrl.restore(sceneWithFan('silent'), abort.signal)).rejects.toThrow(
+        /aborted during settle.*Smart automatic cooling is confirmed/
+      );
+      const smartSends = link.send.mock.calls
+        .filter(([, p]) => p[9] === 0x89 && p[8] === FAN_MODES.smart)
+        .map(([address]) => address);
+      expect(smartSends).toEqual([6, 10]);
+      expect(link.fans.get(6)?.mode).toBe(FAN_MODES.smart);
+      expect(link.fans.get(10)?.mode).toBe(FAN_MODES.smart);
+    }
+  });
+
+  it('commits pending automaticOff and steady updates to library.json on early abort or BleUnavailableError', async () => {
+    const twoWhiteConfig: MeshConfig = {
+      ...config,
+      lights: [
+        { key: 'l1', name: 'White 1', address: 6, mac: '', model: '200x-s' },
+        { key: 'l2', name: 'White 2', address: 10, mac: '', model: '200x-s' },
+      ],
+    };
+
+    for (const mode of ['abort', 'unavailable'] as const) {
+      const dir = mkdtempSync(path.join(tmpdir(), `amaran-autocct-commit-${mode}-`));
+      dirs.push(dir);
+      const lib = new LocalLibrary(dir);
+      const link = fakeLink();
+      for (const light of twoWhiteConfig.lights) {
+        const state = link.states.get(light.address);
+        if (state) {
+          state.sleep = false;
+          state.cct = 4000;
+          state.intensity = 500;
+        }
+      }
+      const abort = new AbortController();
+      const origSend = link.send.getMockImplementation();
+      if (!origSend) throw new Error('Missing send');
+      link.send.mockImplementation(async (address: number, payload: Buffer) => {
+        if (address === 10) {
+          if (mode === 'abort') {
+            abort.abort(new Error('cancelled on light 2'));
+            throw abort.signal.reason;
+          }
+          throw new BleUnavailableError('Bluetooth adapter offline', 1000);
+        }
+        await origSend(address, payload);
+      });
+
+      const ctrl = fastController(twoWhiteConfig, link, lib);
+      const call = ctrl.automaticCctBatch(
+        [
+          { key: 'l1', kelvin: 2000, brightness: 50 },
+          { key: 'l2', kelvin: 2000, brightness: 50 },
+        ],
+        abort.signal
+      );
+      if (mode === 'abort') {
+        await expect(call).rejects.toThrow('cancelled on light 2');
+      } else {
+        await expect(call).rejects.toBeInstanceOf(BleUnavailableError);
+      }
+
+      const persisted = JSON.parse(readFileSync(path.join(dir, 'library.json'), 'utf8')) as {
+        automaticOff?: Record<string, boolean>;
+      };
+      expect(persisted.automaticOff?.l1).toBe(true);
+      const reloaded = new LocalLibrary(dir);
+      expect(reloaded.getAutomaticOff('l1')).toBe(true);
+    }
+  });
+
+  it('shuts down immediately with open SSE and /health?wait= clients while letting in-flight mutations finish', async () => {
+    const link = fakeLink();
+    link.ready = false;
+    const library = new LocalLibrary();
+    const controller = fastController(config, link, library);
+    const server = createBleServer(controller, library, { monitor: false });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+
+    // 1. Open SSE /events client and confirm initial frame.
+    let sseEnded = false;
+    const sseReq = await new Promise<import('node:http').ClientRequest>((resolve, reject) => {
+      const req = http.get({ hostname: '127.0.0.1', port, path: '/events' }, (res) => {
+        res.once('data', () => {
+          res.on('end', () => {
+            sseEnded = true;
+          });
+          res.resume();
+          resolve(req);
+        });
+      });
+      req.once('error', reject);
+    });
+
+    // 2. Open pending /health?wait=30000 client.
+    const waitPromise = new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = http.get({ hostname: '127.0.0.1', port, path: '/health?wait=30000' }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }));
+      });
+      req.once('error', reject);
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    // 3. Shutdown must finish quickly (<500ms), closing SSE and completing /health?wait=.
+    const t0 = performance.now();
+    server.stopMonitoring();
+    const closePromise = new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve()))
+    );
+    server.closeIdleConnections();
+    await closePromise;
+    expect(performance.now() - t0).toBeLessThan(500);
+    const waitResp = await waitPromise;
+    expect(waitResp.status).toBe(200);
+    expect(JSON.parse(waitResp.body)).toMatchObject({ ok: true, connected: false });
+    expect(sseEnded).toBe(true);
+    sseReq.destroy();
+
+    // 4. Verify an in-flight mutation finishes cleanly while SSE closes immediately during graceful shutdown.
+    const slowLink = fakeLink();
+    let enteredSend!: () => void;
+    const sendStarted = new Promise<void>((resolve) => {
+      enteredSend = resolve;
+    });
+    const origSend = slowLink.send;
+    slowLink.send = vi.fn(async (address: number, payload: Buffer) => {
+      enteredSend();
+      await new Promise((r) => setTimeout(r, 120));
+      return origSend(address, payload);
+    });
+    const slowServer = createBleServer(fastController(config, slowLink, new LocalLibrary()), new LocalLibrary(), {
+      monitor: false,
+    });
+    await new Promise<void>((resolve) => slowServer.listen(0, '127.0.0.1', resolve));
+    const slowPort = (slowServer.address() as { port: number }).port;
+
+    let slowSseClosedAt = 0;
+    const slowSsePromise = new Promise<void>((resolve, reject) => {
+      const req = http.get({ hostname: '127.0.0.1', port: slowPort, path: '/events' }, (res) => {
+        res.once('data', () => {
+          res.on('end', () => {
+            slowSseClosedAt = performance.now();
+          });
+          res.resume();
+          resolve();
+        });
+      });
+      req.once('error', reject);
+    });
+    await slowSsePromise;
+
+    const postPromise = new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port: slowPort,
+          method: 'POST',
+          path: '/lights/desk/on',
+          headers: { 'content-type': 'application/json', 'content-length': 2 },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c: Buffer) => chunks.push(c));
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }));
+        }
+      );
+      req.once('error', reject);
+      req.end('{}');
+    });
+    await sendStarted;
+
+    const shutStart = performance.now();
+    slowServer.stopMonitoring();
+    const slowClosed = new Promise<void>((resolve, reject) =>
+      slowServer.close((error) => (error ? reject(error) : resolve()))
+    );
+    slowServer.closeIdleConnections();
+
+    const postResp = await postPromise;
+    await slowClosed;
+    expect(postResp.status).toBe(200);
+    expect(JSON.parse(postResp.body)).toMatchObject({ ok: true, verified: true });
+    expect(slowSseClosedAt - shutStart).toBeLessThan(80);
+    expect(performance.now() - shutStart).toBeLessThan(1000);
+  });
+
+  it('invalidates pre-serialized JSON snapshot caches immediately on every mutation and preserves defensive clones', async () => {
+    const link = Object.assign(fakeLink(), { connectionStatus: undefined as ConnectionStatus | undefined });
+    const library = new LocalLibrary();
+    const dashboard = new DashboardStore(
+      undefined,
+      config.lights.map((l) => l.key)
+    );
+    const controller = fastController(config, link, library);
+    const server = createBleServer(controller, library, { dashboard, monitor: false });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    try {
+      const getJson = async (p: string) => (await fetch(`${base}${p}`)).json() as Promise<Record<string, unknown>>;
+      const postJson = async (p: string, body: unknown) =>
+        (
+          await fetch(`${base}${p}`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+          })
+        ).json() as Promise<Record<string, unknown>>;
+
+      // Prime all cached endpoints.
+      expect(await getJson('/health')).toMatchObject({ ok: true, connected: true, groups: [] });
+      expect(await getJson('/dashboard/settings')).toMatchObject({ ok: true, result: { title: 'Amaran Control' } });
+      expect(await getJson('/library/scenes')).toMatchObject({ ok: true, result: [] });
+      expect(await getJson('/groups')).toMatchObject({ ok: true, result: [] });
+
+      // Defensive clone check: mutating public getters must not corrupt cached HTTP responses.
+      const settingsClone = dashboard.getSettings();
+      settingsClone.title = 'MUTATED';
+      expect(await getJson('/dashboard/settings')).toMatchObject({ result: { title: 'Amaran Control' } });
+
+      // 1. Settings mutation invalidates /dashboard/settings.
+      await postJson('/dashboard/settings', { title: 'Studio B' });
+      expect(await getJson('/dashboard/settings')).toMatchObject({ result: { title: 'Studio B' } });
+
+      // 2. Dashboard status mutation (changed & unchanged-timestamp) invalidates /dashboard/status-cache and /events.
+      const mkStatus = (intensity: number, ts: string) => ({
+        version: 1 as const,
+        updatedAt: ts,
+        connected: true,
+        lighting: {
+          desk: { sleep: false, intensity, mode: 'cct' as const, cct: 4500, observedAt: ts },
+        },
+        fans: {},
+        simulatedCct: { desk: null },
+        estimatedLux: { desk: 2500 },
+      });
+      const saved1 = dashboard.saveStatus(mkStatus(400, '2026-01-01T12:00:00.000Z'));
+      saved1.lighting.desk.intensity = 999; // Mutating return value must not corrupt store or cache.
+      expect(await getJson('/dashboard/status-cache')).toMatchObject({
+        result: { updatedAt: '2026-01-01T12:00:00.000Z', lighting: { desk: { intensity: 400 } } },
+      });
+      dashboard.saveStatus(mkStatus(400, '2026-01-01T12:00:10.000Z'));
+      expect(await getJson('/dashboard/status-cache')).toMatchObject({
+        result: { updatedAt: '2026-01-01T12:00:10.000Z', lighting: { desk: { intensity: 400 } } },
+      });
+      dashboard.saveStatus(mkStatus(800, '2026-01-01T12:00:20.000Z'));
+      expect(await getJson('/dashboard/status-cache')).toMatchObject({
+        result: { updatedAt: '2026-01-01T12:00:20.000Z', lighting: { desk: { intensity: 800 } } },
+      });
+      const firstSseFrame = await new Promise<string>((resolve, reject) => {
+        const req = http.get(`${base}/events`, (res) => {
+          res.once('data', (chunk: Buffer) => {
+            req.destroy();
+            resolve(chunk.toString('utf8'));
+          });
+        });
+        req.once('error', reject);
+      });
+      expect(firstSseFrame).toContain('event: status\n');
+      expect(firstSseFrame).toContain('"intensity":800');
+
+      // 3. Library scene save, delete, and import invalidate /library/scenes.
+      const sceneResp = (await postJson('/library/scenes', { name: 'Warm' })) as { result: { id: string } };
+      expect((await getJson('/library/scenes')).result).toHaveLength(1);
+      const listClone = library.list('scenes');
+      listClone[0].name = 'MUTATED';
+      expect(((await getJson('/library/scenes')).result as { name: string }[])[0].name).toBe('Warm');
+      await fetch(`${base}/library/scenes/${sceneResp.result.id}`, { method: 'DELETE' });
+      expect((await getJson('/library/scenes')).result).toHaveLength(0);
+
+      // 4. Group create/members/rename/delete invalidate /groups and /health.
+      const grpResp = (await postJson('/groups', { name: 'KeyGroup' })) as { result: { id: string } };
+      expect((await getJson('/groups')).result).toMatchObject([{ name: 'KeyGroup', members: [] }]);
+      expect((await getJson('/health')).groups).toMatchObject([{ name: 'KeyGroup', members: [] }]);
+      await postJson(`/groups/${grpResp.result.id}/members`, { member: 'desk' });
+      expect((await getJson('/groups')).result).toMatchObject([{ members: ['desk'] }]);
+      expect((await getJson('/health')).groups).toMatchObject([{ members: ['desk'] }]);
+      await postJson(`/groups/${grpResp.result.id}/rename`, { name: 'MainGroup' });
+      expect((await getJson('/groups')).result).toMatchObject([{ name: 'MainGroup' }]);
+      expect((await getJson('/health')).groups).toMatchObject([{ name: 'MainGroup' }]);
+      await fetch(`${base}/groups/${grpResp.result.id}`, { method: 'DELETE' });
+      expect((await getJson('/groups')).result).toEqual([]);
+      expect((await getJson('/health')).groups).toEqual([]);
+
+      // 5. Library import invalidates /library/scenes, /groups, and /health.
+      library.importLibrary(
+        {
+          groups: [{ id: 'group:imp', name: 'Imported', members: ['desk'] }],
+          entries: [
+            {
+              collection: 'scenes',
+              entry: {
+                id: 'scene-imp',
+                name: 'Imported Scene',
+                states: {
+                  desk: {
+                    sleep: false,
+                    intensity: 500,
+                    mode: 'cct',
+                    cct: 5000,
+                    observedAt: '2026-01-01T12:00:00.000Z',
+                  },
+                },
+              },
+            },
+          ],
+        },
+        true,
+        true
+      );
+      expect((await getJson('/library/scenes')).result).toMatchObject([{ name: 'Imported Scene' }]);
+      expect((await getJson('/groups')).result).toMatchObject([{ name: 'Imported' }]);
+      expect((await getJson('/health')).groups).toMatchObject([{ name: 'Imported' }]);
+
+      // 6. Light disconnect / reconnect invalidates /health.
+      await postJson('/lights/desk/disconnect', {});
+      expect(((await getJson('/health')).lights as { key: string; disconnected: boolean }[])[0].disconnected).toBe(
+        true
+      );
+      await postJson('/lights/desk/reconnect', { force: true });
+      expect(((await getJson('/health')).lights as { key: string; disconnected: boolean }[])[0].disconnected).toBe(
+        false
+      );
+
+      // 7. BLE ready & in-place connectionStatus mutations invalidate /health.
+      link.ready = false;
+      link.connectionStatus = { state: 'offline', nextRetryAt: 9999, lastError: 'adapter lost', resetRequired: false };
+      expect(await getJson('/health')).toMatchObject({
+        connected: false,
+        connection: { state: 'offline', lastError: 'adapter lost' },
+      });
+      link.connectionStatus.state = 'recovering';
+      expect(await getJson('/health')).toMatchObject({
+        connected: false,
+        connection: { state: 'recovering' },
+      });
+      link.ready = true;
+      link.connectionStatus.state = 'connected';
+      expect(await getJson('/health')).toMatchObject({
+        connected: true,
+        connection: { state: 'connected' },
+      });
+    } finally {
+      server.stopMonitoring();
+      server.close();
+      server.closeAllConnections();
+    }
+  });
+
+  it('handles empty, single-chunk, multi-chunk, oversized, malformed, and non-object request bodies', async () => {
+    const link = fakeLink();
+    const server = createBleServer(fastController(config, link, new LocalLibrary()), new LocalLibrary(), {
+      monitor: false,
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+    const rawPost = (p: string, chunks: string[]) =>
+      new Promise<{ status: number; body: Record<string, unknown> }>((resolve, reject) => {
+        const req = http.request(
+          { hostname: '127.0.0.1', port, method: 'POST', path: p, headers: { 'content-type': 'application/json' } },
+          (res) => {
+            const out: Buffer[] = [];
+            res.on('data', (c: Buffer) => out.push(c));
+            res.on('end', () =>
+              resolve({ status: res.statusCode ?? 0, body: JSON.parse(Buffer.concat(out).toString('utf8')) })
+            );
+          }
+        );
+        req.once('error', reject);
+        (async () => {
+          for (const chunk of chunks) {
+            req.write(chunk);
+            if (chunks.length > 1) await new Promise((r) => setTimeout(r, 5));
+          }
+          req.end();
+        })().catch(reject);
+      });
+
+    try {
+      // Empty body
+      const empty = await rawPost('/lights/desk/on', []);
+      expect(empty.status).toBe(200);
+      expect(empty.body).toMatchObject({ ok: true, verified: true });
+
+      // Single-chunk body
+      const single = await rawPost('/batch', [JSON.stringify({ targets: ['desk'], action: 'on', args: {} })]);
+      expect(single.status).toBe(200);
+      expect(single.body).toMatchObject({ ok: true, verified: true });
+
+      // Multi-chunk body split across 3 writes
+      const multi = await rawPost('/batch', ['{"targets":', '["desk"],"action":"on",', '"args":{}}']);
+      expect(multi.status).toBe(200);
+      expect(multi.body).toMatchObject({ ok: true, verified: true });
+
+      // Oversized body (> 4096 bytes)
+      const oversized = await rawPost('/batch', [`{"targets":["desk"],"action":"${'a'.repeat(5000)}","args":{}}`]);
+      expect(oversized.status).toBe(400);
+      expect(String(oversized.body.error)).toContain('Request body exceeds 4096 bytes');
+
+      // Malformed JSON
+      const malformed = await rawPost('/batch', ['{not valid json']);
+      expect(malformed.status).toBe(400);
+      expect(malformed.body.ok).toBe(false);
+
+      // Non-object JSON (array & null)
+      const arr = await rawPost('/batch', ['[1,2,3]']);
+      expect(arr.status).toBe(400);
+      expect(String(arr.body.error)).toContain('Expected a JSON object');
+
+      const nil = await rawPost('/batch', ['null']);
+      expect(nil.status).toBe(400);
+      expect(String(nil.body.error)).toContain('Expected a JSON object');
+    } finally {
+      server.stopMonitoring();
+      server.close();
+      server.closeAllConnections();
+    }
+  });
+
+  it('rejects bodyOf immediately on premature request destruction without aborted/error events', async () => {
+    const partial = Object.assign(new Readable({ read: () => undefined }), {
+      complete: false,
+    }) as unknown as IncomingMessage;
+    const pending = bodyOf(partial);
+    (partial as unknown as Readable).push('{"targets":["desk"');
+    (partial as unknown as Readable).destroy();
+    await expect(pending).rejects.toThrow('Request aborted');
+    expect(partial.listenerCount('data')).toBe(0);
+    expect(partial.listenerCount('end')).toBe(0);
+    expect(partial.listenerCount('error')).toBe(0);
+    expect(partial.listenerCount('aborted')).toBe(0);
+    expect(partial.listenerCount('close')).toBe(0);
+
+    const alreadyDestroyed = Object.assign(new Readable({ read: () => undefined }), {
+      complete: false,
+    }) as unknown as IncomingMessage;
+    (alreadyDestroyed as unknown as Readable).destroy();
+    await expect(bodyOf(alreadyDestroyed)).rejects.toThrow('Request aborted');
+    expect(alreadyDestroyed.listenerCount('close')).toBe(0);
+  });
+
+  it('responds with Connection: close when GET /events arrives during shutdown', async () => {
+    const server = createBleServer(fastController(config, fakeLink(), new LocalLibrary()), new LocalLibrary(), {
+      monitor: false,
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+    try {
+      server.closeStreams();
+      const response = await new Promise<{ status: number; connection: string | undefined; body: string }>(
+        (resolve, reject) => {
+          const req = http.get(`http://127.0.0.1:${port}/events`, (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (chunk: Buffer) => chunks.push(chunk));
+            res.on('end', () =>
+              resolve({
+                status: res.statusCode ?? 0,
+                connection: res.headers.connection,
+                body: Buffer.concat(chunks).toString('utf8'),
+              })
+            );
+          });
+          req.once('error', reject);
+        }
+      );
+      expect(response.status).toBe(200);
+      expect(response.connection).toBe('close');
+      expect(response.body).toBe('');
+    } finally {
+      server.close();
+      server.closeAllConnections();
+    }
+  });
+
+  it('supports batched multi-light preset recall and rejects invalid or incompatible targets before any write', async () => {
+    const link = fakeLink();
+    for (const light of config.lights) {
+      const state = link.states.get(light.address);
+      if (state) state.sleep = false;
+    }
+    const lib = new LocalLibrary();
+    lib.save('presets', 'Warm', {
+      desk: { sleep: false, intensity: 600, mode: 'cct', cct: 4500, gm: 0, observedAt: new Date().toISOString() },
+    });
+    lib.save('presets', 'Teal', {
+      back: { sleep: false, intensity: 500, mode: 'hsi', hue: 180, sat: 100, observedAt: new Date().toISOString() },
+    });
+    lib.save('scenes', 'Both', {
+      desk: { sleep: false, intensity: 400, mode: 'cct', cct: 3200, gm: 0, observedAt: new Date().toISOString() },
+      back: { sleep: false, intensity: 400, mode: 'cct', cct: 3200, gm: 0, observedAt: new Date().toISOString() },
+    });
+    const ctrl = fastController(config, link, lib);
+    const restoreSpy = vi.spyOn(ctrl, 'restore');
+    const transitionSpy = vi.spyOn(ctrl, 'transitionScene');
+    const server = createBleServer(ctrl, lib);
+    const call = async (method: string, route: string, body?: unknown) => {
+      const { EventEmitter } = await import('node:events');
+      const { Readable } = await import('node:stream');
+      return new Promise<{ status: number; json: Record<string, unknown> }>((resolve) => {
+        const raw = body === undefined ? '' : JSON.stringify(body);
+        const req = Object.assign(Readable.from(raw ? [Buffer.from(raw)] : []), {
+          method,
+          url: route,
+          headers: { host: '127.0.0.1:2708', ...(raw ? { 'content-type': 'application/json' } : {}) },
+          setTimeout: () => undefined,
+        });
+        let status = 200;
+        const chunks: Buffer[] = [];
+        const res = Object.assign(new EventEmitter(), {
+          destroyed: false,
+          writableEnded: false,
+          setTimeout: () => undefined,
+          setHeader: () => undefined,
+          writeHead: (code: number) => {
+            status = code;
+          },
+          write: (chunk: string | Buffer) => {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+            return true;
+          },
+          end: (chunk?: string | Buffer) => {
+            if (chunk !== undefined) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+            res.writableEnded = true;
+            res.emit('close');
+            resolve({ status, json: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
+          },
+        });
+        server.emit('request', req, res);
+      });
+    };
+
+    try {
+      const health = await call('GET', '/health');
+      expect((health.json.features as Record<string, boolean>).presetBatchRecall).toBe(true);
+
+      // Steady batched recall expands the single preset into ONE controller.restore call.
+      const steady = await call('POST', '/library/presets/warm/recall', { targets: ['desk', 'back'] });
+      expect(steady.status).toBe(200);
+      expect(restoreSpy).toHaveBeenCalledTimes(1);
+      expect(link.states.get(6)?.cct).toBe(4500);
+      expect(link.states.get(10)?.cct).toBe(4500);
+
+      // Synchronized transition batched recall uses ONE controller.transitionScene call.
+      const trans = await call('POST', '/library/presets/warm/recall', { targets: ['desk', 'back'], seconds: 1 });
+      expect(trans.status).toBe(200);
+      expect(transitionSpy).toHaveBeenCalledTimes(1);
+
+      // Bad conditions: target + targets mutually exclusive (400), empty targets (400), scene retarget (400).
+      const both = await call('POST', '/library/presets/warm/recall', { target: 'desk', targets: ['back'] });
+      expect(both.status).toBe(400);
+      expect(String(both.json.error)).toContain('not both');
+
+      const empty = await call('POST', '/library/presets/warm/recall', { targets: [] });
+      expect(empty.status).toBe(400);
+
+      const sceneRetarget = await call('POST', '/library/scenes/both/recall', { targets: ['desk', 'back'] });
+      expect(sceneRetarget.status).toBe(400);
+      expect(String(sceneRetarget.json.error)).toContain('single-fixture preset');
+
+      // Incompatible destination fixture (HSI preset onto bi-color desk) & nonexistent target:
+      // rejected BEFORE any BLE write AND without cancelling running programs on valid targets!
+      const prog = await call('POST', '/programs', {
+        kind: 'timeline',
+        targets: ['back'],
+        duration: 20,
+        steps: [{ at: 0, action: 'on', args: {} }],
+      });
+      expect(prog.status).toBe(202);
+      const jobId = (prog.json.result as { id: string }).id;
+      await vi.waitFor(async () => {
+        const st = await call('GET', `/programs/${jobId}`);
+        expect((st.json.result as { state: string }).state).toBe('running');
+      });
+
+      link.send.mockClear();
+      const badTarget = await call('POST', '/library/presets/teal/recall', { targets: ['back', 'desk'] });
+      expect(badTarget.status).toBe(400);
+      expect(String(badTarget.json.error)).toContain('200x desk');
+      expect(link.send).not.toHaveBeenCalled();
+      const stillRunningAfterIncompatible = await call('GET', `/programs/${jobId}`);
+      expect((stillRunningAfterIncompatible.json.result as { state: string }).state).toBe('running');
+
+      const missingTarget = await call('POST', '/library/presets/warm/recall', { targets: ['back', 'nonexistent'] });
+      expect(missingTarget.status).toBe(400);
+      const stillRunningAfterMissing = await call('GET', `/programs/${jobId}`);
+      expect((stillRunningAfterMissing.json.result as { state: string }).state).toBe('running');
+    } finally {
+      await server.stopPrograms();
+    }
+  });
+
+  it('caches pre-serialized circadian status/table responses with 16-entry LRU, singleflight, and invalidation', async () => {
+    const link = fakeLink();
+    const ctrl = fastController(config, link);
+    let statusCalls = 0;
+    let tableCalls = 0;
+    let version = 0;
+    let failNextUpdate = false;
+    let failNextTick = false;
+    let enteredMutator: Promise<void> | undefined;
+    let signalEnteredMutator: (() => void) | undefined;
+    let updateGate: Promise<void> | undefined;
+    let releaseUpdateGate: (() => void) | undefined;
+    let releaseGate: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    const makeStatus = () =>
+      ({
+        generatedAt: '2026-06-21T12:00:00.000Z',
+        service: {
+          runner: 'daemon',
+          installed: true,
+          loaded: true,
+          active: true,
+          healthy: true,
+          intervalSeconds: 60,
+          weatherConfigured: false,
+        },
+        settings: {
+          enabled: true,
+          intervalSeconds: 60,
+          curve: `curve-v${version}`,
+          weather: false,
+          cctMin: 2700,
+          cctMax: 6500,
+          extendCctBelowNative: true,
+          extendCctAboveNative: true,
+          intensityMin: 5,
+          intensityMax: 100,
+          circadianMaxByLight: {},
+          manualOverrideMinutes: 30,
+        },
+      }) as unknown as CircadianDashboardStatus;
+
+    const server = createBleServer(ctrl, new LocalLibrary(), {
+      circadianStatus: async () => {
+        statusCalls++;
+        return makeStatus();
+      },
+      circadianTable: async (params) => {
+        const call = ++tableCalls;
+        if (params.get('gated') === '1') await gate;
+        return {
+          date: params.get('date') ?? '2026-06-21',
+          timeZone: 'UTC',
+          location: { label: 'Test', source: 'config' },
+          intervalMinutes: Number(params.get('interval') ?? 30),
+          activeCurve: `curve-v${version}`,
+          intensityMin: 5,
+          intensityLimit: 100,
+          weather: { active: false, mode: 'clear' as const },
+          sunTimes: [],
+          curves: [],
+          rows: [],
+          call,
+        } as unknown as Awaited<
+          ReturnType<typeof import('../daylightSimulation/dashboardStatus.js').getCircadianScheduleTable>
+        >;
+      },
+      updateCircadianSettings: async () => {
+        signalEnteredMutator?.();
+        if (updateGate) await updateGate;
+        if (failNextUpdate) {
+          failNextUpdate = false;
+          throw new Error('simulated settings failure');
+        }
+        version++;
+        return makeStatus();
+      },
+      circadianTick: async () => {
+        signalEnteredMutator?.();
+        if (updateGate) await updateGate;
+        if (failNextTick) {
+          failNextTick = false;
+          throw new Error('simulated tick failure');
+        }
+        version++;
+        return makeStatus();
+      },
+    });
+
+    const call = async (method: string, route: string, body?: unknown) => {
+      const { EventEmitter } = await import('node:events');
+      const { Readable } = await import('node:stream');
+      return new Promise<{ status: number; json: Record<string, unknown> }>((resolve) => {
+        const raw = body === undefined ? '' : JSON.stringify(body);
+        const req = Object.assign(Readable.from(raw ? [Buffer.from(raw)] : []), {
+          method,
+          url: route,
+          headers: { host: '127.0.0.1:2708', ...(raw ? { 'content-type': 'application/json' } : {}) },
+          setTimeout: () => undefined,
+        });
+        let status = 200;
+        const chunks: Buffer[] = [];
+        const res = Object.assign(new EventEmitter(), {
+          destroyed: false,
+          writableEnded: false,
+          setTimeout: () => undefined,
+          setHeader: () => undefined,
+          writeHead: (code: number) => {
+            status = code;
+          },
+          write: (chunk: string | Buffer) => {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+            return true;
+          },
+          end: (chunk?: string | Buffer) => {
+            if (chunk !== undefined) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+            res.writableEnded = true;
+            res.emit('close');
+            resolve({ status, json: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
+          },
+        });
+        server.emit('request', req, res);
+      });
+    };
+
+    try {
+      // Status hits are cached
+      await call('GET', '/dashboard/circadian');
+      await call('GET', '/dashboard/circadian');
+      expect(statusCalls).toBe(1);
+
+      // Reordered query params share the exact same canonical table cache key
+      await call('GET', '/dashboard/circadian/table?interval=30&date=2026-06-21');
+      await call('GET', '/dashboard/circadian/table?date=2026-06-21&interval=30');
+      expect(tableCalls).toBe(1);
+
+      // 10 concurrent cold misses coalesce into 1 compute call
+      const beforeConc = tableCalls;
+      const concurrent = Array.from({ length: 10 }, () =>
+        call('GET', '/dashboard/circadian/table?date=2026-06-22&gated=1')
+      );
+      releaseGate?.();
+      const responses = await Promise.all(concurrent);
+      expect(responses.every((r) => r.status === 200)).toBe(true);
+      expect(tableCalls - beforeConc).toBe(1);
+
+      // Bounded 16-entry LRU: fill 16 keys, touch key 0 (MRU), add key 16 -> evicts key 1, keeps key 0
+      const beforeLru = tableCalls;
+      for (let i = 1; i <= 16; i++) {
+        await call('GET', `/dashboard/circadian/table?date=2026-07-${String(i).padStart(2, '0')}`);
+      }
+      expect(tableCalls - beforeLru).toBe(16);
+      await call('GET', '/dashboard/circadian/table?date=2026-07-01');
+      expect(tableCalls - beforeLru).toBe(16);
+      await call('GET', '/dashboard/circadian/table?date=2026-07-17');
+      expect(tableCalls - beforeLru).toBe(17);
+      await call('GET', '/dashboard/circadian/table?date=2026-07-01');
+      expect(tableCalls - beforeLru).toBe(17);
+      await call('GET', '/dashboard/circadian/table?date=2026-07-02');
+      expect(tableCalls - beforeLru).toBe(18);
+
+      // Settings update invalidates both status and table caches
+      const updated = await call('POST', '/dashboard/circadian/settings', { curve: 'physics' });
+      expect((updated.json.result as { settings: { curve: string } }).settings.curve).toBe('curve-v1');
+      const statusAfterSettings = await call('GET', '/dashboard/circadian');
+      expect((statusAfterSettings.json.result as { settings: { curve: string } }).settings.curve).toBe('curve-v1');
+      expect(statusCalls).toBe(1);
+      const tableAfterSettings = await call('GET', '/dashboard/circadian/table?date=2026-07-01');
+      expect((tableAfterSettings.json.result as { activeCurve: string }).activeCurve).toBe('curve-v1');
+
+      // Tick also invalidates both status and table caches
+      await call('POST', '/dashboard/circadian/tick', {});
+      const tableAfterTick = await call('GET', '/dashboard/circadian/table?date=2026-07-01');
+      expect((tableAfterTick.json.result as { activeCurve: string }).activeCurve).toBe('curve-v2');
+
+      // Failed settings update and failed tick still invalidate entries populated while in-flight
+      failNextUpdate = true;
+      enteredMutator = new Promise<void>((resolve) => {
+        signalEnteredMutator = resolve;
+      });
+      updateGate = new Promise<void>((resolve) => {
+        releaseUpdateGate = resolve;
+      });
+      const failingSettings = call('POST', '/dashboard/circadian/settings', { curve: 'broken' });
+      await enteredMutator;
+      const statusBeforeFail = statusCalls;
+      const tableBeforeFail = tableCalls;
+      await call('GET', '/dashboard/circadian');
+      await call('GET', '/dashboard/circadian/table?date=2026-07-01');
+      expect(statusCalls).toBe(statusBeforeFail + 1);
+      expect(tableCalls).toBe(tableBeforeFail + 1);
+      releaseUpdateGate?.();
+      updateGate = undefined;
+      expect((await failingSettings).status).toBe(400);
+      await call('GET', '/dashboard/circadian');
+      await call('GET', '/dashboard/circadian/table?date=2026-07-01');
+      expect(statusCalls).toBe(statusBeforeFail + 2);
+      expect(tableCalls).toBe(tableBeforeFail + 2);
+
+      failNextTick = true;
+      enteredMutator = new Promise<void>((resolve) => {
+        signalEnteredMutator = resolve;
+      });
+      updateGate = new Promise<void>((resolve) => {
+        releaseUpdateGate = resolve;
+      });
+      const failingTick = call('POST', '/dashboard/circadian/tick', {});
+      await enteredMutator;
+      const statusBeforeTickFail = statusCalls;
+      const tableBeforeTickFail = tableCalls;
+      await call('GET', '/dashboard/circadian');
+      await call('GET', '/dashboard/circadian/table?date=2026-07-01');
+      expect(statusCalls).toBe(statusBeforeTickFail + 1);
+      expect(tableCalls).toBe(tableBeforeTickFail + 1);
+      releaseUpdateGate?.();
+      updateGate = undefined;
+      expect((await failingTick).status).toBe(400);
+      await call('GET', '/dashboard/circadian');
+      await call('GET', '/dashboard/circadian/table?date=2026-07-01');
+      expect(statusCalls).toBe(statusBeforeTickFail + 2);
+      expect(tableCalls).toBe(tableBeforeTickFail + 2);
+    } finally {
+      await server.stopPrograms();
+    }
+  });
+
+  it('follows same-origin and relative redirects while stripping auth on cross-origin redirects', async () => {
+    const authHeaders: Array<string | undefined> = [];
+    const targetServer = http.createServer((req, res) => {
+      authHeaders.push(req.headers.authorization);
+      if (req.url === '/redirected-health') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            daemon: true,
+            protocolVersion: 2,
+            connected: true,
+            features: { state: true, verifiedCommands: true },
+            lights: [
+              {
+                key: 'desk',
+                name: 'Desk',
+                mac: '00:11:22:33:44:55',
+                address: 6,
+                model: '200x-s',
+                capabilities: { cct_min: 2700, cct_max: 6500, hsi_support: false },
+              },
+            ],
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end('{}');
+    });
+    await new Promise<void>((r) => targetServer.listen(0, '127.0.0.1', r));
+    const targetPort = (targetServer.address() as { port: number }).port;
+
+    const proxyServer = http.createServer((req, res) => {
+      if (req.url === '/') {
+        res.writeHead(302, { location: '/v2/health' });
+        res.end();
+        return;
+      }
+      if (req.url === '/v2/health') {
+        authHeaders.push(`same-origin:${req.headers.authorization ?? 'none'}`);
+        res.writeHead(307, { location: `http://127.0.0.1:${targetPort}/redirected-health` });
+        res.end();
+        return;
+      }
+      if (req.url === '/dashboard/status') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: { connected: true, lighting: {} } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end('{}');
+    });
+    await new Promise<void>((r) => proxyServer.listen(0, '127.0.0.1', r));
+    const proxyPort = (proxyServer.address() as { port: number }).port;
+
+    try {
+      const ctrl = await BleHttpController.connect(`http://127.0.0.1:${proxyPort}`, 'secret-key');
+      expect(ctrl.getDevices()).toHaveLength(1);
+      expect(authHeaders).toEqual(['same-origin:Bearer secret-key', undefined]);
+    } finally {
+      await new Promise<void>((r) => targetServer.close(() => r()));
+      await new Promise<void>((r) => proxyServer.close(() => r()));
     }
   });
 });

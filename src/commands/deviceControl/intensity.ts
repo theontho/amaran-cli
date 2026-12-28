@@ -4,12 +4,30 @@ import type { CommandDeps, CommandOptions, Device, LightController } from '../..
 import {
   addStandardOptions,
   commandCallbackPromise,
+  commandCallbackResult,
   deviceDisplayName,
+  fetchAllLightStates,
   getAppliedNumber,
   getLightDevicesOrReport,
   parseNumberInRangeOrExit,
   runDeviceAction,
 } from '../cmdUtils.js';
+
+function formatIntensityLine(displayName: string, data: unknown): string {
+  // Handle potential nesting: { data: { data: 500 } }
+  let state = data;
+  if (state && typeof state === 'object' && 'data' in state) {
+    state = (state as { data: unknown }).data;
+  }
+
+  // biome-ignore lint/suspicious/noExplicitAny: Data from server is dynamic
+  const s = state as any;
+  // Some servers return the value directly
+  const intensityVal = typeof state === 'number' ? state : s?.intensity;
+  const displayIntensity = typeof intensityVal === 'number' ? intensityVal / 10 : 'unknown';
+
+  return `✓ ${displayName}: ${displayIntensity}%`;
+}
 
 export function registerIntensity(program: Command, deps: CommandDeps) {
   const { asyncCommand } = deps;
@@ -81,8 +99,25 @@ function handleIntensity(deps: CommandDeps) {
           const lightDevices = getLightDevicesOrReport(controller);
           if (!lightDevices) return;
 
-          for (const device of lightDevices) {
-            await printDeviceIntensity(device, controller);
+          const fetched = await fetchAllLightStates(
+            controller,
+            lightDevices,
+            (bulk) => bulk,
+            (device) => commandCallbackResult((cb) => controller.getIntensity(device.node_id, cb))
+          );
+
+          for (const entry of fetched) {
+            const displayName = deviceDisplayName(entry.device);
+            if (entry.kind === 'disconnected') {
+              console.log(chalk.yellow(`⚠ ${displayName}: Disconnected (away)`));
+            } else if (entry.kind === 'unreachable') {
+              console.log(chalk.yellow(`⚠ ${displayName}: Unreachable (silent/cooling)`));
+            } else if (entry.kind === 'error') {
+              process.exitCode = 1;
+              console.error(chalk.red(`✗ ${displayName}: Failed to get intensity: ${entry.error.message}`));
+            } else {
+              console.log(chalk.green(formatIntensityLine(displayName, entry.data)));
+            }
           }
         }
       );

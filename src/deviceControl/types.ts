@@ -157,8 +157,24 @@ export interface CommandOptions {
   [key: string]: unknown;
 }
 
+export interface AutomaticCctBatchRequestItem {
+  key: string;
+  cct: number;
+  intensity: number;
+}
+
+export interface AutomaticCctBatchEntry {
+  ok: boolean;
+  message: string;
+  data?: unknown;
+}
+
 export interface LightController {
   setAutomaticCCT?(nodeId: string, cct: number, intensity: number, callback?: CommandCallback): void | Promise<void>;
+  applyAutomaticCctBatch?(
+    targets: AutomaticCctBatchRequestItem[]
+  ): Promise<Record<string, AutomaticCctBatchEntry> | null>;
+  cancelCommandCallback?(callback: CommandCallback): boolean;
   disconnect(): Promise<void>;
   getDevices(): Device[];
   getWebSocket?: () => unknown;
@@ -181,6 +197,8 @@ export interface LightController {
   addToGroup(groupId: string, nodeId: string, callback?: CommandCallback): void;
   removeFromGroup(groupId: string, nodeId: string, callback?: CommandCallback): void;
   getNodeConfig(nodeId: string, callback?: CommandCallback): void;
+  getDeviceCapabilities?(nodeId: string, callback?: CommandCallback): void;
+  getBulkNodeConfigs?(devices: Device[]): Promise<Map<string, Record<string, unknown>> | null>;
   turnLightOn(nodeId: string, callback?: CommandCallback): void;
   turnLightOff(nodeId: string, callback?: CommandCallback): void;
   getLightSleepStatus(nodeId: string, callback?: CommandCallback): void;

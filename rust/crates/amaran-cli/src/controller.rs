@@ -4,11 +4,14 @@
 //! Methods shared by both backends dispatch on the variant. BLE-only operations go through
 //! [`Controller::ble`], which fails like `requireBleController` on the Desktop backend.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
-use crate::ble_http::{BleHttp, CmdResult, Data, Device};
+use crate::ble_http::{
+    AutomaticBatchEntry, AutomaticBatchTarget, BleHttp, CmdResult, Data, Device,
+};
 use crate::desktop::{AllCallback, AllLights, Desktop, REQUIRES_BLE};
 
 pub enum Controller {
@@ -42,6 +45,34 @@ impl Controller {
         match self {
             Self::Ble(c) => Ok(c),
             Self::Desktop(_) => anyhow::bail!(REQUIRES_BLE),
+        }
+    }
+
+    pub fn desktop(&self) -> Option<&Desktop> {
+        match self {
+            Self::Ble(_) => None,
+            Self::Desktop(c) => Some(c),
+        }
+    }
+
+    pub fn is_ble(&self) -> bool {
+        matches!(self, Self::Ble(_))
+    }
+
+    pub async fn get_device_capabilities(&self, node_id: &str) -> CmdResult {
+        match self {
+            Self::Ble(c) => c.get_device_capabilities(node_id),
+            Self::Desktop(c) => c.get_node_config(node_id).await,
+        }
+    }
+
+    pub async fn get_bulk_node_configs(
+        &self,
+        devices: &[Device],
+    ) -> Result<Option<HashMap<String, Map<String, Value>>>, String> {
+        match self {
+            Self::Ble(c) => c.get_bulk_node_configs(devices).await,
+            Self::Desktop(_) => Ok(None),
         }
     }
 
@@ -102,13 +133,6 @@ impl Controller {
         }
     }
 
-    pub async fn get_dashboard_status(&self) -> Result<Option<Value>, String> {
-        match self {
-            Self::Ble(c) => c.get_dashboard_status().await,
-            Self::Desktop(_) => Ok(None),
-        }
-    }
-
     /// `setAutomaticCCT` when the backend has it, else `setCCT`; returns message and data.
     pub async fn set_automatic_cct(
         &self,
@@ -119,6 +143,16 @@ impl Controller {
         match self {
             Self::Ble(c) => c.set_automatic_cct(node_id, cct, intensity).await,
             Self::Desktop(c) => c.set_cct_with_message(node_id, cct, intensity).await,
+        }
+    }
+
+    pub async fn apply_automatic_cct_batch(
+        &self,
+        targets: &[AutomaticBatchTarget],
+    ) -> Result<Option<HashMap<String, AutomaticBatchEntry>>, String> {
+        match self {
+            Self::Ble(c) => c.apply_automatic_cct_batch(targets).await,
+            Self::Desktop(_) => Ok(None),
         }
     }
 

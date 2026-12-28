@@ -834,3 +834,19 @@ fn service_installer_and_settings_edge_cases() {
         json!({ "desk": 42 })
     );
 }
+
+#[test]
+fn read_file_tail_reads_only_end_of_large_service_logs() {
+    let dir = temp();
+    let empty = dir.path().join("empty.log");
+    std::fs::write(&empty, "").unwrap();
+    assert_eq!(service::read_file_tail(&empty, 64 * 1024).unwrap(), "");
+
+    let big = dir.path().join("big.log");
+    let mut content = "[2026-01-01T00:00:00Z] filler log line\n".repeat(4000);
+    content.push_str("tail-a\ntail-b\ntail-c\n");
+    std::fs::write(&big, content).unwrap();
+    let tail = service::read_file_tail(&big, 64 * 1024).unwrap();
+    let lines: Vec<&str> = tail.trim().split('\n').collect();
+    assert_eq!(lines[lines.len() - 3..], ["tail-a", "tail-b", "tail-c"]);
+}

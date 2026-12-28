@@ -13,8 +13,8 @@ export {
 export type { CurrentCCTDeps, CurrentCCTOptions, CurrentCCTResult } from './daylightSimulation/currentCct.js';
 export { calculateCurrentCCT } from './daylightSimulation/currentCct.js';
 export * as curves from './daylightSimulation/curves/index.js';
-export type { Location } from './daylightSimulation/geoipUtil.js';
-export { getLocationFromIP } from './daylightSimulation/geoipUtil.js';
+export type { Location, LookupLocationOptions } from './daylightSimulation/geoipUtil.js';
+export { geoipCachePath, getLocationFromIP, lookupLocationFromIP } from './daylightSimulation/geoipUtil.js';
 export type { GraphScheduleOptions } from './daylightSimulation/graphSchedule.js';
 export { graphSchedule } from './daylightSimulation/graphSchedule.js';
 export { interpolateMaxLux, parseMaxLuxMap } from './daylightSimulation/mathUtil.js';

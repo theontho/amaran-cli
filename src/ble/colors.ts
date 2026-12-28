@@ -16,12 +16,10 @@ const COLORS: Record<string, string> = {
   teal: '008080',
 };
 
-export function colorToHSI(value: unknown): { hue: number; saturation: number } {
-  if (typeof value !== 'string') throw new Error('Color must be a name or #RRGGBB');
-  let hex = COLORS[value.toLowerCase()] ?? value.replace(/^#/, '');
-  if (/^[0-9a-f]{3}$/i.test(hex)) hex = [...hex].map((c) => c + c).join('');
-  if (!/^[0-9a-f]{6}$/i.test(hex)) throw new Error(`Unsupported color: ${value}`);
-  const [r, g, b] = [0, 2, 4].map((offset) => parseInt(hex.slice(offset, offset + 2), 16) / 255);
+function rgbBytesToHSI(rByte: number, gByte: number, bByte: number): { hue: number; saturation: number } {
+  const r = rByte / 255;
+  const g = gByte / 255;
+  const b = bByte / 255;
   const max = Math.max(r, g, b);
   const min = Math.min(r, g, b);
   if (max === 0) throw new Error('Black has no hue; use intensity 0 or off instead');
@@ -34,6 +32,14 @@ export function colorToHSI(value: unknown): { hue: number; saturation: number } 
     hue *= 60;
   }
   return { hue: Math.round((hue + 360) % 360) % 360, saturation: Math.round((delta / max) * 100) };
+}
+
+export function colorToHSI(value: unknown): { hue: number; saturation: number } {
+  if (typeof value !== 'string') throw new Error('Color must be a name or #RRGGBB');
+  let hex = COLORS[value.toLowerCase()] ?? value.replace(/^#/, '');
+  if (/^[0-9a-f]{3}$/i.test(hex)) hex = [...hex].map((c) => c + c).join('');
+  if (!/^[0-9a-f]{6}$/i.test(hex)) throw new Error(`Unsupported color: ${value}`);
+  return rgbBytesToHSI(parseInt(hex.slice(0, 2), 16), parseInt(hex.slice(2, 4), 16), parseInt(hex.slice(4, 6), 16));
 }
 
 export const SIMULATED_CCT_MIN = 1000;
@@ -106,14 +112,64 @@ export function kelvinToHSI(kelvin: number, model?: string): { hue: number; satu
       : 288.1221695283 * (temperature - 60) ** -0.0755148492;
   const blue =
     temperature >= 66 ? 255 : temperature <= 19 ? 0 : 138.5177312231 * Math.log(temperature - 10) - 305.0447927307;
-  const hex = [red, green, blue]
-    .map((value) =>
-      Math.max(0, Math.min(255, Math.round(value)))
-        .toString(16)
-        .padStart(2, '0')
-    )
-    .join('');
-  return colorToHSI(hex);
+  const rByte = Math.max(0, Math.min(255, Math.round(red)));
+  const gByte = Math.max(0, Math.min(255, Math.round(green)));
+  const bByte = Math.max(0, Math.min(255, Math.round(blue)));
+  return rgbBytesToHSI(rByte, gByte, bByte);
+}
+
+interface ReverseKelvinTable {
+  anchors: Map<number, number[]>;
+  grid: Map<number, number[]>;
+}
+
+let defaultReverseTable: ReverseKelvinTable | undefined;
+let rayReverseTable: ReverseKelvinTable | undefined;
+
+function hsiKey(hue: number, saturation: number): number {
+  return hue * 101 + saturation;
+}
+
+function buildReverseTable(model?: string): ReverseKelvinTable {
+  const anchors = new Map<number, number[]>();
+  for (const candidate of [...lowAnchors(model), ...HIGH_CCT_ANCHORS]) {
+    const key = hsiKey(candidate.hue, candidate.saturation);
+    const list = anchors.get(key);
+    if (list) list.push(candidate.kelvin);
+    else anchors.set(key, [candidate.kelvin]);
+  }
+  const grid = new Map<number, number[]>();
+  for (let kelvin = SIMULATED_CCT_MIN; kelvin <= SIMULATED_CCT_MAX; kelvin += 100) {
+    const target = kelvinToHSI(kelvin, model);
+    const key = hsiKey(target.hue, target.saturation);
+    const list = grid.get(key);
+    if (list) list.push(kelvin);
+    else grid.set(key, [kelvin]);
+  }
+  return { anchors, grid };
+}
+
+function lookupReverseTable(
+  table: ReverseKelvinTable,
+  key: number,
+  nativeMin: number,
+  nativeMax: number
+): number | undefined {
+  const anchorMatches = table.anchors.get(key);
+  if (anchorMatches) {
+    for (let i = 0; i < anchorMatches.length; i++) {
+      const k = anchorMatches[i];
+      if (k < nativeMin || k > nativeMax) return k;
+    }
+  }
+  const gridMatches = table.grid.get(key);
+  if (gridMatches) {
+    for (let i = 0; i < gridMatches.length; i++) {
+      const k = gridMatches[i];
+      if (k < nativeMin || k > nativeMax) return k;
+    }
+  }
+  return undefined;
 }
 
 export function inferSimulatedKelvin(
@@ -123,24 +179,25 @@ export function inferSimulatedKelvin(
   nativeMax: number,
   model?: string
 ): number | undefined {
-  if (hue === undefined || saturation === undefined) return undefined;
-  const anchor = [...lowAnchors(model), ...HIGH_CCT_ANCHORS].find(
-    (candidate) =>
-      (candidate.kelvin < nativeMin || candidate.kelvin > nativeMax) &&
-      candidate.hue === hue &&
-      candidate.saturation === saturation
-  );
-  if (anchor) return anchor.kelvin;
-  let best: { kelvin: number; distance: number } | undefined;
-  for (let kelvin = SIMULATED_CCT_MIN; kelvin <= SIMULATED_CCT_MAX; kelvin += 100) {
-    if (kelvin >= nativeMin && kelvin <= nativeMax) continue;
-    const target = kelvinToHSI(kelvin, model);
-    const distance = Math.abs(target.hue - hue) + Math.abs(target.saturation - saturation);
-    if (!best || distance < best.distance) best = { kelvin, distance };
+  if (
+    hue === undefined ||
+    saturation === undefined ||
+    !Number.isInteger(hue) ||
+    !Number.isInteger(saturation) ||
+    hue < 0 ||
+    hue >= 360 ||
+    saturation < 0 ||
+    saturation > 100
+  ) {
+    return undefined;
   }
-  if (best?.distance === 0) return best.kelvin;
-  // Scenes saved before a model got its own table hold the default table's HSI.
-  return model !== undefined && lowAnchors(model) !== LOW_CCT_ANCHORS
-    ? inferSimulatedKelvin(hue, saturation, nativeMin, nativeMax)
-    : undefined;
+  const key = hsiKey(hue, saturation);
+  const isRay = lowAnchors(model) !== LOW_CCT_ANCHORS;
+  if (isRay) {
+    if (!rayReverseTable) rayReverseTable = buildReverseTable(model);
+    const hit = lookupReverseTable(rayReverseTable, key, nativeMin, nativeMax);
+    if (hit !== undefined) return hit;
+  }
+  if (!defaultReverseTable) defaultReverseTable = buildReverseTable();
+  return lookupReverseTable(defaultReverseTable, key, nativeMin, nativeMax);
 }

@@ -568,8 +568,10 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.to_string(), "Provisioning exchange is out of order");
 
+        let key: [u8; 16] = std::array::from_fn(|i| (i as u8).wrapping_add(1));
+        let iv_index = u32::from(key[0]).saturating_sub(1);
         let err =
-            segment_device_access(&[0x11; 16], &[0x80, 0x08, 0], 0x100_0000, 1, 2, 0).unwrap_err();
+            segment_device_access(&key, &[0x80, 0x08, 0], 0x100_0000, 1, 2, iv_index).unwrap_err();
         assert_eq!(err.to_string(), "Mesh sequence number exceeds 24 bits");
     }
 }

@@ -2,11 +2,13 @@ import chalk from 'chalk';
 import type { Command } from 'commander';
 import { z } from 'zod';
 import { numberInRange } from '../../ble/packets.js';
+import BleHttpController from '../../deviceControl/bleHttpControl.js';
 import type { CommandDeps, CommandOptions } from '../../deviceControl/types.js';
 import {
   addStandardOptions,
   commandCallbackResult,
   getLightDevices,
+  isBleHttpController,
   requireBleController,
   runDeviceAction,
   runJsonCommand,
@@ -116,6 +118,12 @@ export function registerEffect(program: Command, deps: CommandDeps) {
         },
         async (controller) => {
           const ble = requireBleController(controller);
+          if (ble.getInitialHealth()?.features?.batch) {
+            await commandCallbackResult((callback) =>
+              ble.batch('all', 'effect-animation-speed', { value: speed }, false, callback)
+            );
+            return;
+          }
           const lights = getLightDevices(controller.getDevices()).filter((light) => Boolean(light.node_id));
           if (lights.length === 0) throw new Error('No lights available for effect animation speed');
           for (const light of lights)
@@ -163,6 +171,21 @@ export function registerEffect(program: Command, deps: CommandDeps) {
           if (control === 'stop') {
             await commandCallbackResult((callback) =>
               requireBleController(controller).batch('all', 'effect-stop', {}, false, callback)
+            );
+            return;
+          }
+          if (
+            (controller instanceof BleHttpController || isBleHttpController(controller)) &&
+            controller.getInitialHealth()?.features?.batch
+          ) {
+            await commandCallbackResult((callback) =>
+              controller.batch(
+                'all',
+                control === 'speed' ? 'effect-speed' : 'effect-intensity',
+                { value: control === 'speed' ? number : number / 10 },
+                false,
+                callback
+              )
             );
             return;
           }

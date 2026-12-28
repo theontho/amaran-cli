@@ -1,7 +1,7 @@
 import type * as cheerio from 'cheerio';
 
 function cleanTableCell(text: string): string {
-  return text.replace(/\r/g, '').replace(/\n/g, ' ').trim().replace(/\|/g, '\\|');
+  return text.replace(/\r/g, '').replace(/\n/g, ' ').trim().replace(/\\/g, '\\\\').replace(/\|/g, '\\|');
 }
 
 export function extractTable($: cheerio.CheerioAPI, table: cheerio.Cheerio<any>): string {

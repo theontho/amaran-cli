@@ -2,6 +2,7 @@
 //! HTTP API. Every TypeScript callback `(success, message, data)` becomes a
 //! [`CmdResult`]: `Ok(data)` or `Err(message)`, where `None` data means `undefined`.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use reqwest::Method;
@@ -12,6 +13,50 @@ use crate::js::{self, encode_uri_component as enc};
 pub type Device = Map<String, Value>;
 pub type Data = Option<Value>;
 pub type CmdResult = Result<Data, String>;
+
+#[derive(Debug, Clone)]
+pub struct AutomaticBatchTarget {
+    pub key: String,
+    pub cct: f64,
+    pub intensity: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AutomaticBatchEntry {
+    pub ok: bool,
+    pub message: String,
+    pub data: Data,
+}
+
+/// Result of attempting to open the daemon's `/events` SSE stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SseConnectError {
+    /// Endpoint returned 404/405 (older daemon without SSE support).
+    Unsupported(u16),
+    /// Transient transport, timeout, or HTTP error.
+    Transient(String),
+}
+
+/// Outcome of a `POST /batch` call used by the MQTT bridge for fine-grained fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchPostError {
+    /// Some lights may already have changed on the mesh (`Partial batch failure` or delivery interrupted).
+    PartialOrInterrupted(String),
+    /// Rejected before mesh delivery (e.g. a single fixture disconnected or invalid for action).
+    PreDelivery(String),
+    /// Daemon unavailable, timed out, or queue full.
+    Unavailable(String),
+}
+
+impl std::fmt::Display for BatchPostError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PartialOrInterrupted(m) | Self::PreDelivery(m) | Self::Unavailable(m) => {
+                f.write_str(m)
+            }
+        }
+    }
+}
 
 pub const DEFAULT_BLE_URL: &str = "http://localhost:2708";
 const REQUEST_TIMEOUT_MS: u64 = 60_000;
@@ -75,31 +120,49 @@ fn error_or(value: &Value, fallback: &str) -> String {
     }
 }
 
+fn is_plain_http_loopback(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    parsed.host_str().is_some_and(|host| {
+        host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
+    })
+}
+
 pub struct BleHttp {
     base_url: String,
     api_key: Option<String>,
     client: reqwest::Client,
     devices: Vec<Device>,
     features: Map<String, Value>,
+    initial_health: Option<Value>,
 }
 
 impl BleHttp {
     pub fn new(base_url: &str, api_key: Option<String>) -> Self {
-        // The daemon is plain HTTP on loopback; TLS only matters if bleUrl points at https.
+        let base_url = trim_trailing_slashes(base_url).to_string();
+        // The daemon is plain HTTP on loopback; TLS only matters for https or non-loopback
+        // http:// reverse proxies that may redirect to https://.
         // ring keeps the binary small and builds without a C toolchain (aws-lc-rs needs one).
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         // Node's fetch ignores proxy environment variables; so does this client.
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        // Skip system TLS root loading only for plain-HTTP loopback URLs.
+        let mut builder = reqwest::Client::builder().no_proxy();
+        if is_plain_http_loopback(&base_url) {
+            builder = builder.tls_certs_only([]);
+        }
+        let client = builder.build().unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            base_url: trim_trailing_slashes(base_url).to_string(),
+            base_url,
             api_key,
             client,
             devices: Vec::new(),
             features: Map::new(),
+            initial_health: None,
         }
     }
 
@@ -113,8 +176,16 @@ impl BleHttp {
         &self.devices
     }
 
+    pub fn initial_health(&self) -> Option<&Value> {
+        self.initial_health.as_ref()
+    }
+
     fn has(&self, feature: &str) -> bool {
         self.features.get(feature) == Some(&Value::Bool(true))
+    }
+
+    pub fn has_feature(&self, feature: &str) -> bool {
+        self.has(feature)
     }
 
     // -----------------------------------------------------------------------------------------
@@ -131,13 +202,13 @@ impl BleHttp {
             .await
     }
 
-    async fn request_with_timeout(
+    async fn request_with_status(
         &self,
         path: &str,
         method: Method,
         body: Option<&Value>,
         timeout_ms: u64,
-    ) -> Result<Value, String> {
+    ) -> Result<(u16, Value), (Option<u16>, String)> {
         let url = format!("{}{}", self.base_url, path);
         let mut builder = self.client.request(method, &url);
         if let Some(body) = body {
@@ -158,46 +229,65 @@ impl BleHttp {
             .await
         {
             Err(_) => {
-                return Err(format!(
-                    "BLE backend request timed out after {timeout_ms}ms: {url}"
+                return Err((
+                    None,
+                    format!("BLE backend request timed out after {timeout_ms}ms: {url}"),
                 ));
             }
             Ok(Err(error)) if error.is_builder() => {
-                return Err(format!(
-                    "Unable to reach BLE backend at {url}: Failed to parse URL from {url}"
+                return Err((
+                    None,
+                    format!("Unable to reach BLE backend at {url}: Failed to parse URL from {url}"),
                 ));
             }
             Ok(Err(_)) => {
-                return Err(format!(
-                    "Unable to reach BLE backend at {url}. Make sure the BLE service is running."
+                return Err((
+                    None,
+                    format!(
+                        "Unable to reach BLE backend at {url}. Make sure the BLE service is running."
+                    ),
                 ));
             }
             Ok(Ok(pair)) => pair,
         };
-        let raw = if status.as_u16() == 204 && raw.is_empty() {
+        let code = status.as_u16();
+        let raw = if code == 204 && raw.is_empty() {
             "{\"ok\":true}".to_string()
         } else {
             raw
         };
         if raw.is_empty() {
-            return Err(format!(
-                "Empty JSON response from BLE backend ({}) at {url}",
-                status.as_u16()
+            return Err((
+                Some(code),
+                format!("Empty JSON response from BLE backend ({code}) at {url}"),
             ));
         }
         let data = js::parse_json(&raw).map_err(|error| {
-            format!(
-                "Invalid JSON response from BLE backend ({}) at {url}: {error}",
-                status.as_u16()
+            (
+                Some(code),
+                format!("Invalid JSON response from BLE backend ({code}) at {url}: {error}"),
             )
         })?;
         if !status.is_success() {
-            return Err(error_or(
-                &data,
-                &format!("BLE backend HTTP {}", status.as_u16()),
+            return Err((
+                Some(code),
+                error_or(&data, &format!("BLE backend HTTP {code}")),
             ));
         }
-        Ok(data)
+        Ok((code, data))
+    }
+
+    async fn request_with_timeout(
+        &self,
+        path: &str,
+        method: Method,
+        body: Option<&Value>,
+        timeout_ms: u64,
+    ) -> Result<Value, String> {
+        self.request_with_status(path, method, body, timeout_ms)
+            .await
+            .map(|(_, data)| data)
+            .map_err(|(_, msg)| msg)
     }
 
     async fn refresh_devices(&mut self) -> Result<(), String> {
@@ -266,6 +356,7 @@ impl BleHttp {
         }
         self.features = features;
         self.devices = devices;
+        self.initial_health = Some(response);
         Ok(())
     }
 
@@ -351,8 +442,22 @@ impl BleHttp {
         if !self.supports_command(command) {
             return Err(UNSUPPORTED_MESSAGE.into());
         }
-        if self.has("batch") && command != "toggle" {
-            return self.batch(json!("all"), command, body, false).await;
+        if self.has("batch") {
+            if command != "toggle" {
+                return self.batch(json!("all"), command, body, false).await;
+            }
+            match self.batch(json!("all"), command, body.clone(), false).await {
+                Ok(data) => return Ok(data),
+                Err(message) => {
+                    if message.contains("delivery interrupted")
+                        || message.contains("Partial batch failure")
+                        || message.starts_with("Unable to reach BLE backend")
+                        || message.starts_with("BLE backend request timed out")
+                    {
+                        return Err(message);
+                    }
+                }
+            }
         }
         let targets: Vec<(String, String)> = self
             .devices
@@ -440,6 +545,54 @@ impl BleHttp {
         Ok(response.get("result").cloned())
     }
 
+    pub async fn open_events_stream(&self) -> Result<reqwest::Response, SseConnectError> {
+        let url = format!("{}/events", self.base_url);
+        let mut builder = self
+            .client
+            .get(&url)
+            .header("accept", "text/event-stream")
+            .header("cache-control", "no-cache");
+        if let Some(key) = self.api_key.as_deref().filter(|k| !k.is_empty()) {
+            builder = builder.header("authorization", format!("Bearer {key}"));
+        }
+        let response = tokio::time::timeout(Duration::from_secs(10), builder.send())
+            .await
+            .map_err(|_| {
+                SseConnectError::Transient(format!(
+                    "Timed out connecting to BLE SSE stream at {url}"
+                ))
+            })?
+            .map_err(|err| {
+                SseConnectError::Transient(format!(
+                    "Unable to connect to BLE SSE stream at {url}: {err}"
+                ))
+            })?;
+        let status = response.status();
+        if status.as_u16() == 404 || status.as_u16() == 405 {
+            return Err(SseConnectError::Unsupported(status.as_u16()));
+        }
+        if !status.is_success() {
+            return Err(SseConnectError::Transient(format!(
+                "BLE SSE stream HTTP {}",
+                status.as_u16()
+            )));
+        }
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !content_type
+            .to_ascii_lowercase()
+            .contains("text/event-stream")
+        {
+            return Err(SseConnectError::Transient(format!(
+                "BLE SSE stream unexpected content-type: {content_type}"
+            )));
+        }
+        Ok(response)
+    }
+
     pub async fn post_light_action(&self, key: &str, action: &str, body: Value) -> CmdResult {
         let path = format!("/lights/{}/{action}", enc(key));
         let response = self.request(&path, Method::POST, Some(&body)).await?;
@@ -447,6 +600,51 @@ impl BleHttp {
             return Err(error_or(&response, "BLE backend returned an error"));
         }
         Ok(response.get("result").cloned())
+    }
+
+    pub async fn post_batch(
+        &self,
+        targets: &[String],
+        action: &str,
+        args: Value,
+        broadcast: bool,
+    ) -> Result<Data, BatchPostError> {
+        let body = json!({
+            "targets": targets,
+            "action": action,
+            "args": args,
+            "broadcast": broadcast,
+        });
+        match self
+            .request_with_status("/batch", Method::POST, Some(&body), REQUEST_TIMEOUT_MS)
+            .await
+        {
+            Ok((_, response)) => {
+                if !ok_true(&response) {
+                    let msg = error_or(&response, "BLE backend returned an error");
+                    if msg.contains("Partial batch failure")
+                        || msg.contains("Batch delivery interrupted")
+                    {
+                        return Err(BatchPostError::PartialOrInterrupted(msg));
+                    }
+                    return Err(BatchPostError::PreDelivery(msg));
+                }
+                Ok(response.get("result").cloned())
+            }
+            Err((status, msg)) => {
+                if msg.contains("Partial batch failure")
+                    || msg.contains("Batch delivery interrupted")
+                {
+                    Err(BatchPostError::PartialOrInterrupted(msg))
+                } else if matches!(status, Some(400 | 404 | 405))
+                    && !msg.contains("BLE command queue is full")
+                {
+                    Err(BatchPostError::PreDelivery(msg))
+                } else {
+                    Err(BatchPostError::Unavailable(msg))
+                }
+            }
+        }
     }
 
     pub async fn disconnect_light(&self, node_id: &str) -> CmdResult {
@@ -591,6 +789,92 @@ impl BleHttp {
         Ok((message, result.cloned()))
     }
 
+    /// Batched circadian write via `POST /auto-cct` when the daemon advertises
+    /// `features.automaticCctBatch`. Returns `Ok(None)` on older daemons so
+    /// callers can fall back to per-light `/lights/:id/auto-cct`.
+    pub async fn apply_automatic_cct_batch(
+        &self,
+        targets: &[AutomaticBatchTarget],
+    ) -> Result<Option<HashMap<String, AutomaticBatchEntry>>, String> {
+        if !self.has("automaticCctBatch") || targets.is_empty() {
+            return Ok(None);
+        }
+        let mut payload_targets = Vec::with_capacity(targets.len());
+        for target in targets {
+            let mut item = obj(cct_body(target.cct, Some(target.intensity))?);
+            item.insert("key".into(), json!(target.key));
+            payload_targets.push(Value::Object(item));
+        }
+        let body = json!({ "targets": payload_targets });
+        let response = self.request("/auto-cct", Method::POST, Some(&body)).await?;
+        if !ok_true(&response) {
+            return Err(error_or(&response, "Automatic CCT batch failed"));
+        }
+        let results_map = field(&response, "result")
+            .and_then(|r| field(r, "results"))
+            .and_then(Value::as_object)
+            .ok_or_else(|| zod_type_error("object", field(&response, "result"), &[]))?;
+
+        let has_applied = results_map.values().any(|entry| {
+            entry.get("error").is_none() && entry.get("skipped") == Some(&Value::Bool(false))
+        });
+        if has_applied && field(&response, "verified") != Some(&Value::Bool(true)) {
+            return Err("Automatic CCT was not verified".into());
+        }
+
+        let mut out = HashMap::with_capacity(targets.len());
+        for target in targets {
+            let Some(entry) = results_map.get(&target.key) else {
+                out.insert(
+                    target.key.clone(),
+                    AutomaticBatchEntry {
+                        ok: false,
+                        message: format!("Missing automatic CCT result for {}", target.key),
+                        data: None,
+                    },
+                );
+                continue;
+            };
+            if let Some(error) = entry.get("error").and_then(Value::as_str) {
+                out.insert(
+                    target.key.clone(),
+                    AutomaticBatchEntry {
+                        ok: false,
+                        message: error.to_string(),
+                        data: None,
+                    },
+                );
+                continue;
+            }
+            let message = parse_automatic_result(Some(entry))?;
+            let skipped = entry.get("skipped") == Some(&Value::Bool(true));
+            if !skipped {
+                let state = state_record(entry.get("state"))?;
+                let strategy = entry.get("strategy").and_then(Value::as_str);
+                let mode = state.get("mode").and_then(Value::as_str);
+                let is_num = |k: &str| state.get(k).is_some_and(Value::is_number);
+                let invalid = match strategy {
+                    Some("cct") => mode != Some("cct") || !is_num("cct"),
+                    Some("hsi") => mode != Some("hsi") || !is_num("hue") || !is_num("sat"),
+                    Some("off") => state.get("sleep") != Some(&Value::Bool(true)),
+                    _ => false,
+                };
+                if invalid {
+                    return Err("Automatic color-temperature control returned invalid state".into());
+                }
+            }
+            out.insert(
+                target.key.clone(),
+                AutomaticBatchEntry {
+                    ok: true,
+                    message,
+                    data: Some(entry.clone()),
+                },
+            );
+        }
+        Ok(Some(out))
+    }
+
     pub async fn set_cct_and_intensity_for_all_lights(
         &self,
         cct: f64,
@@ -634,6 +918,89 @@ impl BleHttp {
     pub async fn set_color_for_all_lights(&self, color: &str, intensity: Option<f64>) -> CmdResult {
         let body = with_brightness(json!({ "color": color }), intensity)?;
         self.post_each_light_command("color", body).await
+    }
+
+    pub fn get_device_capabilities(&self, node_id: &str) -> CmdResult {
+        let Some(device) = self.devices.iter().find(|d| {
+            d.get("node_id").and_then(Value::as_str) == Some(node_id)
+                || d.get("id").and_then(Value::as_str) == Some(node_id)
+        }) else {
+            return Err(format!("Device \"{node_id}\" not found"));
+        };
+        let mut merged = device.clone();
+        if let Some(Value::Object(caps)) = device.get("capabilities") {
+            for (k, v) in caps {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        Ok(Some(json!({ "data": merged })))
+    }
+
+    pub async fn get_bulk_node_configs(
+        &self,
+        devices: &[Device],
+    ) -> Result<Option<HashMap<String, Map<String, Value>>>, String> {
+        let active_count = devices
+            .iter()
+            .filter(|device| {
+                device.get("disconnected") != Some(&Value::Bool(true))
+                    && device
+                        .get("node_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| !id.is_empty())
+            })
+            .count();
+        if !self.has("state") || !self.has("dashboardStatus") || active_count <= 1 {
+            return Ok(None);
+        }
+        let status = match self.request("/dashboard/status", Method::GET, None).await {
+            Ok(response) => {
+                if !ok_true(&response) {
+                    return Ok(None);
+                }
+                response.get("result").cloned()
+            }
+            Err(message) => {
+                if message.starts_with("Unable to reach BLE backend")
+                    || message.starts_with("BLE backend request timed out")
+                {
+                    return Err(message);
+                }
+                return Ok(None);
+            }
+        };
+        let lighting = status
+            .as_ref()
+            .and_then(|value| field(value, "lighting"))
+            .and_then(Value::as_object);
+        let mut configs = HashMap::new();
+
+        for device in devices {
+            if device.get("disconnected") == Some(&Value::Bool(true)) {
+                continue;
+            }
+            let Some(node_id) = device
+                .get("node_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            else {
+                continue;
+            };
+            if let Some(raw_state) = lighting.and_then(|map| map.get(node_id)) {
+                let mut merged = device.clone();
+                if let Some(Value::Object(caps)) = device.get("capabilities") {
+                    for (k, v) in caps {
+                        merged.insert(k.clone(), v.clone());
+                    }
+                }
+                for (k, v) in state_record(Some(raw_state))? {
+                    merged.insert(k, v);
+                }
+                configs.insert(node_id.to_string(), merged);
+            }
+        }
+
+        Ok(Some(configs))
     }
 
     pub async fn get_node_config(&self, node_id: &str) -> CmdResult {
@@ -1587,5 +1954,42 @@ mod tests {
         assert_eq!(record["work_mode"], json!("effect"));
         assert_eq!(record["effect_type"], json!("fire"));
         assert!(state_record(Some(&json!({"sleep": false}))).is_err());
+    }
+
+    #[test]
+    fn detects_plain_http_loopback_urls() {
+        for loopback in [
+            "http://localhost",
+            "http://localhost:2708",
+            "HTTP://LOCALHOST:2708/api",
+            "  http://127.0.0.1:2708 ",
+            "http://127.0.0.1",
+            "http://[::1]",
+            "http://[::1]:2708",
+            "http://[0:0:0:0:0:0:0:1]:2708",
+        ] {
+            assert!(
+                is_plain_http_loopback(loopback),
+                "expected loopback for {loopback}"
+            );
+        }
+        for non_loopback in [
+            "https://localhost:2708",
+            "HTTPS://127.0.0.1:2708",
+            "https://[::1]:2708",
+            "http://proxy.example.com",
+            "http://proxy.example.com:2708",
+            "http://192.168.1.50:2708",
+            "http://localhost.example.com:2708",
+            "http://127.0.0.1.example.com:2708",
+            "http://localhost@evil.example.com:2708",
+            "not-a-url",
+            "",
+        ] {
+            assert!(
+                !is_plain_http_loopback(non_loopback),
+                "expected non-loopback for {non_loopback}"
+            );
+        }
     }
 }

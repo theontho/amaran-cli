@@ -3,7 +3,6 @@ import chalk from 'chalk';
 import type { Command } from 'commander';
 import { DEFAULT_CURVE } from '../../daylightSimulation/constants.js';
 import { parsePositiveStrictNumber } from '../../daylightSimulation/parseUtils.js';
-import { textSchedule } from '../../daylightSimulation/textSchedule.js';
 import type { CommandDeps, CommandOptions } from '../../deviceControl/types.js';
 import { addDaylightScheduleOptions, buildScheduleOrExit, parseCliNumberOrExit } from './scheduleHelpers.js';
 
@@ -35,17 +34,20 @@ function handlePrintSchedule(deps: CommandDeps) {
   return async (options: CommandOptions & ScheduleCommandOptions & { csv?: boolean; output?: string }) => {
     const intervalMinutes = parseCliNumberOrExit(options.interval ?? '30', 'Interval', parsePositiveStrictNumber);
 
-    const schedule = await buildScheduleOrExit(deps, {
-      lat: options.lat,
-      lon: options.lon,
-      date: options.date,
-      intervalMinutes,
-      curves: options.curve,
-      includeSpecialTimes: true,
-      cloudCover: options.cloudCover,
-      precipitation: options.precipitation,
-      maxLux: options.maxLux,
-    });
+    const [schedule, { textSchedule }] = await Promise.all([
+      buildScheduleOrExit(deps, {
+        lat: options.lat,
+        lon: options.lon,
+        date: options.date,
+        intervalMinutes,
+        curves: options.curve,
+        includeSpecialTimes: true,
+        cloudCover: options.cloudCover,
+        precipitation: options.precipitation,
+        maxLux: options.maxLux,
+      }),
+      import('../../daylightSimulation/textSchedule.js'),
+    ]);
 
     const output = textSchedule(schedule, {
       csv: options.csv,

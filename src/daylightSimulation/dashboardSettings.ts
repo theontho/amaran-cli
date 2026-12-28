@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { type Config, ConfigSchema } from '../config.js';
 import { parseCurveType } from './cctUtil.js';
 import {
+  invalidateCircadianServiceCache,
   isServiceLoaded,
   isSystemdTimerActive,
   parseInteger,
@@ -98,6 +99,7 @@ export async function updateCircadianDashboardSettings(value: unknown, deps: Cir
     };
   }
   deps.saveConfig(ConfigSchema.parse(config));
+  invalidateCircadianServiceCache();
   if (daemon) return;
 
   const homeDir = deps.homeDir ?? homedir();

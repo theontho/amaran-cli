@@ -34,6 +34,8 @@ export interface MakeScheduleOptions {
   bufferMinutes?: number;
   startTime?: Date;
   endTime?: Date;
+  /** Compress the day (`nightEnd`..`night`) into this many uniform steps in a single call. */
+  simulationSteps?: number;
   cloudCover?: string | number; // 0-1 or '50%'
   precipitation?: string; // 'none', 'rain', 'snow'
   maxLuxLimit?: number; // Simulation peak in lux
@@ -51,8 +53,9 @@ export class ScheduleMaker {
   }
 
   async makeSchedule(options: MakeScheduleOptions): Promise<Schedule> {
-    const { getLocationFromIP } = await import('./geoipUtil.js');
+    const geoipUtil = await import('./geoipUtil.js');
     const { calculateCCT, CurveType, parseCurveType } = await import('./cctUtil.js');
+    const { SolarDayCache } = await import('./solarCache.js');
     const SunCalc = (await import('suncalc')).default;
     const { getTimes } = SunCalc;
     const { loadConfig } = this.deps;
@@ -84,14 +87,22 @@ export class ScheduleMaker {
 
     if (lat === undefined || lon === undefined) {
       try {
-        const res = await fetch('https://api.ipify.org?format=json', {
-          signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS),
-        });
-        const data = await res.json();
-        const location = getLocationFromIP(data.ip);
-        if (!location || !location.ll) throw new Error('Could not determine location');
-        [lat, lon] = location.ll;
-        source = `geoip (${data.ip})`;
+        const lookupFn = Object.hasOwn(geoipUtil, 'lookupLocationFromIP') ? geoipUtil.lookupLocationFromIP : undefined;
+        if (typeof lookupFn === 'function') {
+          const location = await lookupFn();
+          if (!location || !location.ll) throw new Error('Could not determine location');
+          [lat, lon] = location.ll;
+          source = `geoip (${location.ip || 'auto'})`;
+        } else {
+          const res = await fetch('https://api.ipify.org?format=json', {
+            signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS),
+          });
+          const data = await res.json();
+          const location = geoipUtil.getLocationFromIP(data.ip);
+          if (!location || !location.ll) throw new Error('Could not determine location');
+          [lat, lon] = location.ll;
+          source = `geoip (${data.ip})`;
+        }
       } catch (_err) {
         throw new Error('Could not determine location. Use --lat and --lon to specify manually.');
       }
@@ -146,8 +157,21 @@ export class ScheduleMaker {
     // Determine generation bounds
     let genStart = options.startTime;
     let genEnd = options.endTime;
+    let intervalMs = (options.intervalMinutes ?? 30) * 60 * 1000;
 
-    if (!genStart || !genEnd) {
+    if (options.simulationSteps !== undefined) {
+      if (!Number.isFinite(options.simulationSteps) || options.simulationSteps <= 0) {
+        throw new Error('Simulation steps must be a positive finite number');
+      }
+      const nightEnd = times.nightEnd;
+      const night = times.night;
+      if (!nightEnd || !night || Number.isNaN(nightEnd.getTime()) || Number.isNaN(night.getTime())) {
+        throw new Error('Night times unavailable for this location/date');
+      }
+      genStart = nightEnd;
+      genEnd = night;
+      intervalMs = (night.getTime() - nightEnd.getTime()) / options.simulationSteps;
+    } else if (!genStart || !genEnd) {
       const rangeTimes = Array.from(specialTimesMap.entries())
         .filter(([_, key]) => key !== 'nadir')
         .map(([t, _]) => t);
@@ -162,7 +186,10 @@ export class ScheduleMaker {
       if (!genEnd) genEnd = new Date(maxTime + bufferMs);
     }
 
-    const intervalMs = (options.intervalMinutes ?? 30) * 60 * 1000;
+    if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
+      throw new Error('Schedule interval must be a positive finite number');
+    }
+
     const allTimeStamps = new Set<number>();
 
     // Add intervals
@@ -210,13 +237,18 @@ export class ScheduleMaker {
       throw new Error('Location is required for schedule points');
     }
 
+    const solarCache = new SolarDayCache(lat, lon);
+    solarCache.seed(date, times);
+    const resolvedCurves = curveTypes.map((curve) => ({ key: curve, type: CurveType[curve] }));
+
     const points: SchedulePoint[] = uniqueTimes.map((t) => {
       const currentTime = new Date(t);
       const values = new Map<string, CCTResult>();
+      const solarContext = solarCache.pointContext(currentTime);
 
-      for (const curve of curveTypes) {
-        const result = calculateCCT(lat, lon, currentTime, cctOpts, CurveType[curve]);
-        values.set(curve, result);
+      for (const curve of resolvedCurves) {
+        const result = calculateCCT(lat, lon, currentTime, cctOpts, curve.type, solarContext);
+        values.set(curve.key, result);
       }
 
       const eventKey = specialTimesMap.get(t);

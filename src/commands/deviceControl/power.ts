@@ -10,10 +10,33 @@ import type {
 import {
   addStandardOptions,
   commandCallbackPromise,
+  commandCallbackResult,
   deviceDisplayName,
+  fetchAllLightStates,
   getLightDevicesOrReport,
   runDeviceAction,
 } from '../cmdUtils.js';
+
+function formatPowerLine(displayName: string, data: unknown): string {
+  // Handle potential nesting: { data: { data: false } } or { data: { sleep: false } }
+  let state = data;
+  if (state && typeof state === 'object' && 'data' in state) {
+    const innerData = (state as { data: unknown }).data;
+    if (typeof innerData === 'boolean') {
+      state = { sleep: innerData };
+    } else {
+      state = innerData;
+    }
+  }
+
+  // biome-ignore lint/suspicious/noExplicitAny: Data from server is dynamic
+  const s = state as any;
+  // sleep = true means OFF, sleep = false means ON
+  const sleepVal = typeof state === 'boolean' ? state : s?.sleep;
+  const status = sleepVal === undefined ? 'Unknown' : sleepVal ? 'OFF' : 'ON';
+
+  return `✓ ${displayName}: ${status}`;
+}
 
 export function registerPower(program: Command, deps: CommandDeps) {
   const { asyncCommand } = deps;
@@ -118,8 +141,25 @@ async function getPowerStatus(deps: CommandDeps, deviceQuery: string | undefined
       const lightDevices = getLightDevicesOrReport(controller);
       if (!lightDevices) return;
 
-      for (const device of lightDevices) {
-        await printPowerStatus(device, controller);
+      const fetched = await fetchAllLightStates(
+        controller,
+        lightDevices,
+        (bulk) => bulk,
+        (device) => commandCallbackResult((cb) => controller.getLightSleepStatus(device.node_id, cb))
+      );
+
+      for (const entry of fetched) {
+        const displayName = deviceDisplayName(entry.device);
+        if (entry.kind === 'disconnected') {
+          console.log(chalk.yellow(`⚠ ${displayName}: Disconnected (away)`));
+        } else if (entry.kind === 'unreachable') {
+          console.log(chalk.yellow(`⚠ ${displayName}: Unreachable (silent/cooling)`));
+        } else if (entry.kind === 'error') {
+          process.exitCode = 1;
+          console.error(chalk.red(`✗ ${displayName}: Failed to get status: ${entry.error.message}`));
+        } else {
+          console.log(chalk.green(formatPowerLine(displayName, entry.data)));
+        }
       }
     }
   );

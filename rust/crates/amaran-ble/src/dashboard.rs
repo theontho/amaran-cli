@@ -1,20 +1,26 @@
 //! Dashboard settings/status persistence, lux estimates and static web asset
 //! loading from disk (port of `dashboard.ts`).
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::SystemTime;
 
+use axum::body::Bytes;
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use amaran_mesh::colors::infer_simulated_kelvin_for;
+use amaran_mesh::crypto::cmac;
 use amaran_mesh::storage::atomic_json;
 use amaran_mesh::util::js_round;
 use amaran_mesh::{FanState, FixtureState, Mode};
 
 use crate::error::{BleError, Result};
-use crate::library::validate_saved_state;
+use crate::library::{same_fixture_state, validate_saved_state};
 
 pub const DASHBOARD_DIR_ENV: &str = "AMARAN_DASHBOARD_DIR";
 
@@ -81,56 +87,275 @@ pub fn embedded_dashboard_binary_asset(name: &str) -> Option<&'static [u8]> {
     }
 }
 
-/// Reads a binary static dashboard asset from disk, falling back to the
-/// embedded copy when no explicit dashboard directory is configured.
-pub fn read_dashboard_binary_asset(override_dir: Option<&Path>, name: &str) -> Result<Vec<u8>> {
-    let explicit = override_dir.is_some()
-        || std::env::var_os(DASHBOARD_DIR_ENV).is_some_and(|value| !value.is_empty());
-    let dir = match resolve_dashboard_dir(override_dir) {
-        Ok(dir) => dir,
-        Err(error) => {
-            return embedded_dashboard_binary_asset(name)
-                .map(|bytes| bytes.to_vec())
-                .ok_or(error);
-        }
+/// Cached static dashboard asset with a content-derived ETag and optional pre-compressed gzip payload.
+#[derive(Debug, Clone)]
+pub struct CachedDashboardAsset {
+    pub bytes: Arc<[u8]>,
+    pub text: Option<Arc<str>>,
+    pub etag: Arc<str>,
+    pub gzip: Option<Arc<[u8]>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AssetStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    ino: u64,
+}
+
+#[derive(Debug, Clone)]
+struct DiskAssetEntry {
+    path: PathBuf,
+    stamp: AssetStamp,
+    asset: CachedDashboardAsset,
+}
+
+const ASSET_CACHE_MAX: usize = 64;
+
+fn disk_asset_cache() -> &'static Mutex<Vec<DiskAssetEntry>> {
+    static CACHE: OnceLock<Mutex<Vec<DiskAssetEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn embedded_asset_cache() -> &'static Mutex<Vec<(String, CachedDashboardAsset)>> {
+    static CACHE: OnceLock<Mutex<Vec<(String, CachedDashboardAsset)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn compute_etag(bytes: &[u8]) -> Arc<str> {
+    let tag = cmac(&[0u8; 16], bytes);
+    let mut out = String::with_capacity(37);
+    out.push_str("W/\"");
+    for b in tag {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out.push('"');
+    Arc::from(out)
+}
+
+fn precompress_gzip(bytes: &[u8]) -> Option<Arc<[u8]>> {
+    let mut encoder = GzEncoder::new(Vec::with_capacity(bytes.len() / 2), Compression::default());
+    encoder.write_all(bytes).ok()?;
+    let compressed = encoder.finish().ok()?;
+    if compressed.len() < bytes.len() {
+        Some(Arc::from(compressed))
+    } else {
+        None
+    }
+}
+
+fn build_cached_asset(bytes: Vec<u8>, compressible: bool) -> Result<CachedDashboardAsset> {
+    let text = if compressible {
+        let s = String::from_utf8(bytes.clone())
+            .map_err(|e| BleError::msg(format!("Dashboard asset is not valid UTF-8: {e}")))?;
+        Some(Arc::<str>::from(s))
+    } else {
+        None
     };
-    let path = dir.join(name);
-    std::fs::read(&path).or_else(|error| {
-        if !explicit && let Some(embedded) = embedded_dashboard_binary_asset(name) {
-            return Ok(embedded.to_vec());
-        }
-        Err(BleError::msg(format!(
-            "Failed to read dashboard asset {}: {error}",
-            path.display()
-        )))
+    let etag = compute_etag(&bytes);
+    let gzip = if compressible {
+        precompress_gzip(&bytes)
+    } else {
+        None
+    };
+    Ok(CachedDashboardAsset {
+        bytes: Arc::from(bytes),
+        text,
+        etag,
+        gzip,
     })
 }
 
-/// Reads a static dashboard asset from disk on each request, so edits take
-/// effect on browser reload without recompiling. An explicit directory
-/// (`--dashboard-dir` or the environment variable) must hold the file; without
-/// one, a missing folder or file falls back to the embedded copy.
-pub fn read_dashboard_asset(override_dir: Option<&Path>, name: &str) -> Result<String> {
+fn stat_asset(path: &Path) -> std::io::Result<(AssetStamp, bool)> {
+    let meta = std::fs::metadata(path)?;
+    let modified = meta.modified().ok();
+    let racy = match modified {
+        Some(mtime) => {
+            let subsec = mtime
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0);
+            let window_ms: u128 = if subsec == 0 { 1100 } else { 25 };
+            let now = SystemTime::now();
+            let diff_ms = now
+                .duration_since(mtime)
+                .or_else(|e| Ok::<_, ()>(e.duration()))
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            diff_ms < window_ms
+        }
+        None => true,
+    };
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let ino = 0u64;
+    Ok((
+        AssetStamp {
+            modified,
+            len: meta.len(),
+            ino,
+        },
+        racy,
+    ))
+}
+
+fn cached_embedded(
+    name: &str,
+    bytes: &'static [u8],
+    compressible: bool,
+) -> Result<CachedDashboardAsset> {
+    let key = format!("{name}:{compressible}");
+    {
+        let cache = embedded_asset_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, asset)) = cache.iter().find(|(k, _)| *k == key) {
+            return Ok(asset.clone());
+        }
+    }
+    let asset = build_cached_asset(bytes.to_vec(), compressible)?;
+    let mut cache = embedded_asset_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !cache.iter().any(|(k, _)| *k == key) {
+        cache.push((key, asset.clone()));
+    }
+    Ok(asset)
+}
+
+fn read_cached_disk_asset(
+    path: &Path,
+    compressible: bool,
+) -> std::io::Result<Result<CachedDashboardAsset>> {
+    let (stamp, racy) = stat_asset(path)?;
+    if !racy {
+        let cache = disk_asset_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = cache.iter().find(|e| {
+            e.path == path && e.stamp == stamp && (!compressible || e.asset.text.is_some())
+        }) {
+            return Ok(Ok(entry.asset.clone()));
+        }
+    }
+    let bytes = std::fs::read(path)?;
+    let mut cache = disk_asset_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(entry) = cache
+        .iter_mut()
+        .find(|e| e.path == path && (!compressible || e.asset.text.is_some()))
+        && entry.asset.bytes.as_ref() == bytes.as_slice()
+    {
+        entry.stamp = stamp;
+        return Ok(Ok(entry.asset.clone()));
+    }
+    drop(cache);
+    let built = match build_cached_asset(bytes, compressible) {
+        Ok(asset) => asset,
+        Err(err) => return Ok(Err(err)),
+    };
+    let mut cache = disk_asset_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(entry) = cache.iter_mut().find(|e| e.path == path) {
+        entry.stamp = stamp;
+        entry.asset = built.clone();
+    } else {
+        if cache.len() >= ASSET_CACHE_MAX {
+            cache.remove(0);
+        }
+        cache.push(DiskAssetEntry {
+            path: path.to_path_buf(),
+            stamp,
+            asset: built.clone(),
+        });
+    }
+    Ok(Ok(built))
+}
+
+/// Reads a cached binary dashboard asset (with ETag) from disk, falling back to
+/// the embedded copy when no explicit dashboard directory is configured.
+pub fn read_dashboard_binary_asset_entry(
+    override_dir: Option<&Path>,
+    name: &str,
+) -> Result<CachedDashboardAsset> {
     let explicit = override_dir.is_some()
         || std::env::var_os(DASHBOARD_DIR_ENV).is_some_and(|value| !value.is_empty());
     let dir = match resolve_dashboard_dir(override_dir) {
         Ok(dir) => dir,
         Err(error) => {
-            return embedded_dashboard_asset(name)
-                .map(str::to_owned)
-                .ok_or(error);
+            return match embedded_dashboard_binary_asset(name) {
+                Some(bytes) => cached_embedded(name, bytes, false),
+                None => Err(error),
+            };
         }
     };
     let path = dir.join(name);
-    std::fs::read_to_string(&path).or_else(|error| {
-        if !explicit && let Some(embedded) = embedded_dashboard_asset(name) {
-            return Ok(embedded.to_owned());
+    match read_cached_disk_asset(&path, false) {
+        Ok(res) => res,
+        Err(error) => {
+            if !explicit && let Some(embedded) = embedded_dashboard_binary_asset(name) {
+                return cached_embedded(name, embedded, false);
+            }
+            Err(BleError::msg(format!(
+                "Failed to read dashboard asset {}: {error}",
+                path.display()
+            )))
         }
-        Err(BleError::msg(format!(
-            "Failed to read dashboard asset {}: {error}",
-            path.display()
-        )))
-    })
+    }
+}
+
+/// Reads a cached text dashboard asset (with ETag and pre-compressed gzip) from
+/// disk, invalidating immediately on file edits. Falls back to the embedded copy
+/// when no explicit dashboard directory is configured.
+pub fn read_dashboard_asset_entry(
+    override_dir: Option<&Path>,
+    name: &str,
+) -> Result<CachedDashboardAsset> {
+    let explicit = override_dir.is_some()
+        || std::env::var_os(DASHBOARD_DIR_ENV).is_some_and(|value| !value.is_empty());
+    let dir = match resolve_dashboard_dir(override_dir) {
+        Ok(dir) => dir,
+        Err(error) => {
+            return match embedded_dashboard_asset(name) {
+                Some(text) => cached_embedded(name, text.as_bytes(), true),
+                None => Err(error),
+            };
+        }
+    };
+    let path = dir.join(name);
+    match read_cached_disk_asset(&path, true) {
+        Ok(res) => res,
+        Err(error) => {
+            if !explicit && let Some(embedded) = embedded_dashboard_asset(name) {
+                return cached_embedded(name, embedded.as_bytes(), true);
+            }
+            Err(BleError::msg(format!(
+                "Failed to read dashboard asset {}: {error}",
+                path.display()
+            )))
+        }
+    }
+}
+
+/// Reads a binary static dashboard asset from disk, falling back to the
+/// embedded copy when no explicit dashboard directory is configured.
+pub fn read_dashboard_binary_asset(override_dir: Option<&Path>, name: &str) -> Result<Vec<u8>> {
+    Ok(read_dashboard_binary_asset_entry(override_dir, name)?
+        .bytes
+        .to_vec())
+}
+
+/// Reads a static dashboard asset from disk (cached by path/mtime/size so edits
+/// take effect immediately on reload). An explicit directory (`--dashboard-dir`
+/// or the environment variable) must hold the file; without one, a missing
+/// folder or file falls back to the embedded copy.
+pub fn read_dashboard_asset(override_dir: Option<&Path>, name: &str) -> Result<String> {
+    let entry = read_dashboard_asset_entry(override_dir, name)?;
+    Ok(entry.text.as_deref().unwrap_or_default().to_owned())
 }
 
 #[cfg(test)]
@@ -267,142 +492,210 @@ impl LuxSettings {
     }
 }
 
-/// Built-in 1 m modifier photometric curves from `docs/PHOTOMETRICS.md`, keyed by `(model, modifier)`.
-pub fn modifier_lux_for(model: &str, modifier: &str) -> Option<&'static LuxCalibration> {
+type LuxCurve = &'static [(f64, f64)];
+type ModifierCurve = ((&'static str, &'static str), LuxCurve);
+
+const BARE_CURVES: &[(&str, LuxCurve)] = &[
+    (
+        "200x",
+        &[
+            (2700.0, 4650.0),
+            (3200.0, 5650.0),
+            (4300.0, 5670.0),
+            (5600.0, 6700.0),
+            (6500.0, 5950.0),
+        ],
+    ),
+    (
+        "200x-s",
+        &[
+            (2700.0, 4930.0),
+            (3200.0, 5630.0),
+            (4300.0, 5980.0),
+            (5600.0, 6400.0),
+            (6500.0, 6060.0),
+        ],
+    ),
+    (
+        "150c",
+        &[
+            (1000.0, 1730.0),
+            (1200.0, 1930.0),
+            (1500.0, 2280.0),
+            (2000.0, 3400.0),
+            (2200.0, 4170.0),
+            (2400.0, 4280.0),
+            (2500.0, 4160.0),
+            (3200.0, 4610.0),
+            (4300.0, 5120.0),
+            (5600.0, 5300.0),
+            (7500.0, 5600.0),
+            (7600.0, 5090.0),
+            (9000.0, 4980.0),
+            (12000.0, 4850.0),
+            (16000.0, 4570.0),
+            (20000.0, 4360.0),
+        ],
+    ),
+    (
+        "ray-120c",
+        &[
+            (2300.0, 4770.0),
+            (3200.0, 6850.0),
+            (4300.0, 6770.0),
+            (5600.0, 6520.0),
+            (6500.0, 6370.0),
+            (10000.0, 5830.0),
+        ],
+    ),
+];
+
+const MODIFIER_CURVES: &[ModifierCurve] = &[
+    (
+        ("200x", "hyper-reflector"),
+        &[
+            (2700.0, 34600.0),
+            (3200.0, 42300.0),
+            (4300.0, 43100.0),
+            (5600.0, 51600.0),
+            (6500.0, 46800.0),
+        ],
+    ),
+    (
+        ("200x-s", "hyper-reflector"),
+        &[
+            (2700.0, 35000.0),
+            (3200.0, 40200.0),
+            (4300.0, 42600.0),
+            (5600.0, 45400.0),
+            (6500.0, 42900.0),
+        ],
+    ),
+    (
+        ("150c", "hyper-reflector"),
+        &[
+            (2500.0, 12380.0),
+            (3200.0, 13680.0),
+            (4300.0, 15110.0),
+            (5600.0, 15610.0),
+            (7500.0, 16510.0),
+        ],
+    ),
+    (
+        ("150c", "fresnel-2x-flood"),
+        &[
+            (2500.0, 13020.0),
+            (3200.0, 14420.0),
+            (4300.0, 15960.0),
+            (5600.0, 16580.0),
+            (7500.0, 17490.0),
+        ],
+    ),
+    (
+        ("150c", "fresnel-2x-spot"),
+        &[
+            (2500.0, 26340.0),
+            (3200.0, 29120.0),
+            (4300.0, 32300.0),
+            (5600.0, 33500.0),
+            (7500.0, 35300.0),
+        ],
+    ),
+    (
+        ("150c", "spotlight-se-19"),
+        &[
+            (2500.0, 18740.0),
+            (3200.0, 20470.0),
+            (4300.0, 22160.0),
+            (5600.0, 22330.0),
+            (7500.0, 23910.0),
+        ],
+    ),
+    (
+        ("150c", "spotlight-se-36"),
+        &[
+            (2500.0, 6150.0),
+            (3200.0, 6680.0),
+            (4300.0, 7210.0),
+            (5600.0, 7260.0),
+            (7500.0, 7760.0),
+        ],
+    ),
+    (
+        ("ray-120c", "octa-dome-30"),
+        &[
+            (2300.0, 1968.0),
+            (3200.0, 2497.0),
+            (4300.0, 2470.0),
+            (5600.0, 2378.0),
+            (6500.0, 2326.0),
+            (10000.0, 2128.0),
+        ],
+    ),
+    (
+        ("ray-120c", "mini-reflector"),
+        &[
+            (2300.0, 24500.0),
+            (3200.0, 35600.0),
+            (4300.0, 35400.0),
+            (5600.0, 34000.0),
+            (6500.0, 33300.0),
+            (10000.0, 30500.0),
+        ],
+    ),
+    (
+        ("ray-120c", "mini-fresnel-spot-15"),
+        &[
+            (2300.0, 29900.0),
+            (3200.0, 43100.0),
+            (4300.0, 42600.0),
+            (5600.0, 41100.0),
+            (6500.0, 40200.0),
+            (10000.0, 36800.0),
+        ],
+    ),
+    (
+        ("ray-120c", "mini-fresnel-flood-30"),
+        &[
+            (2300.0, 11540.0),
+            (3200.0, 16620.0),
+            (4300.0, 16480.0),
+            (5600.0, 15840.0),
+            (6500.0, 15520.0),
+            (10000.0, 14190.0),
+        ],
+    ),
+];
+
+fn lux_calibration_from_points(points: &[(f64, f64)]) -> LuxCalibration {
+    LuxCalibration::ByKelvin(
+        points
+            .iter()
+            .map(|&(kelvin, lux)| ((kelvin as u32).to_string(), JsNumber(lux)))
+            .collect(),
+    )
+}
+
+fn modifier_lux_map() -> &'static IndexMap<(&'static str, &'static str), LuxCalibration> {
     static MODIFIERS: std::sync::OnceLock<IndexMap<(&'static str, &'static str), LuxCalibration>> =
         std::sync::OnceLock::new();
-    let normalized = modifier.trim().to_ascii_lowercase();
-    if normalized == "bare" {
+    MODIFIERS.get_or_init(|| {
+        MODIFIER_CURVES
+            .iter()
+            .map(|&(key, points)| (key, lux_calibration_from_points(points)))
+            .collect()
+    })
+}
+
+/// Built-in 1 m modifier photometric curves from `docs/PHOTOMETRICS.md`, keyed by `(model, modifier)`.
+pub fn modifier_lux_for(model: &str, modifier: &str) -> Option<&'static LuxCalibration> {
+    let trimmed = modifier.trim();
+    if trimmed.eq_ignore_ascii_case("bare") {
         return default_lux_by_model().get(model);
     }
-    let map = MODIFIERS.get_or_init(|| {
-        let table = |points: &[(u32, f64)]| {
-            LuxCalibration::ByKelvin(
-                points
-                    .iter()
-                    .map(|(kelvin, lux)| (kelvin.to_string(), JsNumber(*lux)))
-                    .collect(),
-            )
-        };
-        IndexMap::from([
-            (
-                ("200x", "hyper-reflector"),
-                table(&[
-                    (2700, 34600.0),
-                    (3200, 42300.0),
-                    (4300, 43100.0),
-                    (5600, 51600.0),
-                    (6500, 46800.0),
-                ]),
-            ),
-            (
-                ("200x-s", "hyper-reflector"),
-                table(&[
-                    (2700, 35000.0),
-                    (3200, 40200.0),
-                    (4300, 42600.0),
-                    (5600, 45400.0),
-                    (6500, 42900.0),
-                ]),
-            ),
-            (
-                ("150c", "hyper-reflector"),
-                table(&[
-                    (2500, 12380.0),
-                    (3200, 13680.0),
-                    (4300, 15110.0),
-                    (5600, 15610.0),
-                    (7500, 16510.0),
-                ]),
-            ),
-            (
-                ("150c", "fresnel-2x-flood"),
-                table(&[
-                    (2500, 13020.0),
-                    (3200, 14420.0),
-                    (4300, 15960.0),
-                    (5600, 16580.0),
-                    (7500, 17490.0),
-                ]),
-            ),
-            (
-                ("150c", "fresnel-2x-spot"),
-                table(&[
-                    (2500, 26340.0),
-                    (3200, 29120.0),
-                    (4300, 32300.0),
-                    (5600, 33500.0),
-                    (7500, 35300.0),
-                ]),
-            ),
-            (
-                ("150c", "spotlight-se-19"),
-                table(&[
-                    (2500, 18740.0),
-                    (3200, 20470.0),
-                    (4300, 22160.0),
-                    (5600, 22330.0),
-                    (7500, 23910.0),
-                ]),
-            ),
-            (
-                ("150c", "spotlight-se-36"),
-                table(&[
-                    (2500, 6150.0),
-                    (3200, 6680.0),
-                    (4300, 7210.0),
-                    (5600, 7260.0),
-                    (7500, 7760.0),
-                ]),
-            ),
-            (
-                ("ray-120c", "octa-dome-30"),
-                table(&[
-                    (2300, 1968.0),
-                    (3200, 2497.0),
-                    (4300, 2470.0),
-                    (5600, 2378.0),
-                    (6500, 2326.0),
-                    (10000, 2128.0),
-                ]),
-            ),
-            (
-                ("ray-120c", "mini-reflector"),
-                table(&[
-                    (2300, 24500.0),
-                    (3200, 35600.0),
-                    (4300, 35400.0),
-                    (5600, 34000.0),
-                    (6500, 33300.0),
-                    (10000, 30500.0),
-                ]),
-            ),
-            (
-                ("ray-120c", "mini-fresnel-spot-15"),
-                table(&[
-                    (2300, 29900.0),
-                    (3200, 43100.0),
-                    (4300, 42600.0),
-                    (5600, 41100.0),
-                    (6500, 40200.0),
-                    (10000, 36800.0),
-                ]),
-            ),
-            (
-                ("ray-120c", "mini-fresnel-flood-30"),
-                table(&[
-                    (2300, 11540.0),
-                    (3200, 16620.0),
-                    (4300, 16480.0),
-                    (5600, 15840.0),
-                    (6500, 15520.0),
-                    (10000, 14190.0),
-                ]),
-            ),
-        ])
-    });
-    map.iter()
-        .find(|((m, mod_name), _)| *m == model && *mod_name == normalized)
+    modifier_lux_map()
+        .iter()
+        .find(|((m, mod_name), _)| *m == model && mod_name.eq_ignore_ascii_case(trimmed))
         .map(|(_, cal)| cal)
 }
 
@@ -415,92 +708,90 @@ pub fn default_lux_by_model() -> &'static IndexMap<String, LuxCalibration> {
     static DEFAULTS: std::sync::OnceLock<IndexMap<String, LuxCalibration>> =
         std::sync::OnceLock::new();
     DEFAULTS.get_or_init(|| {
-        let table = |points: &[(u32, f64)]| {
-            LuxCalibration::ByKelvin(
-                points
-                    .iter()
-                    .map(|(kelvin, lux)| (kelvin.to_string(), JsNumber(*lux)))
-                    .collect(),
-            )
-        };
-        IndexMap::from([
-            (
-                "200x".to_owned(),
-                table(&[
-                    (2700, 4650.0),
-                    (3200, 5650.0),
-                    (4300, 5670.0),
-                    (5600, 6700.0),
-                    (6500, 5950.0),
-                ]),
-            ),
-            (
-                "200x-s".to_owned(),
-                table(&[
-                    (2700, 4930.0),
-                    (3200, 5630.0),
-                    (4300, 5980.0),
-                    (5600, 6400.0),
-                    (6500, 6060.0),
-                ]),
-            ),
-            (
-                "150c".to_owned(),
-                table(&[
-                    (1000, 1730.0),
-                    (1200, 1930.0),
-                    (1500, 2280.0),
-                    (2000, 3400.0),
-                    (2200, 4170.0),
-                    (2400, 4280.0),
-                    (2500, 4160.0),
-                    (3200, 4610.0),
-                    (4300, 5120.0),
-                    (5600, 5300.0),
-                    (7500, 5600.0),
-                    (7600, 5090.0),
-                    (9000, 4980.0),
-                    (12000, 4850.0),
-                    (16000, 4570.0),
-                    (20000, 4360.0),
-                ]),
-            ),
-            (
-                "ray-120c".to_owned(),
-                table(&[
-                    (2300, 4770.0),
-                    (3200, 6850.0),
-                    (4300, 6770.0),
-                    (5600, 6520.0),
-                    (6500, 6370.0),
-                    (10000, 5830.0),
-                ]),
-            ),
-        ])
+        BARE_CURVES
+            .iter()
+            .map(|&(model, points)| (model.to_owned(), lux_calibration_from_points(points)))
+            .collect()
     })
+}
+
+fn builtin_sorted_curves() -> &'static [(usize, LuxCurve)] {
+    static CACHE: std::sync::OnceLock<Vec<(usize, LuxCurve)>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut entries = Vec::with_capacity(BARE_CURVES.len() + MODIFIER_CURVES.len());
+        let defaults = default_lux_by_model();
+        for &(model, points) in BARE_CURVES {
+            if let Some(LuxCalibration::ByKelvin(map)) = defaults.get(model) {
+                entries.push((std::ptr::from_ref(map) as usize, points));
+            }
+        }
+        let modifiers = modifier_lux_map();
+        for &(key, points) in MODIFIER_CURVES {
+            if let Some(LuxCalibration::ByKelvin(map)) = modifiers.get(&key) {
+                entries.push((std::ptr::from_ref(map) as usize, points));
+            }
+        }
+        entries
+    })
+}
+
+fn interpolate_sorted(cct: f64, points: &[(f64, f64)]) -> f64 {
+    match points {
+        [] => 0.0,
+        [only] => only.1,
+        [first, ..] if cct <= first.0 => first.1,
+        [.., last] if cct >= last.0 => last.1,
+        [.., last] if cct.is_nan() => last.1,
+        _ => {
+            let idx = points.partition_point(|&(k, _)| k < cct);
+            let lo = points[idx - 1];
+            let hi = points[idx];
+            if hi.0 == lo.0 {
+                return lo.1;
+            }
+            let t = (cct - lo.0) / (hi.0 - lo.0);
+            lo.1 + t * (hi.1 - lo.1)
+        }
+    }
 }
 
 /// Linear interpolation over a kelvin → lux table, clamped at both ends.
 pub fn interpolate_max_lux(cct: f64, map: &IndexMap<String, JsNumber>) -> f64 {
+    let ptr = std::ptr::from_ref(map) as usize;
+    for &(builtin_ptr, points) in builtin_sorted_curves() {
+        if builtin_ptr == ptr {
+            return interpolate_sorted(cct, points);
+        }
+    }
+    if map.len() <= 32 {
+        let mut stack = [(0.0f64, 0.0f64); 32];
+        let mut len = 0usize;
+        let mut sorted = true;
+        for (key, value) in map {
+            if let Ok(k) = key.trim().parse::<f64>()
+                && !k.is_nan()
+                && !value.0.is_nan()
+            {
+                if len > 0 && k < stack[len - 1].0 {
+                    sorted = false;
+                }
+                stack[len] = (k, value.0);
+                len += 1;
+            }
+        }
+        let slice = &mut stack[..len];
+        if !sorted {
+            slice.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
+        return interpolate_sorted(cct, slice);
+    }
     let mut points: Vec<(f64, f64)> = map
         .iter()
         .filter_map(|(key, value)| key.trim().parse::<f64>().ok().map(|k| (k, value.0)))
         .filter(|(k, v)| !k.is_nan() && !v.is_nan())
         .collect();
     points.sort_by(|a, b| a.0.total_cmp(&b.0));
-    match points.as_slice() {
-        [] => 0.0,
-        [only] => only.1,
-        [first, ..] if cct <= first.0 => first.1,
-        [.., last] if cct >= last.0 => last.1,
-        _ => points
-            .windows(2)
-            .find(|pair| cct >= pair[0].0 && cct <= pair[1].0)
-            .map_or(points[points.len() - 1].1, |pair| {
-                let t = (cct - pair[0].0) / (pair[1].0 - pair[0].0);
-                pair[0].1 + t * (pair[1].1 - pair[0].1)
-            }),
-    }
+    interpolate_sorted(cct, &points)
 }
 
 pub fn full_output_lux(calibration: Option<&LuxCalibration>, kelvin: f64) -> Option<f64> {
@@ -724,22 +1015,6 @@ pub struct DashboardStatus {
     pub estimated_lux: IndexMap<String, Option<JsNumber>>,
 }
 
-fn same_fixture_state(a: &FixtureState, b: &FixtureState) -> bool {
-    a.sleep == b.sleep
-        && a.intensity == b.intensity
-        && a.mode == b.mode
-        && a.cct == b.cct
-        && a.gm == b.gm
-        && a.hue == b.hue
-        && a.sat == b.sat
-        && a.effect == b.effect
-        && a.frequency == b.frequency
-        && a.speed == b.speed
-        && a.trigger == b.trigger
-        && a.palette == b.palette
-        && a.fan == b.fan
-}
-
 impl DashboardStatus {
     /// Whether `other` has identical lighting, fan, lux, and connectivity state
     /// (ignoring `updated_at` and per-fixture `observed_at` timestamps).
@@ -781,17 +1056,33 @@ impl DashboardStatus {
     }
 }
 
+#[derive(Serialize)]
+struct OkEnvelope<'a, T: Serialize> {
+    ok: bool,
+    result: &'a T,
+}
+
 #[derive(Debug)]
 struct StoreState {
     settings: DashboardSettings,
     status: Option<DashboardStatus>,
     persisted_status: Option<DashboardStatus>,
+    settings_generation: u64,
+    settings_ok_json: Option<(u64, Bytes)>,
+    status_generation: u64,
+    status_ok_json: Option<(u64, Bytes)>,
+    status_sse_frame: Option<(u64, Bytes)>,
 }
 
 /// Dashboard settings and last status, persisted beside the mesh state.
+///
+/// Concurrent readers share `state`'s `RwLock` and never block on disk commits:
+/// writers serialize on `write_lock`, flush via `atomic_json` outside `state`,
+/// and then update in-memory state under a brief write lock.
 #[derive(Debug)]
 pub struct DashboardStore {
-    state: Mutex<StoreState>,
+    state: RwLock<StoreState>,
+    write_lock: Mutex<()>,
     settings_file: Option<PathBuf>,
     status_file: Option<PathBuf>,
 }
@@ -828,18 +1119,48 @@ impl DashboardStore {
         }
         let persisted_status = status.clone();
         Ok(Self {
-            state: Mutex::new(StoreState {
+            state: RwLock::new(StoreState {
                 settings,
                 status,
                 persisted_status,
+                settings_generation: 1,
+                settings_ok_json: None,
+                status_generation: 1,
+                status_ok_json: None,
+                status_sse_frame: None,
             }),
+            write_lock: Mutex::new(()),
             settings_file,
             status_file,
         })
     }
 
     pub fn settings(&self) -> DashboardSettings {
-        self.state.lock().unwrap().settings.clone()
+        self.state.read().unwrap().settings.clone()
+    }
+
+    /// Pre-serialized immutable `{"ok":true,"result":...}` payload for `GET /dashboard/settings`.
+    pub fn settings_ok_json(&self) -> Result<Bytes> {
+        {
+            let state = self.state.read().unwrap();
+            if let Some((generation, ref bytes)) = state.settings_ok_json
+                && generation == state.settings_generation
+            {
+                return Ok(bytes.clone());
+            }
+        }
+        let mut state = self.state.write().unwrap();
+        if let Some((generation, ref bytes)) = state.settings_ok_json
+            && generation == state.settings_generation
+        {
+            return Ok(bytes.clone());
+        }
+        let bytes = Bytes::from(serde_json::to_vec(&OkEnvelope {
+            ok: true,
+            result: &state.settings,
+        })?);
+        state.settings_ok_json = Some((state.settings_generation, bytes.clone()));
+        Ok(bytes)
     }
 
     pub fn update_settings(
@@ -847,8 +1168,9 @@ impl DashboardStore {
         value: &Map<String, Value>,
         keys: &[String],
     ) -> Result<DashboardSettings> {
-        let mut state = self.state.lock().unwrap();
-        let mut merged = match serde_json::to_value(&state.settings)? {
+        let _write = self.write_lock.lock().unwrap();
+        let current = self.state.read().unwrap().settings.clone();
+        let mut merged = match serde_json::to_value(&current)? {
             Value::Object(map) => map,
             _ => Map::new(),
         };
@@ -873,26 +1195,98 @@ impl DashboardStore {
         if let Some(file) = &self.settings_file {
             atomic_json(file, &next)?;
         }
-        state.settings = next.clone();
+        {
+            let mut state = self.state.write().unwrap();
+            state.settings = next.clone();
+            state.settings_generation = state.settings_generation.wrapping_add(1);
+            state.settings_ok_json = None;
+        }
         Ok(next)
     }
 
     pub fn status(&self) -> Option<DashboardStatus> {
-        self.state.lock().unwrap().status.clone()
+        self.state.read().unwrap().status.clone()
+    }
+
+    /// Pre-serialized immutable `{"ok":true,"result":...}` payload for `GET /dashboard/status-cache`.
+    pub fn status_ok_json(&self) -> Result<Option<Bytes>> {
+        {
+            let state = self.state.read().unwrap();
+            let Some(status) = state.status.as_ref() else {
+                return Ok(None);
+            };
+            if let Some((generation, ref bytes)) = state.status_ok_json
+                && generation == state.status_generation
+            {
+                return Ok(Some(bytes.clone()));
+            }
+            let _ = status;
+        }
+        let mut state = self.state.write().unwrap();
+        let Some(status) = state.status.as_ref() else {
+            return Ok(None);
+        };
+        if let Some((generation, ref bytes)) = state.status_ok_json
+            && generation == state.status_generation
+        {
+            return Ok(Some(bytes.clone()));
+        }
+        let bytes = Bytes::from(serde_json::to_vec(&OkEnvelope {
+            ok: true,
+            result: status,
+        })?);
+        state.status_ok_json = Some((state.status_generation, bytes.clone()));
+        Ok(Some(bytes))
+    }
+
+    /// Pre-serialized immutable `event: status\ndata: ...\n\n` SSE frame for `/events`.
+    pub fn status_sse_frame(&self) -> Option<Bytes> {
+        {
+            let state = self.state.read().unwrap();
+            let _ = state.status.as_ref()?;
+            if let Some((generation, ref bytes)) = state.status_sse_frame
+                && generation == state.status_generation
+            {
+                return Some(bytes.clone());
+            }
+        }
+        let mut state = self.state.write().unwrap();
+        let status = state.status.as_ref()?;
+        if let Some((generation, ref bytes)) = state.status_sse_frame
+            && generation == state.status_generation
+        {
+            return Some(bytes.clone());
+        }
+        let mut buf = Vec::with_capacity(256);
+        buf.extend_from_slice(b"event: status\ndata: ");
+        serde_json::to_writer(&mut buf, status).ok()?;
+        buf.extend_from_slice(b"\n\n");
+        let bytes = Bytes::from(buf);
+        state.status_sse_frame = Some((state.status_generation, bytes.clone()));
+        Some(bytes)
     }
 
     pub fn save_status(&self, status: DashboardStatus) -> Result<DashboardStatus> {
         status.validate()?;
-        let mut state = self.state.lock().unwrap();
-        let changed = !state
+        let _write = self.write_lock.lock().unwrap();
+        let changed = !self
+            .state
+            .read()
+            .unwrap()
             .persisted_status
             .as_ref()
             .is_some_and(|previous| previous.same_snapshot(&status));
         if changed && let Some(file) = &self.status_file {
             atomic_json(file, &status)?;
+        }
+        let mut state = self.state.write().unwrap();
+        if changed && self.status_file.is_some() {
             state.persisted_status = Some(status.clone());
         }
         state.status = Some(status.clone());
+        state.status_generation = state.status_generation.wrapping_add(1);
+        state.status_ok_json = None;
+        state.status_sse_frame = None;
         Ok(status)
     }
 }

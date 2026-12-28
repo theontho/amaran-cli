@@ -153,6 +153,14 @@ fn ts(ms: Option<i64>) -> Option<Timestamp> {
     ms.and_then(|ms| Timestamp::from_millisecond(ms).ok())
 }
 
+/// SunCalc's integer Julian solar cycle for a timestamp and longitude.
+/// Two timestamps with the same cycle at the same location produce identical [`SunTimes`].
+pub(crate) fn solar_cycle(ms: i64, lng: f64) -> i64 {
+    let lw = RAD * -lng;
+    let d = to_days(ms);
+    js::round(d - J0 - lw / (2.0 * PI)) as i64
+}
+
 /// `SunCalc.getTimes(date, lat, lng)` (observer height 0).
 pub fn get_times(time: Timestamp, lat: f64, lng: f64) -> SunTimes {
     let lw = RAD * -lng;

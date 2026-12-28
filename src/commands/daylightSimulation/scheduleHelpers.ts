@@ -2,7 +2,7 @@ import chalk from 'chalk';
 import type { Command } from 'commander';
 import { CURVE_HELP_TEXT } from '../../daylightSimulation/constants.js';
 import { parsePositiveStrictNumber } from '../../daylightSimulation/parseUtils.js';
-import { type MakeScheduleOptions, type Schedule, ScheduleMaker } from '../../daylightSimulation/scheduleMaker.js';
+import type { MakeScheduleOptions, Schedule } from '../../daylightSimulation/scheduleMaker.js';
 import type { CommandDeps } from '../../deviceControl/types.js';
 
 export interface DaylightScheduleOptionConfig {
@@ -59,6 +59,7 @@ export async function buildScheduleOrExit(
   const { maxLux, ...rest } = options;
   const maxLuxLimit =
     maxLux !== undefined ? parseCliNumberOrExit(maxLux, 'max-lux', parsePositiveStrictNumber) : undefined;
+  const { ScheduleMaker } = await import('../../daylightSimulation/scheduleMaker.js');
   const maker = new ScheduleMaker(deps);
   try {
     return await maker.makeSchedule({ ...rest, maxLuxLimit });

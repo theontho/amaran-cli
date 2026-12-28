@@ -1,9 +1,10 @@
 //! Port of `src/deviceControl/autostart.ts`: start Amaran Desktop when a Desktop-backend
 //! connection fails, unless `autoStartApp` is `false`.
 
+use std::future::Future;
 use std::io::Write;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config::{Config, load_config};
 use crate::console::iso_now;
@@ -127,7 +128,6 @@ pub async fn start_amaran_app(debug: bool) -> bool {
                     green(&format!("[AUTOSTART] Started Amaran app using: {method}"))
                 );
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
             return true;
         }
     }
@@ -194,4 +194,87 @@ pub async fn handle_autostart(debug: bool) -> bool {
         }
     }
     started
+}
+
+/// Polls `discover` with bounded backoff (`50ms -> 100ms -> 200ms`) up to `max_wait`,
+/// replacing stacked blind sleeps after autostart.
+pub async fn wait_for_desktop_websocket<T, F, Fut>(mut discover: F, max_wait: Duration) -> Option<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Option<T>>,
+{
+    const BACKOFF_MS: [u64; 3] = [50, 100, 200];
+    let deadline = Instant::now() + max_wait;
+    let mut attempt = 0usize;
+
+    loop {
+        if let Some(found) = discover().await {
+            return Some(found);
+        }
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        if remaining.is_zero() {
+            return None;
+        }
+        let step = Duration::from_millis(BACKOFF_MS[attempt.min(BACKOFF_MS.len() - 1)]);
+        attempt += 1;
+        tokio::time::sleep(step.min(remaining)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn readiness_poll_returns_immediately_when_already_listening() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let start = Instant::now();
+        let found = wait_for_desktop_websocket(
+            || {
+                let calls = calls.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Some("ws://127.0.0.1:60125")
+                }
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(found, Some("ws://127.0.0.1:60125"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(start.elapsed() < Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn readiness_poll_discovers_after_cold_start_delay() {
+        let start = Instant::now();
+        let found = wait_for_desktop_websocket(
+            || async move {
+                if start.elapsed() >= Duration::from_millis(200) {
+                    Some("ws://127.0.0.1:60126")
+                } else {
+                    None
+                }
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+        let elapsed = start.elapsed();
+        assert_eq!(found, Some("ws://127.0.0.1:60126"));
+        assert!(elapsed >= Duration::from_millis(180));
+        assert!(elapsed < Duration::from_millis(900), "elapsed={elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn readiness_poll_times_out_cleanly_when_app_never_starts() {
+        let start = Instant::now();
+        let found: Option<&str> =
+            wait_for_desktop_websocket(|| async { None }, Duration::from_millis(250)).await;
+        let elapsed = start.elapsed();
+        assert_eq!(found, None);
+        assert!(elapsed >= Duration::from_millis(230));
+        assert!(elapsed < Duration::from_millis(700), "elapsed={elapsed:?}");
+    }
 }

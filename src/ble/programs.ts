@@ -3,6 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { NO_EXPIRY, type VerifiedController, validateAction } from './controller.js';
 import { type MediaSample, MediaSampleSchema, MediaSourceSchema, mediaCommand, mediaSamples } from './media.js';
+import type { MeshLight } from './storage.js';
 import type { FixtureState } from './telink.js';
 
 export const ProgramSchema = z
@@ -85,7 +86,8 @@ export class Programs {
     private readonly controller: Pick<
       VerifiedController,
       'config' | 'snapshot' | 'override' | 'overrideStatus' | 'reserveControl' | 'batch' | 'restore'
-    >,
+    > &
+      Partial<Pick<VerifiedController, 'restoreOverrides'>>,
     private readonly targets: (targets: Program['targets']) => string[],
     options?: { timeScale?: number }
   ) {
@@ -109,9 +111,12 @@ export class Programs {
     const program = ProgramSchema.parse(value);
     const keys = this.targets(program.targets);
     if (!keys.length) throw new Error('Program has no targets');
+    const lightsByKey = new Map(this.controller.config.lights.map((light) => [light.key, light]));
+    const validatedModels = new Set<MeshLight['model']>();
     for (const key of keys) {
-      const light = this.controller.config.lights.find((item) => item.key === key);
+      const light = lightsByKey.get(key);
       if (!light) throw new Error(`Unknown fixture ${key}`);
+      if (validatedModels.has(light.model)) continue;
       if (program.kind === 'timeline')
         for (const step of program.steps ?? []) validateAction(light, step.action, step.args);
       else
@@ -122,6 +127,7 @@ export class Programs {
             ? { hue: 0, saturation: 100, brightness: program.maxBrightness }
             : { value: program.maxBrightness }
         );
+      validatedModels.add(light.model);
     }
     if (program.source && program.source.kind !== 'samples') mediaCommand(program.source);
     const generations = keys.map((key) => {
@@ -169,6 +175,19 @@ export class Programs {
     } finally {
       release();
     }
+  }
+  hasActiveTargets(keys: string[]): boolean {
+    if (!keys.length || !this.jobs.size) return false;
+    const targets = new Set(keys);
+    for (const job of this.jobs.values()) {
+      if (
+        ['running', 'preparing', 'restoring'].includes(job.status.state) &&
+        job.status.targets.some((key) => targets.has(key))
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
   async cancelTargets(keys: string[]): Promise<void> {
     for (const key of keys) this.generations.set(key, (this.generations.get(key) ?? 0) + 1);
@@ -248,10 +267,16 @@ export class Programs {
     }
     await Promise.all([...this.jobs.values()].map((job) => job.done));
   }
-  private async command(job: Running, action: string, args: Record<string, unknown>) {
+  private async command(job: Running, action: string, args: Record<string, unknown>, persistSteady = true) {
     job.cancel.signal.throwIfAborted();
     job.changed = true;
-    await this.controller.batch(job.status.targets, action, args, false, job.cancel.signal);
+    if (persistSteady) {
+      await this.controller.batch(job.status.targets, action, args, false, job.cancel.signal);
+    } else {
+      await this.controller.batch(job.status.targets, action, args, false, job.cancel.signal, undefined, {
+        persistSteady: false,
+      });
+    }
     job.status.frames++;
   }
   private async run(job: Running): Promise<void> {
@@ -316,11 +341,11 @@ export class Programs {
             job.status.lastSample = sample;
             if ('rms' in sample) {
               smoothed = 0.35 * Math.min(1, sample.rms * program.gain) + 0.65 * smoothed;
-              await this.command(job, 'brightness', { value: Math.round(smoothed * program.maxBrightness) });
+              await this.command(job, 'brightness', { value: Math.round(smoothed * program.maxBrightness) }, false);
             } else {
               const hex = sample.rgb.map((value) => value.toString(16).padStart(2, '0')).join('');
-              if (hex === '000000') await this.command(job, 'brightness', { value: 0 });
-              else await this.command(job, 'color', { color: `#${hex}`, brightness: program.maxBrightness });
+              if (hex === '000000') await this.command(job, 'brightness', { value: 0 }, false);
+              else await this.command(job, 'color', { color: `#${hex}`, brightness: program.maxBrightness }, false);
             }
             next = Date.now() + this.scaledMs(500);
           }
@@ -342,12 +367,28 @@ export class Programs {
         job.status.state = 'restoring';
         try {
           if (job.changed) await this.controller.restore(before);
-          if (held)
-            for (const [key, until] of Object.entries(prior))
-              await this.controller.override(
-                [key],
-                until >= NO_EXPIRY ? null : Math.max(0, (until - Date.now()) / 60_000)
-              );
+          if (held) {
+            const entries = Object.entries(prior);
+            if (entries.length > 0) {
+              const now = Date.now();
+              const targets: Record<string, number | null> = {};
+              let uniform = true;
+              let firstMinutes: number | null | undefined;
+              for (const [key, until] of entries) {
+                const minutes = until >= NO_EXPIRY ? null : Math.max(0, (until - now) / 60_000);
+                targets[key] = minutes;
+                if (firstMinutes === undefined) firstMinutes = minutes;
+                else if (firstMinutes !== minutes) uniform = false;
+              }
+              if (uniform) {
+                await this.controller.override(Object.keys(targets), firstMinutes === undefined ? 0 : firstMinutes);
+              } else if (this.controller.restoreOverrides) {
+                await this.controller.restoreOverrides(targets);
+              } else {
+                for (const [key, minutes] of Object.entries(targets)) await this.controller.override([key], minutes);
+              }
+            }
+          }
           job.status.state = cancel.signal.aborted && outcome !== 'failed' ? 'cancelled' : outcome;
         } catch (error) {
           job.status.state = 'failed';

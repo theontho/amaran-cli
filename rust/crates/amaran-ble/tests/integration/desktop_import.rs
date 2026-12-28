@@ -2,10 +2,14 @@
 //! the TypeScript `desktopLibrary.ts` and `LocalLibrary.importLibrary`
 //! (`tests/fixtures/generate.ts`).
 
+use rusqlite::Connection;
 use serde_json::{Value, json};
+use tempfile::tempdir;
 
+use amaran_ble::desktop::{DesktopDb, desktop_device_keys, desktop_rows};
 use amaran_ble::desktop_library::{
-    DesktopImportReport, desktop_effect_state, desktop_state, plan_desktop_import_with,
+    DesktopImportReport, desktop_effect_state, desktop_state, plan_desktop_import,
+    plan_desktop_import_with,
 };
 use amaran_ble::library::{
     Collection, ImportGroup, LibraryImport, LocalLibrary, NativeGroup, NativeStatus,
@@ -552,4 +556,327 @@ fn propagates_database_errors() {
         Err(BleError::msg("no such table: fixtures"))
     });
     assert_eq!(result.unwrap_err().to_string(), "no such table: fixtures");
+}
+
+const SCHEMA_SQL: &str = "
+    CREATE TABLE mesh (net_key TEXT, app_key TEXT);
+    CREATE TABLE fixtures (uuid TEXT, mac_address TEXT, code TEXT, node_address INTEGER, device_key TEXT);
+    CREATE TABLE scenes (uuid TEXT, name TEXT, update_time INTEGER);
+    CREATE TABLE scene_detail (scene_uuid TEXT, node_name TEXT);
+    CREATE TABLE groups (uuid TEXT, name TEXT, scene_uuid TEXT, update_time INTEGER);
+    CREATE TABLE group_detail (group_uuid TEXT, node_name TEXT);
+    CREATE TABLE quick_shots (uuid TEXT, name TEXT, update_time INTEGER);
+    CREATE TABLE quickshot_detail (quick_shot_id TEXT, node_name TEXT, light_mode INTEGER, parameters TEXT, update_time INTEGER);
+    CREATE TABLE presets (id TEXT, category INTEGER, type INTEGER, name TEXT, data TEXT, update_time INTEGER);
+";
+
+#[test]
+fn single_connection_sqlite_import_matches_json_row_source_and_reads_device_keys() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("desktop.db");
+    let dev_key_desk = "b".repeat(32);
+    let dev_key_back = "a".repeat(32);
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+        conn.execute(
+            "INSERT INTO mesh VALUES (?1, ?2)",
+            ["0".repeat(32), "1".repeat(32)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO fixtures VALUES (?1, ?2, ?3, ?4, ?5)",
+            ("aa01", "00:00:00:65:43:21", "400Q5", 6i64, &dev_key_desk),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO fixtures VALUES (?1, ?2, ?3, ?4, ?5)",
+            ("aa02", "00:00:00:12:34:56", "400J5", 10i64, &dev_key_back),
+        )
+        .unwrap();
+        conn.execute("INSERT INTO scenes VALUES ('bb-01', 'Studio', 1000)", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO scene_detail VALUES ('bb01', '400Q5-654321'), ('bb01', '400J5-123456')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO groups VALUES ('cc01', 'Key', 'bb-01', 1000), ('cc02', 'Implicit', 'bb-01', 1001)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO group_detail VALUES ('cc01', '400J5-123456')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO quick_shots VALUES ('dd01', 'Evening', 1745000000000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO quickshot_detail VALUES ('dd01', '400J5-123456', 0, '{\"cct\":3200,\"gm\":80,\"intensity\":500,\"sleep\":false}', 1745000001000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO quickshot_detail VALUES ('dd01', '400Q5-654321', 0, '{\"cct\":5600,\"intensity\":750,\"sleep\":true}', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO presets VALUES ('ee01', 2, 14, 'Police', '{\"sleep\":false,\"intensity\":50,\"frequency\":5,\"color\":1}', 2000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO presets VALUES ('ee02', 1, 1, 'NonEffect', '{}', 2001)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let cfg = config(&["desk", "back"]);
+    let fast_report = plan_desktop_import(&db_path, &cfg, Some("Desktop")).unwrap();
+    let json_report =
+        plan_desktop_import_with(&cfg, Some("Desktop"), |q| desktop_rows(&db_path, q)).unwrap();
+    assert_eq!(fast_report, json_report);
+    assert!(fast_report.errors.is_empty());
+    assert_eq!(fast_report.warnings.len(), 3);
+    assert_eq!(fast_report.plan.groups.len(), 2);
+    assert_eq!(fast_report.plan.entries.len(), 2);
+
+    // Read-only permissions on the SQLite file must succeed cleanly.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let ro_report = plan_desktop_import(&db_path, &cfg, Some("Desktop")).unwrap();
+        assert_eq!(ro_report, fast_report);
+    }
+
+    let keyed = desktop_device_keys(&db_path, &cfg).unwrap();
+    assert_eq!(
+        keyed.lights[0].device_key.as_deref(),
+        Some(dev_key_desk.as_str())
+    );
+    assert_eq!(
+        keyed.lights[1].device_key.as_deref(),
+        Some(dev_key_back.as_str())
+    );
+
+    let db = DesktopDb::open(&db_path).unwrap();
+    assert_eq!(db.rows("SELECT uuid FROM scenes").unwrap().len(), 1);
+
+    let mut wrong_mesh = cfg.clone();
+    wrong_mesh.net_key = "f".repeat(32);
+    assert!(
+        desktop_device_keys(&db_path, &wrong_mesh)
+            .unwrap_err()
+            .to_string()
+            .contains("mesh keys")
+    );
+}
+
+#[test]
+fn handles_corrupt_and_missing_databases_cleanly() {
+    let dir = tempdir().unwrap();
+    let corrupt_path = dir.path().join("corrupt.db");
+    std::fs::write(&corrupt_path, b"not a valid sqlite database").unwrap();
+    let cfg = config(&["back"]);
+    assert!(plan_desktop_import(&corrupt_path, &cfg, None).is_err());
+    assert!(desktop_device_keys(&corrupt_path, &cfg).is_err());
+
+    let missing_path = dir.path().join("does-not-exist.db");
+    assert!(plan_desktop_import(&missing_path, &cfg, None).is_err());
+    assert!(desktop_device_keys(&missing_path, &cfg).is_err());
+}
+
+#[test]
+fn scales_with_many_fixtures_duplicate_names_and_model_dedup() {
+    let models = ["200x", "200x-s", "150c", "ray-120c"];
+    let mut many_lights = Vec::new();
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("large.db");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+        conn.execute_batch("BEGIN").unwrap();
+        for i in 0..20usize {
+            let model = models[i / 5];
+            let mac = format!("a4:c1:38:00:00:{:02x}", i + 1);
+            many_lights.push(light(
+                &format!("light_{i}"),
+                &format!("Light {i}"),
+                &mac,
+                (4 + i * 2) as u16,
+                model,
+            ));
+            let code = if i >= 10 { "400J5" } else { "400Q5" };
+            conn.execute(
+                "INSERT INTO fixtures VALUES (?1, ?2, ?3, ?4, ?5)",
+                (
+                    format!("f000{i:04x}"),
+                    mac,
+                    code,
+                    (4 + i * 2) as i64,
+                    format!("{:032x}", i + 1),
+                ),
+            )
+            .unwrap();
+        }
+        for q in 0..200usize {
+            let id = format!("a000{q:04x}");
+            conn.execute(
+                "INSERT INTO quick_shots VALUES (?1, ?2, ?3)",
+                (&id, format!("Shot {q}"), 1_745_000_000_000i64 + q as i64),
+            )
+            .unwrap();
+            for d in 0..5usize {
+                let light_idx = (q + d) % 20;
+                let code = if light_idx >= 10 { "400J5" } else { "400Q5" };
+                let node_name = format!("{code}-0000{:02x}", light_idx + 1);
+                conn.execute(
+                    "INSERT INTO quickshot_detail VALUES (?1, ?2, 0, ?3, ?4)",
+                    (
+                        &id,
+                        node_name,
+                        r#"{"cct":4500,"gm":100,"intensity":400,"sleep":false}"#,
+                        1_745_000_000_000i64 + (q + d) as i64,
+                    ),
+                )
+                .unwrap();
+            }
+        }
+        conn.execute(
+            "INSERT INTO presets VALUES ('00000001', 2, 4, 'Repeat (2)', '{\"sleep\":false,\"intensity\":50,\"frequency\":5,\"cct\":3200,\"gm\":100}', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO presets VALUES ('00000002', 2, 14, 'Color Only', '{\"sleep\":false,\"intensity\":50,\"frequency\":5,\"color\":2}', 2)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO presets VALUES ('00000003', 2, 4, 'Extreme CCT', '{\"sleep\":false,\"intensity\":50,\"frequency\":5,\"cct\":9000,\"gm\":100}', 3)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO presets VALUES ('00000004', 2, 4, 'Too Hot', '{\"sleep\":false,\"intensity\":50,\"frequency\":5,\"cct\":12000,\"gm\":100}', 4)",
+            [],
+        )
+        .unwrap();
+        for i in 0..150usize {
+            conn.execute(
+                "INSERT INTO presets VALUES (?1, 2, 4, 'Repeat', '{\"sleep\":false,\"intensity\":50,\"frequency\":5,\"cct\":3200,\"gm\":100}', ?2)",
+                (format!("1000{i:04x}"), 100i64 + i as i64),
+            )
+            .unwrap();
+        }
+        conn.execute_batch("COMMIT").unwrap();
+    }
+
+    let cfg = MeshConfig {
+        net_key: "0".repeat(32),
+        app_key: "1".repeat(32),
+        source: 32766,
+        lights: many_lights.clone(),
+    };
+    let fast_report = plan_desktop_import(&db_path, &cfg, Some("Desktop")).unwrap();
+    let json_report =
+        plan_desktop_import_with(&cfg, Some("Desktop"), |q| desktop_rows(&db_path, q)).unwrap();
+    assert_eq!(fast_report, json_report);
+
+    assert_eq!(fast_report.errors.len(), 1);
+    assert!(fast_report.errors[0].contains("Effect preset Too Hot:"));
+    for l in &many_lights {
+        assert!(fast_report.errors[0].contains(&format!("{}:", l.key)));
+    }
+
+    let quickshots: Vec<_> = fast_report
+        .plan
+        .entries
+        .iter()
+        .filter(|e| e.collection == Collection::Quickshots)
+        .collect();
+    let presets: Vec<_> = fast_report
+        .plan
+        .entries
+        .iter()
+        .filter(|e| e.collection == Collection::Presets)
+        .collect();
+    assert_eq!(quickshots.len(), 200);
+    assert_eq!(presets.len(), 153);
+    assert_eq!(
+        presets[0].entry.states.keys().collect::<Vec<_>>(),
+        vec!["light_0"]
+    );
+    assert_eq!(
+        presets[1].entry.states.keys().collect::<Vec<_>>(),
+        vec!["light_10"]
+    );
+    assert_eq!(
+        presets[2].entry.states.keys().collect::<Vec<_>>(),
+        vec!["light_15"]
+    );
+    assert_eq!(presets[3].entry.name, "Desktop: Repeat");
+    assert_eq!(presets[4].entry.name, "Desktop: Repeat (3)");
+    assert_eq!(presets.last().unwrap().entry.name, "Desktop: Repeat (151)");
+    let unique_names: std::collections::HashSet<_> = presets
+        .iter()
+        .map(|e| e.entry.name.to_lowercase())
+        .collect();
+    assert_eq!(unique_names.len(), presets.len());
+}
+
+#[test]
+fn desktop_db_skips_non_effect_preset_blobs_and_applies_read_only_tuning() {
+    let cfg = config(&["back"]);
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("desktop-blobs.db");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let huge = format!(r#"{{"thumb":"{}"}}"#, "X".repeat(65_536));
+    conn.execute_batch(SCHEMA_SQL).unwrap();
+    conn.execute(
+        "INSERT INTO mesh VALUES (?1, ?2)",
+        rusqlite::params![cfg.net_key, cfg.app_key],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO fixtures VALUES ('aa01', ?1, '400J5', 10, ?2)",
+        rusqlite::params![cfg.lights[0].mac, "a".repeat(32)],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO presets VALUES ('ee01', 2, 4, 'Flash', '{\"sleep\":false,\"intensity\":50,\"frequency\":5,\"cct\":3200,\"gm\":100}', 1000)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO presets VALUES ('ee02', 1, 1, 'LargeColorBlob', ?1, 1001)",
+        rusqlite::params![huge],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO presets VALUES ('ee03', 3, 1, 'InvalidJsonNonEffect', 'not-json', 1002)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let report = plan_desktop_import(&db_path, &cfg, Some("Desktop")).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.plan.entries.len(), 1);
+    assert_eq!(report.plan.entries[0].entry.name, "Desktop: Flash");
+    assert!(report.warnings.iter().any(|w| w.contains("LargeColorBlob")));
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("InvalidJsonNonEffect"))
+    );
 }

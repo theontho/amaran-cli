@@ -63,12 +63,12 @@ class LightController extends LightControllerCommands {
   private deviceList: Device[] = [];
   private sceneList: unknown[] = [];
   private nodeConfigs: Map<string, NodeConfig> = new Map();
-  private commandCallbacks: Map<string, CommandCallback[]> = new Map();
+  private commandCallbacks: Map<string, Array<{ seq: number; callback: CommandCallback }>> = new Map();
+  private nextCallbackSeq = 0;
   private pendingWaiters: Set<() => void> = new Set();
   private pendingQueue: PendingCommand[] = [];
-  private pendingInitNodeIds: Set<string> = new Set();
-  private hasInitialized = false;
   private onInitializedCallback?: () => void;
+  private initialized: boolean = false;
   private debug: boolean = false;
 
   constructor(wsUrl: string, clientId?: string, onInitialized?: () => void, debug = false) {
@@ -85,8 +85,13 @@ class LightController extends LightControllerCommands {
 
     this.ws.on('open', () => {
       this.log('Connected to WebSocket server');
+      const hasQueuedDeviceList = this.pendingQueue.some(
+        (cmd) => cmd.type === 'get_device_list' || cmd.type === 'get_fixture_list'
+      );
       this.flushPending();
-      this.getDeviceList();
+      if (!hasQueuedDeviceList) {
+        this.getDeviceList();
+      }
     });
 
     this.ws.on('message', (data) => this.handleMessage(data));
@@ -123,18 +128,30 @@ class LightController extends LightControllerCommands {
       if (action && nodeId) {
         const key = `${action}_${nodeId}`;
         if (this.commandCallbacks.has(key)) {
-          callback = this.commandCallbacks.get(key)?.[0];
+          callback = this.commandCallbacks.get(key)?.[0]?.callback;
           usedKey = key;
         }
       }
 
       if (!callback && action && this.commandCallbacks.has(action)) {
-        callback = this.commandCallbacks.get(action)?.[0];
+        callback = this.commandCallbacks.get(action)?.[0]?.callback;
         usedKey = action;
       }
 
       if (parsedData.code !== 0) {
         console.error('Error from server:', parsedData.message);
+        if (!callback && action && !nodeId) {
+          const prefix = `${action}_`;
+          let earliestSeq = Number.POSITIVE_INFINITY;
+          for (const [candidateKey, entries] of this.commandCallbacks) {
+            if (!candidateKey.startsWith(prefix) || entries.length === 0) continue;
+            if (entries[0].seq < earliestSeq) {
+              earliestSeq = entries[0].seq;
+              usedKey = candidateKey;
+              callback = entries[0].callback;
+            }
+          }
+        }
         if (callback && usedKey) {
           this.popCommandCallback(usedKey)?.(false, parsedData.message);
         }
@@ -180,17 +197,17 @@ class LightController extends LightControllerCommands {
     this.deviceList = this.isRecord(data) && Array.isArray(data.data) ? (data.data as Device[]) : [];
     this.nodeConfigs.clear();
     this.log('Device List:', JSON.stringify(this.deviceList, null, 2));
-    if (!this.hasInitialized) {
-      this.getSceneList();
+    if (!this.initialized) {
+      this.initialized = true;
+      if (this.onInitializedCallback) {
+        this.onInitializedCallback();
+      }
     }
   }
 
   private handleSceneList(data: unknown) {
     this.sceneList = this.isRecord(data) && Array.isArray(data.data) ? data.data : [];
     this.log('Scene List:', JSON.stringify(this.sceneList, null, 2));
-    if (!this.hasInitialized) {
-      this.getNodeConfigs();
-    }
   }
 
   private handleNodeConfig(payload: { node_id?: string; data: unknown }) {
@@ -210,42 +227,7 @@ class LightController extends LightControllerCommands {
         this.nodeConfigs.set(nodeId, {});
         this.log('Node Config:', JSON.stringify(configValue, null, 2));
       }
-
-      this.markNodeConfigDone(nodeId);
     }
-  }
-
-  private getNodeConfigs() {
-    const nodeIds = this.deviceList
-      .map((device) => device.node_id)
-      .filter((id): id is string => typeof id === 'string' && id.length > 0);
-    this.pendingInitNodeIds = new Set(nodeIds);
-    if (nodeIds.length === 0) {
-      this.completeInitialization();
-      return;
-    }
-    for (const nodeId of nodeIds) {
-      this.getNodeConfig(nodeId, (success) => {
-        if (!success) {
-          this.markNodeConfigDone(nodeId);
-        }
-      });
-    }
-  }
-
-  private markNodeConfigDone(nodeId: string) {
-    if (this.hasInitialized) return;
-    this.pendingInitNodeIds.delete(nodeId);
-    if (this.pendingInitNodeIds.size === 0) {
-      this.completeInitialization();
-    }
-  }
-
-  private completeInitialization() {
-    if (this.hasInitialized) return;
-    this.hasInitialized = true;
-    this.log('All node configurations have been gathered');
-    this.onInitializedCallback?.();
   }
 
   // --- Utility & Infrastructure ---
@@ -275,8 +257,8 @@ class LightController extends LightControllerCommands {
     if (this.commandCallbacks.size > 0) {
       const pending = Array.from(this.commandCallbacks.values()).flat();
       this.commandCallbacks.clear();
-      for (const cb of pending) {
-        cb(false, reason);
+      for (const entry of pending) {
+        entry.callback(false, reason);
       }
     }
   }
@@ -320,7 +302,7 @@ class LightController extends LightControllerCommands {
       if (callback) {
         const callbackKey = nodeId ? `${type}_${nodeId}` : type;
         const callbacks = this.commandCallbacks.get(callbackKey) ?? [];
-        callbacks.push(callback);
+        callbacks.push({ seq: this.nextCallbackSeq++, callback });
         this.commandCallbacks.set(callbackKey, callbacks);
       }
 
@@ -344,15 +326,39 @@ class LightController extends LightControllerCommands {
     }
   }
 
+  public cancelCommandCallback(callback: CommandCallback): boolean {
+    let removed = false;
+    for (const [key, callbacks] of this.commandCallbacks) {
+      const index = callbacks.findIndex((entry) => entry.callback === callback);
+      if (index !== -1) {
+        callbacks.splice(index, 1);
+        if (callbacks.length === 0) {
+          this.commandCallbacks.delete(key);
+        }
+        removed = true;
+      }
+    }
+    for (let i = this.pendingQueue.length - 1; i >= 0; i--) {
+      if (this.pendingQueue[i].callback === callback) {
+        this.pendingQueue.splice(i, 1);
+        removed = true;
+      }
+    }
+    if (removed) {
+      this.notifyIfNoPending();
+    }
+    return removed;
+  }
+
   private popCommandCallback(key: string): CommandCallback | undefined {
     const callbacks = this.commandCallbacks.get(key);
     if (!callbacks || callbacks.length === 0) return undefined;
 
-    const callback = callbacks.shift();
+    const entry = callbacks.shift();
     if (callbacks.length === 0) {
       this.commandCallbacks.delete(key);
     }
-    return callback;
+    return entry?.callback;
   }
 
   protected isLightNodeId(nodeId: string): boolean {

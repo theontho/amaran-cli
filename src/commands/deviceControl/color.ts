@@ -5,13 +5,93 @@ import {
   addStandardOptions,
   commandCallbackPromise,
   deviceDisplayName,
-  fetchFallbackField,
+  fetchAllLightStates,
   getLightDevicesOrReport,
   parseIntensityOptionOrExit,
-  queryNodeConfig,
   runDeviceAction,
-  unwrapDataRecord,
 } from '../cmdUtils.js';
+
+function formatColorLine(displayName: string, config: Record<string, unknown>): string {
+  const h = (config.hue as number | undefined) ?? (config.h as number | undefined);
+  const s =
+    (config.saturation as number | undefined) ?? (config.sat as number | undefined) ?? (config.s as number | undefined);
+  const i =
+    (config.intensity as number | undefined) ?? (config.int as number | undefined) ?? (config.i as number | undefined);
+  const cct = config.cct as number | undefined;
+
+  const parts: string[] = [];
+  if (h !== undefined && s !== undefined) {
+    parts.push(`HSI(${h}, ${s}, ${i !== undefined ? i / 10 : '?'})`);
+  } else if (cct !== undefined) {
+    parts.push(`CCT: ${cct}K`);
+  }
+
+  if (i !== undefined && (parts.length === 0 || !parts[0].includes('HSI'))) {
+    parts.push(`Intensity: ${i / 10}%`);
+  }
+
+  if (parts.length === 0) {
+    parts.push('Unknown state');
+  }
+
+  return `✓ ${displayName}: ${parts.join(', ')}`;
+}
+
+async function fetchColorConfig(device: Device, controller: LightController): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    controller.getNodeConfig(device.node_id as string, async (success, message, data) => {
+      if (!success && device.backend === 'ble') {
+        reject(new Error(message));
+        return;
+      }
+
+      const config = {
+        ...(((data as Record<string, unknown>)?.data as Record<string, unknown>) ||
+          (data as Record<string, unknown>) ||
+          {}),
+      };
+
+      const h = (config.hue as number | undefined) ?? (config.h as number | undefined);
+      const s =
+        (config.saturation as number | undefined) ??
+        (config.sat as number | undefined) ??
+        (config.s as number | undefined);
+      const cct = config.cct as number | undefined;
+
+      // BLE /lights/:id/state already returns the complete fixture state; skip redundant fallback reads.
+      if (h === undefined && s === undefined && cct === undefined && device.backend !== 'ble') {
+        await Promise.all([
+          new Promise<void>((r) => {
+            controller.getCCT(device.node_id as string, (ok, _msg, d) => {
+              if (ok) {
+                const inner = (d as Record<string, unknown>)?.data ?? d;
+                const val =
+                  typeof inner === 'number' ? inner : ((inner as Record<string, unknown>)?.cct as number | undefined);
+                if (val !== undefined) config.cct = val;
+              }
+              r();
+            });
+          }),
+          new Promise<void>((r) => {
+            controller.getIntensity(device.node_id as string, (ok, _msg, d) => {
+              if (ok) {
+                const inner = (d as Record<string, unknown>)?.data ?? d;
+                const val =
+                  typeof inner === 'number'
+                    ? inner
+                    : ((inner as Record<string, unknown>)?.intensity as number | undefined);
+                if (val !== undefined) config.intensity = val;
+              }
+              r();
+            });
+          }),
+        ]);
+      }
+
+      resolve(config);
+    });
+  });
+}
 
 export function registerColor(program: Command, deps: CommandDeps) {
   const { asyncCommand } = deps;
@@ -28,63 +108,8 @@ export function registerColor(program: Command, deps: CommandDeps) {
     .action(asyncCommand(handleColor(deps)));
 }
 
-function readNum(record: Record<string, unknown>, ...keys: string[]): number | undefined {
-  for (const key of keys) {
-    const val = record[key];
-    if (typeof val === 'number' && Number.isFinite(val)) return val;
-  }
-  return undefined;
-}
-
-async function printDeviceColor(device: Device, controller: LightController): Promise<void> {
-  const nodeId = device.node_id;
-  if (!nodeId) return;
-
-  const { success, message, data } = await queryNodeConfig(controller, nodeId);
-  if (!success && device.backend === 'ble') {
-    throw new Error(message);
-  }
-
-  const displayName = deviceDisplayName(device);
-  const config = success ? unwrapDataRecord(data) : {};
-
-  const h = readNum(config, 'hue', 'h');
-  const s = readNum(config, 'saturation', 'sat', 's');
-  let i = readNum(config, 'intensity', 'int', 'i');
-  let cct = readNum(config, 'cct');
-
-  const isFiniteNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
-  if (h === undefined && s === undefined && cct === undefined) {
-    cct = await fetchFallbackField((cb) => controller.getCCT(nodeId, cb), 'cct', isFiniteNum);
-    const fetchedIntensity = await fetchFallbackField(
-      (cb) => controller.getIntensity(nodeId, cb),
-      'intensity',
-      isFiniteNum
-    );
-    if (fetchedIntensity !== undefined) i = fetchedIntensity;
-  }
-
-  const parts: string[] = [];
-  if (h !== undefined && s !== undefined) {
-    parts.push(`HSI(${h}, ${s}, ${i !== undefined ? i / 10 : '?'})`);
-  } else if (cct !== undefined) {
-    parts.push(`CCT: ${cct}K`);
-  }
-
-  if (i !== undefined && (parts.length === 0 || !parts[0].includes('HSI'))) {
-    parts.push(`Intensity: ${i / 10}%`);
-  }
-
-  if (parts.length === 0) {
-    if (!success) {
-      process.exitCode = 1;
-      console.error(chalk.red(`✗ ${displayName}: Failed to get color: ${message}`));
-      return;
-    }
-    parts.push('Unknown state');
-  }
-
-  console.log(chalk.green(`✓ ${displayName}: ${parts.join(', ')}`));
+async function printDeviceColor(displayName: string, config: Record<string, unknown>): Promise<void> {
+  console.log(chalk.green(formatColorLine(displayName, config)));
 }
 
 function handleColor(deps: CommandDeps) {
@@ -99,13 +124,37 @@ function handleColor(deps: CommandDeps) {
           deviceQuery: targetDevice,
           actionName: 'get color',
         },
-        (device, controller) => printDeviceColor(device, controller),
+        async (device, controller) => {
+          const displayName = deviceDisplayName(device);
+          const config = await fetchColorConfig(device, controller);
+          await printDeviceColor(displayName, config);
+        },
         async (controller) => {
           const lightDevices = getLightDevicesOrReport(controller);
           if (!lightDevices) return;
 
-          for (const device of lightDevices) {
-            await printDeviceColor(device, controller);
+          const fetched = await fetchAllLightStates(
+            controller,
+            lightDevices,
+            (bulk) => bulk,
+            (device) => fetchColorConfig(device, controller)
+          );
+
+          let firstError: Error | undefined;
+          for (const entry of fetched) {
+            const displayName = deviceDisplayName(entry.device);
+            if (entry.kind === 'disconnected') {
+              console.log(chalk.yellow(`⚠ ${displayName}: Disconnected (away)`));
+            } else if (entry.kind === 'unreachable') {
+              console.log(chalk.yellow(`⚠ ${displayName}: Unreachable (silent/cooling)`));
+            } else if (entry.kind === 'error') {
+              firstError ??= entry.error;
+            } else {
+              console.log(chalk.green(formatColorLine(displayName, entry.data)));
+            }
+          }
+          if (firstError) {
+            throw firstError;
           }
         }
       );

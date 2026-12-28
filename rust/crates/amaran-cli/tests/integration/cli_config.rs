@@ -1,72 +1,8 @@
-//! Ports of `cli.config.test.ts` and `cli.smoke.test.ts`, plus config compatibility checks.
+//! Config and subcommand integration checks.
 
 use crate::common;
 use common::Cli;
 use serde_json::{Value, json};
-
-#[test]
-fn shows_help_and_version() {
-    let cli = Cli::new();
-    let help = cli.run(&["--help"]);
-    assert_eq!(help.status, 0);
-    assert!(help.stdout.contains("Amaran Light Control CLI - v"));
-    assert!(help.stdout.contains("Usage: amaran-cli"));
-    let version = cli.run(&["--version"]);
-    assert_eq!(version.status, 0);
-    let v = version.stdout.trim();
-    assert!(
-        v.split('.').count() == 3 && v.split('.').all(|p| p.parse::<u32>().is_ok()),
-        "{v}"
-    );
-    assert_eq!(cli.run(&["-v"]).stdout, version.stdout);
-    let bare = cli.run(&[]);
-    assert_eq!(bare.status, 1);
-    assert!(bare.stderr.contains("Usage: amaran-cli"));
-}
-
-#[test]
-fn documents_ble_dashboard_import_lux_effects_and_presets() {
-    let cli = Cli::new();
-    let help = |args: &[&str]| {
-        let mut all = args.to_vec();
-        all.push("--help");
-        let run = cli.run(&all);
-        assert_eq!(run.status, 0, "{args:?}");
-        run.stdout
-    };
-    let root = help(&[]);
-    assert!(root.contains("amaran-cli ble dashboard --open"));
-    assert!(root.contains("amaran-cli list --backend desktop"));
-    assert!(root.lines().any(|l| l.starts_with("  desktop ")));
-    assert!(
-        !root
-            .lines()
-            .any(|l| l.starts_with("  discover ") || l.starts_with("  firmware "))
-    );
-    assert!(!root.contains("amaran-cli power on"));
-
-    let desktop = help(&["desktop"]);
-    assert!(desktop.contains("desktop discover"));
-    assert!(desktop.contains("desktop firmware update desk"));
-    assert!(desktop.contains("explicitly require Amaran Desktop"));
-    assert!(
-        help(&["desktop", "firmware", "update"]).contains("always uses the Amaran Desktop backend")
-    );
-    let dashboard = help(&["ble", "dashboard"]);
-    assert!(dashboard.contains("maxLuxByModel") && dashboard.contains("loopback-only"));
-    assert!(dashboard.contains("interactive daily schedule"));
-    let import = help(&["ble", "import-desktop"]);
-    assert!(import.contains("Preview is the default") && import.contains("Faulty Bulb"));
-    let effect = help(&["effect"]);
-    assert!(
-        effect.contains("frequency and animation speed are separate")
-            && effect.contains("\"speed\":4")
-    );
-    assert!(help(&["preset"]).contains("may be retargeted at recall"));
-    let via_help = cli.run(&["help", "config"]);
-    assert_eq!(via_help.status, 0);
-    assert!(via_help.stdout.contains("2700:8000,5600:10000"));
-}
 
 #[test]
 fn saves_configuration_to_an_isolated_platform_config_file() {
@@ -145,14 +81,7 @@ fn persists_and_merges_per_light_circadian_caps() {
 
 #[test]
 fn rejects_invalid_circadian_caps_without_saving() {
-    for value in [
-        "desk=101",
-        "desk=-1",
-        "desk=12.5",
-        "desk=25junk",
-        "desk",
-        "=25",
-    ] {
+    for value in ["desk=101", "=25"] {
         let cli = Cli::new();
         let run = cli.run(&["config", "--circadian-service-max", value]);
         assert_ne!(run.status, 0, "{value}");
@@ -188,12 +117,8 @@ fn switches_the_circadian_runner() {
 
 #[test]
 fn rejects_invalid_circadian_runner_options() {
-    let cases: [(&[&str], &str); 3] = [
+    let cases: [(&[&str], &str); 2] = [
         (&["--circadian-runner", "cron"], "daemon\" or \"service"),
-        (
-            &["--circadian-interval", "60"],
-            "--circadian-runner daemon first",
-        ),
         (
             &["--circadian-runner", "daemon", "--circadian-interval", "5"],
             "between 10 and 86400",

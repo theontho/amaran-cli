@@ -1,6 +1,6 @@
 //! The current circadian target for the configured location (port of `currentCct.ts`).
 
-use crate::cct::calculate_cct;
+use crate::cct::{SolarDayCache, calculate_cct_with_solar};
 use crate::constants::{DEFAULT_CURVE, EXTERNAL_FETCH_TIMEOUT, cct_defaults, validation};
 use crate::error::DaylightError;
 use crate::geoip::{self, Location, PUBLIC_IP_URL};
@@ -44,13 +44,21 @@ pub trait CurrentCctDeps: Send + Sync {
     fn fetch_json(&self, url: &str) -> impl Future<Output = Result<Value, DaylightError>> + Send;
     /// Geolocate an IP synchronously (for mocks/tests). `Ok(None)` when unknown.
     fn location_from_ip(&self, ip: Option<&str>) -> Result<Option<Location>, DaylightError>;
-    /// Async IP geolocation (defaults to [`Self::location_from_ip`]; [`LiveDeps`] uses HTTPS lookup).
+    /// Async IP geolocation (defaults to [`Self::location_from_ip`]; [`LiveDeps`] uses cached HTTPS lookup).
     fn resolve_location_from_ip(
         &self,
         ip: Option<&str>,
     ) -> impl Future<Output = Result<Option<Location>, DaylightError>> + Send {
         let result = self.location_from_ip(ip);
         async move { result }
+    }
+    /// Single-hop self-location lookup when no explicit IP is provided.
+    /// Returns `None` by default so mock implementations continue using `fetch_json(PUBLIC_IP_URL)`
+    /// + `resolve_location_from_ip`; [`LiveDeps`] overrides this to call `https://ipwho.is/` once with caching.
+    fn resolve_self_location(
+        &self,
+    ) -> impl Future<Output = Option<Result<Option<Location>, DaylightError>>> + Send {
+        async { None }
     }
     /// Weather for a place and time.
     fn weather_data(
@@ -81,7 +89,25 @@ impl<H: HttpClient> CurrentCctDeps for LiveDeps<H> {
         &self,
         ip: Option<&str>,
     ) -> Result<Option<Location>, DaylightError> {
-        geoip::lookup_location_from_ip(&self.http, ip, EXTERNAL_FETCH_TIMEOUT).await
+        geoip::lookup_location_cached(
+            &self.http,
+            ip,
+            self.weather.paths.cache.parent(),
+            EXTERNAL_FETCH_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn resolve_self_location(&self) -> Option<Result<Option<Location>, DaylightError>> {
+        Some(
+            geoip::lookup_location_cached(
+                &self.http,
+                None,
+                self.weather.paths.cache.parent(),
+                EXTERNAL_FETCH_TIMEOUT,
+            )
+            .await,
+        )
     }
 
     async fn weather_data(
@@ -171,7 +197,9 @@ pub async fn calculate_current_cct<D: CurrentCctDeps>(
         max_lux: system_max_lux.clone(),
         simulation_max_lux: None,
     };
-    let result = calculate_cct(
+    let mut solar_cache = SolarDayCache::new(lat, lon);
+    let solar_ctx = solar_cache.point_context(time);
+    let result = calculate_cct_with_solar(
         lat,
         lon,
         time,
@@ -180,6 +208,7 @@ pub async fn calculate_current_cct<D: CurrentCctDeps>(
             ..base.clone()
         },
         curve_type,
+        &solar_ctx,
     );
 
     let mut effective = None;
@@ -200,7 +229,11 @@ pub async fn calculate_current_cct<D: CurrentCctDeps>(
             ),
         };
         effective = Some(eff);
-        original_result = Some(calculate_cct(lat, lon, time, &base, curve_type));
+        original_result = Some(if limit_max_lux.is_none() {
+            result
+        } else {
+            calculate_cct_with_solar(lat, lon, time, &base, curve_type, &solar_ctx)
+        });
     }
 
     let raw_percent = result.intensity / 10.0;
@@ -243,6 +276,28 @@ async fn resolve_location<D: CurrentCctDeps>(
     if let (Some(lat), Some(lon)) = (settings.latitude, settings.longitude) {
         validate_location(lat, lon)?;
         return Ok((lat, lon, "config".into()));
+    }
+
+    if options.ip.as_deref().is_none_or(str::is_empty)
+        && let Some(single_hop) = deps.resolve_self_location().await
+    {
+        let location = single_hop.ok().flatten();
+        let Some(loc) = location else {
+            return Err(DaylightError::Location(
+                "Could not determine location from IP. Use --lat and --lon to specify manually, or set defaults with: amaran config --lat <lat> --lon <lon>".into(),
+            ));
+        };
+        let Some((lat, lon)) = loc.ll else {
+            return Err(DaylightError::Location(
+                "Could not determine location from IP. Use --lat and --lon to specify manually, or set defaults with: amaran config --lat <lat> --lon <lon>".into(),
+            ));
+        };
+        validate_location(lat, lon)?;
+        return Ok((
+            lat,
+            lon,
+            format!("geoip ({})", loc.ip.as_deref().unwrap_or("auto")),
+        ));
     }
 
     let ip = match &options.ip {

@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
+use futures_util::stream::{self, StreamExt};
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -64,7 +65,15 @@ async fn print_result(std: &StdOpts, call: impl AsyncFnOnce(&BleHttp) -> CmdResu
 
 pub async fn run(command: BleCommand) -> Result<()> {
     match command {
-        BleCommand::Health(args) => print_result(&args.std, async |c| c.get_health().await).await,
+        BleCommand::Health(args) => {
+            let controller = create_ble_controller(&args.std).await?;
+            let data = match controller.initial_health() {
+                Some(health) => Some(json!({ "data": health })),
+                None => ok(controller.get_health().await)?,
+            };
+            print_json(data.as_ref());
+            Ok(())
+        }
         BleCommand::WaitReady { timeout, std } => {
             let seconds = js::js_number(&timeout);
             if !seconds.is_finite() || !(0.0..=60.0).contains(&seconds) {
@@ -72,7 +81,15 @@ pub async fn run(command: BleCommand) -> Result<()> {
             }
             let wait_ms = (seconds * 1000.0).round() as u64;
             let controller = create_ble_controller(&std).await?;
-            let data = ok(controller.wait_ready(wait_ms).await)?;
+            let data = match controller.initial_health() {
+                Some(health)
+                    if health.get("connected").and_then(Value::as_bool) == Some(true)
+                        || wait_ms == 0 =>
+                {
+                    Some(json!({ "data": health }))
+                }
+                _ => ok(controller.wait_ready(wait_ms).await)?,
+            };
             let connected = data
                 .as_ref()
                 .and_then(|value| value.get("data"))
@@ -164,7 +181,9 @@ pub async fn run(command: BleCommand) -> Result<()> {
         }
         BleCommand::Dashboard { open, std } => {
             let controller = create_ble_controller(&std).await?;
-            ok(controller.get_health().await)?;
+            if controller.initial_health().is_none() {
+                ok(controller.get_health().await)?;
+            }
             let configured = load_config()?.and_then(|c| c.ble_url);
             let base = std
                 .url
@@ -354,9 +373,16 @@ pub async fn run(command: BleCommand) -> Result<()> {
                             })
                             .cloned()
                             .collect();
-                        for device in lights {
-                            let id = nid(&device);
-                            let data = ok(controller.get_product_info(&id).await)?;
+                        let controller_ref = &controller;
+                        let mut ordered = stream::iter(lights)
+                            .map(|device| async move {
+                                let id = nid(&device);
+                                let res = controller_ref.get_product_info(&id).await;
+                                (device, res)
+                            })
+                            .buffered(6);
+                        while let Some((device, res)) = ordered.next().await {
+                            let data = ok(res)?;
                             println!(
                                 "{} {}",
                                 to_js_string(device.get("node_id")),
@@ -728,16 +754,15 @@ async fn stream_samples(
     let result = async {
         let mut process = MediaProcess::spawn(source).map_err(|error| anyhow!("{error}"))?;
         let streamed = async {
+            if !matches!(state_of(status), "preparing" | "running") {
+                return Ok(());
+            }
             let id = id_of(status);
             while let Some(sample) = process
                 .next(&capture)
                 .await
                 .map_err(|error| anyhow!("{error}"))?
             {
-                *status = program_status(ok(controller.get_programs(Some(&id)).await)?.as_ref())?;
-                if !matches!(state_of(status), "preparing" | "running") {
-                    break;
-                }
                 let sample = serde_json::to_value(sample)?;
                 if let Err(error) = ok(controller.program_sample(&id, sample).await) {
                     *status =

@@ -1,4 +1,6 @@
-import { createCipheriv, createDecipheriv, timingSafeEqual } from 'node:crypto';
+import { type Cipheriv, createCipheriv, createDecipheriv, timingSafeEqual } from 'node:crypto';
+
+const ZERO_BLOCK = Buffer.alloc(16);
 
 export function aesBlock(key: Buffer, data: Buffer): Buffer {
   const cipher = createCipheriv('aes-128-ecb', key, null);
@@ -13,24 +15,53 @@ function double(block: Buffer): Buffer {
   return result;
 }
 
-export function cmac(key: Buffer, message: Buffer): Buffer {
-  const k1 = double(aesBlock(key, Buffer.alloc(16)));
-  const k2 = double(k1);
-  const complete = message.length > 0 && message.length % 16 === 0;
-  const count = Math.max(1, Math.ceil(message.length / 16));
-  let state: Buffer = Buffer.alloc(16);
-  for (let i = 0; i < count; i++) {
-    const block = Buffer.alloc(16);
-    message.copy(block, 0, i * 16, (i + 1) * 16);
-    if (i === count - 1) {
-      if (!complete) block[message.length % 16] = 128;
-      const subkey = complete ? k1 : k2;
-      for (let j = 0; j < 16; j++) block[j] ^= subkey[j];
-    }
-    for (let j = 0; j < 16; j++) block[j] ^= state[j];
-    state = aesBlock(key, block);
+/**
+ * Reuses a persistent OpenSSL AES-128-ECB cipher context across independent 16-byte blocks.
+ * With auto-padding disabled, ECB has no inter-block state, so each 16-byte `update()`
+ * produces the exact ciphertext block without per-call EVP context allocation.
+ */
+class Aes128Ecb {
+  private readonly cipher: Cipheriv;
+  constructor(key: Buffer) {
+    this.cipher = createCipheriv('aes-128-ecb', key, null);
+    this.cipher.setAutoPadding(false);
   }
-  return state;
+  encryptBlock(block: Buffer): Buffer {
+    return this.cipher.update(block);
+  }
+}
+
+class Aes128Cmac {
+  private readonly ecb: Aes128Ecb;
+  private readonly k1: Buffer;
+  private readonly k2: Buffer;
+  constructor(key: Buffer) {
+    this.ecb = new Aes128Ecb(key);
+    this.k1 = double(this.ecb.encryptBlock(ZERO_BLOCK));
+    this.k2 = double(this.k1);
+  }
+  mac(message: Buffer): Buffer {
+    const complete = message.length > 0 && message.length % 16 === 0;
+    const count = Math.max(1, Math.ceil(message.length / 16));
+    let state: Buffer = ZERO_BLOCK;
+    const block = Buffer.alloc(16);
+    for (let i = 0; i < count; i++) {
+      block.fill(0);
+      message.copy(block, 0, i * 16, (i + 1) * 16);
+      if (i === count - 1) {
+        if (!complete) block[message.length % 16] = 128;
+        const subkey = complete ? this.k1 : this.k2;
+        for (let j = 0; j < 16; j++) block[j] ^= subkey[j];
+      }
+      for (let j = 0; j < 16; j++) block[j] ^= state[j];
+      state = this.ecb.encryptBlock(block);
+    }
+    return state;
+  }
+}
+
+export function cmac(key: Buffer, message: Buffer): Buffer {
+  return new Aes128Cmac(key).mac(message);
 }
 
 function s1(text: string): Buffer {
@@ -90,6 +121,11 @@ export class MeshCrypto {
   private readonly beacon: Buffer;
   private readonly identity: Buffer;
   private readonly application: Buffer;
+  private readonly privacyEcb: Aes128Ecb;
+  private readonly identityEcb: Aes128Ecb;
+  private readonly beaconCmac: Aes128Cmac;
+  private readonly identityInput = Buffer.alloc(16);
+  private readonly pecbInput = Buffer.alloc(16);
 
   constructor(networkKey: string, applicationKey: string) {
     if (![networkKey, applicationKey].every((key) => /^[0-9a-f]{32}$/i.test(key))) {
@@ -106,34 +142,39 @@ export class MeshCrypto {
     this.networkId = cmac(cmac(s1('smk3'), net), Buffer.from('id64\x01')).subarray(8);
     this.beacon = cmac(cmac(s1('nkbk'), net), Buffer.from('id128\x01'));
     this.identity = cmac(cmac(s1('nkik'), net), Buffer.from('id128\x01'));
+    this.privacyEcb = new Aes128Ecb(this.privacy);
+    this.identityEcb = new Aes128Ecb(this.identity);
+    this.beaconCmac = new Aes128Cmac(this.beacon);
   }
 
   matchesAdvertisement(data: Buffer, addresses: number[]): boolean {
     if (data.length === 9 && data[0] === 0) return timingSafeEqual(data.subarray(1), this.networkId);
     if (data.length !== 17 || data[0] !== 1) return false;
-    return addresses.some((address) => {
-      const input = Buffer.alloc(16);
-      data.copy(input, 6, 9);
-      input.writeUInt16BE(address, 14);
-      return timingSafeEqual(aesBlock(this.identity, input).subarray(8), data.subarray(1, 9));
-    });
+    const expectedHash = data.subarray(1, 9);
+    const input = this.identityInput;
+    data.copy(input, 6, 9, 17);
+    for (let i = 0; i < addresses.length; i++) {
+      input.writeUInt16BE(addresses[i], 14);
+      if (timingSafeEqual(this.identityEcb.encryptBlock(input).subarray(8), expectedHash)) return true;
+    }
+    return false;
   }
 
   readBeacon(data: Buffer): number {
     if (data.length !== 22 || data[0] !== 1 || !timingSafeEqual(data.subarray(2, 10), this.networkId)) {
       throw new Error('Beacon does not identify this mesh network');
     }
-    const signature = cmac(this.beacon, data.subarray(1, 14)).subarray(0, 8);
+    const signature = this.beaconCmac.mac(data.subarray(1, 14)).subarray(0, 8);
     if (!timingSafeEqual(signature, data.subarray(14))) throw new Error('Invalid mesh beacon authentication');
     if (data[1] & 1) throw new Error('Mesh key refresh is active; import current keys before controlling lights');
     return data.readUInt32BE(10);
   }
 
   private pecb(iv: number, encrypted: Buffer): Buffer {
-    const data = Buffer.alloc(16);
+    const data = this.pecbInput;
     data.writeUInt32BE(iv, 5);
     encrypted.copy(data, 9, 0, 7);
-    return aesBlock(this.privacy, data);
+    return this.privacyEcb.encryptBlock(data);
   }
 
   network(message: NetworkMessage, proxy = false): Buffer {

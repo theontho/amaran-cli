@@ -1,7 +1,10 @@
 import { spawn } from 'node:child_process';
 import { accessSync, constants, existsSync, realpathSync, statSync } from 'node:fs';
+import { endianness } from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
+
+const IS_LITTLE_ENDIAN = endianness() === 'LE';
 
 const Region = z.object({
   x: z.number().int().min(0),
@@ -62,21 +65,72 @@ export function mediaExecutable(): string {
 }
 
 export function decodeAudio(data: Buffer): MediaSample {
-  let squares = 0;
   if (!data.length || data.length % 4) throw new Error('Invalid PCM frame');
-  for (let i = 0; i < data.length; i += 4) {
-    const value = data.readFloatLE(i);
-    if (!Number.isFinite(value)) throw new Error('Nonfinite audio sample');
-    squares += value * value;
+  const count = data.length >>> 2;
+  let squares = 0;
+  if (IS_LITTLE_ENDIAN && (data.byteOffset & 3) === 0) {
+    const samples = new Float32Array(data.buffer, data.byteOffset, count);
+    for (let i = 0; i < count; i++) {
+      const value = samples[i];
+      if (!Number.isFinite(value)) throw new Error('Nonfinite audio sample');
+      squares += value * value;
+    }
+  } else {
+    for (let i = 0; i < data.length; i += 4) {
+      const value = data.readFloatLE(i);
+      if (!Number.isFinite(value)) throw new Error('Nonfinite audio sample');
+      squares += value * value;
+    }
   }
-  return { rms: Math.min(1, Math.sqrt(squares / (data.length / 4))) };
+  return { rms: Math.min(1, Math.sqrt(squares / count)) };
 }
 export function decodeImage(data: Buffer): MediaSample {
   if (!data.length || data.length % 3) throw new Error('Invalid RGB frame');
-  const rgb: [number, number, number] = [0, 0, 0];
-  for (let i = 0; i < data.length; i++) rgb[i % 3] += data[i];
-  for (let i = 0; i < 3; i++) rgb[i] = Math.round(rgb[i] / (data.length / 3));
-  return { rgb };
+  let r = 0,
+    g = 0,
+    b = 0;
+  for (let i = 0; i < data.length; i += 3) {
+    r += data[i];
+    g += data[i + 1];
+    b += data[i + 2];
+  }
+  const pixels = data.length / 3;
+  return { rgb: [Math.round(r / pixels), Math.round(g / pixels), Math.round(b / pixels)] };
+}
+
+/**
+ * Reusable fixed-size frame assembler that avoids repeated `Buffer.concat` allocations
+ * across chunked media streams while keeping assembled frames 4-byte aligned for `Float32Array`.
+ */
+export class FrameAssembler<T> {
+  private readonly frame: Buffer;
+  private filled = 0;
+  constructor(
+    readonly frameBytes: number,
+    private readonly decode: (frame: Buffer) => T
+  ) {
+    this.frame = Buffer.allocUnsafe(frameBytes);
+  }
+  push(chunk: Buffer): T | undefined {
+    let offset = 0;
+    let latest: T | undefined;
+    while (offset < chunk.length) {
+      if (this.filled === 0 && chunk.length - offset >= this.frameBytes) {
+        latest = this.decode(chunk.subarray(offset, offset + this.frameBytes));
+        offset += this.frameBytes;
+        continue;
+      }
+      const take = Math.min(this.frameBytes - this.filled, chunk.length - offset);
+      chunk.copy(this.frame, this.filled, offset, offset + take);
+      this.filled += take;
+      offset += take;
+      if (this.filled === this.frameBytes) {
+        this.filled = 0;
+        latest = this.decode(this.frame);
+      }
+    }
+    return latest;
+  }
 }
 
 export function mediaCommand(source: MediaSource): {
@@ -120,8 +174,8 @@ export async function* mediaSamples(source: MediaSource, signal: AbortSignal): A
   signal.throwIfAborted();
   const command = mediaCommand(source);
   const child = spawn(command.executable, command.args, { stdio: ['ignore', 'pipe', 'pipe'] });
-  let pending = Buffer.alloc(0),
-    latest: MediaSample | undefined,
+  const assembler = new FrameAssembler(command.frameBytes, command.audio ? decodeAudio : decodeImage);
+  let latest: MediaSample | undefined,
     failure: Error | undefined,
     ended = false,
     stderr = '';
@@ -133,11 +187,9 @@ export async function* mediaSamples(source: MediaSource, signal: AbortSignal): A
   child.stdout.on('data', (data: Buffer) => {
     let produced = false;
     try {
-      pending = Buffer.concat([pending, data]);
-      while (pending.length >= command.frameBytes) {
-        const frame = pending.subarray(0, command.frameBytes);
-        pending = pending.subarray(command.frameBytes);
-        latest = command.audio ? decodeAudio(frame) : decodeImage(frame);
+      const sample = assembler.push(data);
+      if (sample !== undefined) {
+        latest = sample;
         produced = true;
       }
     } catch (error) {

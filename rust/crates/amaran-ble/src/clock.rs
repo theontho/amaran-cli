@@ -10,9 +10,49 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use futures::stream::{self, StreamExt, TryStreamExt};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{BleError, Result};
+
+/// Bounded BLE mesh read/config pipeline concurrency.
+pub const MESH_PIPELINE_WIDTH: usize = 6;
+
+/// Runs `f` over `items` with bounded concurrency, preserving input order.
+pub async fn map_bounded<T, R, F, Fut>(items: Vec<T>, concurrency: usize, f: F) -> Vec<R>
+where
+    F: FnMut(T) -> Fut,
+    Fut: Future<Output = R>,
+{
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let width = concurrency.max(1).min(items.len());
+    stream::iter(items.into_iter().map(f))
+        .buffered(width)
+        .collect()
+        .await
+}
+
+/// Runs fallible `f` over `items` with bounded concurrency, preserving input order.
+pub async fn try_map_bounded<T, R, F, Fut>(
+    items: Vec<T>,
+    concurrency: usize,
+    f: F,
+) -> Result<Vec<R>>
+where
+    F: FnMut(T) -> Fut,
+    Fut: Future<Output = Result<R>>,
+{
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let width = concurrency.max(1).min(items.len());
+    stream::iter(items.into_iter().map(f))
+        .buffered(width)
+        .try_collect()
+        .await
+}
 
 /// How far the system clock may disagree with the anchor before it is taken
 /// as a clock step (an NTP correction) and the anchor moves to follow it.

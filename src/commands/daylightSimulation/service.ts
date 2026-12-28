@@ -6,10 +6,11 @@ import { fileURLToPath } from 'node:url';
 import chalk from 'chalk';
 import type { Command } from 'commander';
 import { CURVE_HELP_TEXT, DEFAULT_CURVE, DEFAULT_CURVE_TYPE } from '../../daylightSimulation/constants.js';
-import { SERVICE_LABEL } from '../../daylightSimulation/dashboardStatus.js';
 import type { CommandDeps, CommandOptions } from '../../deviceControl/types.js';
 import { escapeXmlText, parseStrictInteger } from '../parseUtils.js';
 import { parseCliNumberOrExit } from './scheduleHelpers.js';
+
+const SERVICE_LABEL = 'com.hmmfn.amaran.circadian-service';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -32,6 +33,45 @@ function getLaunchAgentPaths() {
     logPath: path.join(homeDir, 'Library', 'Logs', 'amaran-circadian-service.log'),
     errorLogPath: path.join(homeDir, 'Library', 'Logs', 'amaran-circadian-service-error.log'),
   };
+}
+
+const SERVICE_LOG_TAIL_BYTES = 64 * 1024;
+
+/**
+ * Read at most `maxBytes` from the end of a file, avoiding loading multi-megabyte logs
+ * into memory just to display recent lines.
+ */
+export function readFileTail(filePath: string, maxBytes = SERVICE_LOG_TAIL_BYTES): string {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const { size } = fs.fstatSync(fd);
+    if (size === 0 || maxBytes <= 0) return '';
+    const bytesToRead = Math.min(size, maxBytes);
+    const offset = size - bytesToRead;
+    const buffer = Buffer.allocUnsafe(bytesToRead);
+    let readTotal = 0;
+    while (readTotal < bytesToRead) {
+      const readNow = fs.readSync(fd, buffer, readTotal, bytesToRead - readTotal, offset + readTotal);
+      if (readNow <= 0) break;
+      readTotal += readNow;
+    }
+    const text = buffer.subarray(0, readTotal).toString('utf8');
+    if (offset > 0) {
+      const firstNewline = text.indexOf('\n');
+      if (firstNewline !== -1) {
+        return text.slice(firstNewline + 1);
+      }
+    }
+    return text;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export function readLastLogLines(filePath: string, count = 3, maxBytes = SERVICE_LOG_TAIL_BYTES): string[] {
+  const tail = readFileTail(filePath, maxBytes).trim();
+  if (!tail) return [];
+  return tail.split('\n').slice(-count);
 }
 
 export function registerService(program: Command, deps: CommandDeps) {
@@ -244,8 +284,7 @@ async function handleStatus() {
       const logStats = fs.statSync(logPath);
       console.log(`  Last run: ${logStats.mtime.toLocaleString()}`);
 
-      const logContent = fs.readFileSync(logPath, 'utf8');
-      const lastLines = logContent.trim().split('\n').slice(-3);
+      const lastLines = readLastLogLines(logPath, 3);
       if (lastLines.length > 0 && lastLines[0]) {
         console.log(chalk.gray('  Recent output:'));
         for (const line of lastLines) {
@@ -255,15 +294,12 @@ async function handleStatus() {
     }
 
     if (fs.existsSync(errorLogPath)) {
-      const errorContent = fs.readFileSync(errorLogPath, 'utf8').trim();
-      if (errorContent) {
+      const errorLines = readLastLogLines(errorLogPath, 3).filter((line) => line.trim());
+      if (errorLines.length > 0) {
         console.log(chalk.red('  Recent errors:'));
-        errorContent
-          .split('\n')
-          .slice(-3)
-          .forEach((line) => {
-            if (line.trim()) console.log(chalk.red(`    ${line}`));
-          });
+        for (const line of errorLines) {
+          console.log(chalk.red(`    ${line}`));
+        }
       }
     }
   } catch (error) {

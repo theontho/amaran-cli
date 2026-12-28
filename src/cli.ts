@@ -1,38 +1,41 @@
 #!/usr/bin/env node
 
-import { realpathSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import chalk from 'chalk';
-import { Command } from 'commander';
-import { parseBackendOption } from './commands/parseUtils.js';
-import { registerCommands } from './commands.js';
-import { loadConfig, saveConfig } from './config.js';
-import { rotateServiceLogs } from './daylightSimulation/serviceLog.js';
-import { handleAutostart } from './deviceControl/autostart.js';
-import BleHttpController from './deviceControl/bleHttpControl.js';
-import { discoverLocalWebSocket } from './deviceControl/discovery.js';
-import LightController from './deviceControl/lightControl.js';
-import { enableGlobalTimestamps } from './deviceControl/logging.js';
-import type { Config, Device, LightBackend } from './deviceControl/types.js';
+import type { ChalkInstance } from 'chalk';
+import type { Command } from 'commander';
+import type BleHttpController from './deviceControl/bleHttpControl.js';
+import type LightController from './deviceControl/lightControl.js';
+import type { CommandDeps, Config, Device, LightBackend } from './deviceControl/types.js';
 
-// Enable global timestamps only if running in service mode
-if (process.argv.includes('--service-mode')) {
-  rotateServiceLogs();
-  enableGlobalTimestamps();
-  // A normal run is not an error: keep the per-run marker out of the error log.
-  console.log(chalk.blue('Circadian lighting service started'));
+function readPackageVersion(): string {
+  const raw = readFileSync(new URL('../package.json', import.meta.url), 'utf8');
+  return (JSON.parse(raw) as { version: string }).version;
 }
-
-const program = new Command();
-
-// Configure help output
-import packageJson from '../package.json' with { type: 'json' };
-
-const { version } = packageJson;
 
 function getRuntimeLabel(): string {
   return fileURLToPath(import.meta.url).endsWith(path.join('src', 'cli.ts')) ? ' (dev)' : '';
+}
+
+function isDirectRun(): boolean {
+  const entrypoint = process.argv[1];
+  if (!entrypoint) return false;
+
+  try {
+    return realpathSync(entrypoint) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+function resolveDirectSubcommand(args: string[]): string | null {
+  for (const arg of args) {
+    if (arg === '--service-mode') continue;
+    if (arg === '--' || arg.startsWith('-')) return null;
+    return arg;
+  }
+  return null;
 }
 
 const HELP_DETAILS: Record<string, { notes?: string[]; examples: string[] }> = {
@@ -136,147 +139,63 @@ const HELP_DETAILS: Record<string, { notes?: string[]; examples: string[] }> = {
   },
 };
 
-program
-  .name('amaran-cli')
-  .description(
-    'Control Aputure Amaran lights through Amaran Desktop or the verified local Bluetooth Mesh daemon, with circadian automation.'
-  )
-  .version(version, '-v, --version', 'output the current version')
-  .option('--service-mode', 'Internal flag for being run from background service')
-  .configureHelp({
-    sortSubcommands: true,
-    sortOptions: true,
-    showGlobalOptions: true,
-    formatHelp: (cmd, helper) => {
-      const isRoot = cmd.name() === 'amaran-cli';
-      const commandPath = isRoot ? [] : [cmd.name()];
-      let current = cmd.parent;
+let chalkInstance: ChalkInstance | undefined;
+let configModule: typeof import('./config.js') | undefined;
 
-      while (current && current.name() !== 'amaran-cli') {
-        commandPath.unshift(current.name());
-        current = current.parent;
-      }
+async function ensureChalk(): Promise<ChalkInstance> {
+  if (!chalkInstance) {
+    chalkInstance = (await import('chalk')).default;
+  }
+  return chalkInstance;
+}
 
-      const commandName = commandPath.join(' ');
-      const displayName = 'amaran-cli';
+async function ensureConfigModule(): Promise<typeof import('./config.js')> {
+  if (!configModule) {
+    configModule = await import('./config.js');
+  }
+  return configModule;
+}
 
-      const sections = [
-        `${chalk.blue(`Amaran Light Control CLI - v${version}${getRuntimeLabel()}`)}`,
-        '',
-        `${chalk.blue('Usage:')} ${displayName}${commandName ? ` ${commandName}` : ''} [options]${isRoot ? ' [command]' : ''}`,
-        '',
-      ];
-
-      if (cmd.description()) {
-        sections.push(`${chalk.blue('Description:')} ${cmd.description()}`, '');
-      }
-
-      if (cmd.usage() && cmd.usage() !== '[options] [command]') {
-        const usage = cmd.usage().replace(/^\s*/, '');
-        sections.push(`${chalk.blue('Usage:')} ${cmd.name()} ${chalk.blue(usage)}`, '');
-      }
-
-      const options = helper.visibleOptions(cmd);
-      if (options.length > 0) {
-        sections.push(chalk.blue('Options:'));
-
-        // Calculate the maximum length of the raw flags (visible text)
-        const maxOptionWidth = Math.max(
-          ...options.map((o) => o.flags.length),
-          20 // Minimum width
-        );
-
-        sections.push(
-          ...options.map((option) => {
-            const formattedFlags = option.flags
-              .split(/\s+/)
-              .map((part) => {
-                const flagMatch = part.match(/^(--?[\w-]+)(,?)$/);
-                if (flagMatch) {
-                  const [, flag, comma] = flagMatch;
-                  const isShortFlag = flag.startsWith('-') && !flag.startsWith('--');
-                  const flagColor = isShortFlag ? chalk.cyan : chalk.blue;
-                  return `${flagColor(flag)}${comma}`;
-                }
-                if (/^(?:<[^>]+>|\[[^\]]+\])$/.test(part)) {
-                  return chalk.blue(part);
-                }
-                return part;
-              })
-              .join(' ');
-
-            // Calculate padding needed based on the original flags length
-            const padding = ' '.repeat(maxOptionWidth - option.flags.length + 2);
-
-            return `  ${formattedFlags}${padding}${option.description}`;
-          })
-        );
-        sections.push('');
-      }
-
-      const commands = helper.visibleCommands(cmd);
-      if (commands.length > 0) {
-        sections.push(chalk.blue('Commands:'));
-
-        const maxCommandWidth = Math.max(
-          ...commands.map((c) => {
-            const usage = c.usage() || '';
-            return c.name().length + (usage ? usage.length + 1 : 0);
-          }),
-          25 // Minimum width
-        );
-
-        sections.push(
-          ...commands.map((cmd) => {
-            const name = cmd.name();
-            const usage = cmd.usage() || '';
-            const desc = cmd.description() || '';
-            const rawWidth = name.length + (usage ? usage.length + 1 : 0);
-            const padding = ' '.repeat(Math.max(0, maxCommandWidth - rawWidth));
-            const formattedUsage = usage ? ` ${chalk.blue(usage)}` : '';
-            return `  ${chalk.green(name)}${formattedUsage}${padding}  ${desc}`;
-          })
-        );
-        sections.push('');
-      }
-
-      const details = HELP_DETAILS[commandName];
-      if (details?.notes?.length) {
-        sections.push(chalk.blue('Notes:'), ...details.notes.map((note) => `  ${note}`), '');
-      }
-      if (details?.examples.length) {
-        sections.push(chalk.blue('Examples:'), ...details.examples.map((example) => `  $ ${example}`), '');
-      }
-
-      sections.push(`Run ${chalk.blue('amaran-cli <command> --help')} for more information about a command.`);
-
-      return sections.join('\n');
-    },
-  })
-  .showHelpAfterError('(add --help for additional information)');
+function loadCliConfig(): Config | null {
+  if (!configModule) {
+    throw new Error('Configuration module was not initialized before loadConfig()');
+  }
+  return configModule.loadConfig();
+}
 
 function saveCliConfig(config: Config, changes?: string[]): void {
+  if (!configModule) {
+    throw new Error('Configuration module was not initialized before saveConfig()');
+  }
+  const green = (text: string) => (chalkInstance ? chalkInstance.green(text) : text);
+  const red = (text: string) => (chalkInstance ? chalkInstance.red(text) : text);
   try {
-    saveConfig(config);
+    configModule.saveConfig(config);
 
     if (changes && changes.length > 0) {
-      console.log(chalk.green('Configuration saved successfully:'));
+      console.log(green('Configuration saved successfully:'));
       changes.forEach((change) => {
-        console.log(chalk.green(`  • ${change}`));
+        console.log(green(`  • ${change}`));
       });
     } else {
-      console.log(chalk.green('Configuration saved successfully'));
+      console.log(green('Configuration saved successfully'));
     }
   } catch (error) {
-    console.error(chalk.red('Error saving configuration:'), error);
+    console.error(red('Error saving configuration:'), error);
     throw error;
   }
 }
 
 function saveWsUrl(url: string) {
-  const current = loadConfig() || {};
+  const current = loadCliConfig() || {};
   current.wsUrl = url;
   saveCliConfig(current, [`WebSocket URL: ${url}`]);
+}
+
+function parseBackend(value: unknown): LightBackend | undefined {
+  if (value === undefined) return undefined;
+  if (value === 'ble' || value === 'desktop' || value === 'websocket') return value;
+  throw new Error('Backend must be "ble" or "desktop" ("websocket" remains an alias)');
 }
 
 // Create light controller with connection handling
@@ -286,15 +205,22 @@ async function createController(
   debug?: boolean,
   backend?: LightBackend
 ): Promise<LightController | BleHttpController> {
-  const config = loadConfig();
+  const [cfgMod, chalk] = await Promise.all([ensureConfigModule(), ensureChalk()]);
+  const config = cfgMod.loadConfig();
   const selectedBackend = backend || config?.backend || 'ble';
   if (selectedBackend === 'ble') {
     const url = wsUrl || config?.bleUrl || 'http://localhost:2708';
     if (debug) {
       console.log(chalk.blue(`Connecting to BLE HTTP backend at ${url}`));
     }
-    return BleHttpController.connect(url, config?.bleApiKey);
+    const { default: BleHttpControllerClass } = await import('./deviceControl/bleHttpControl.js');
+    return BleHttpControllerClass.connect(url, config?.bleApiKey);
   }
+
+  const [{ default: LightControllerClass }, { discoverLocalWebSocket }] = await Promise.all([
+    import('./deviceControl/lightControl.js'),
+    import('./deviceControl/discovery.js'),
+  ]);
 
   let url = wsUrl || config?.wsUrl;
   const id = clientId || config?.clientId || 'amaran-cli';
@@ -305,18 +231,30 @@ async function createController(
       let hasResolved = false;
       let hasRejected = false;
 
-      const controller = new LightController(candidateUrl, id, undefined, debugMode);
+      const controller = new LightControllerClass(candidateUrl, id, undefined, debugMode);
 
+      // Set up error handling on the WebSocket to catch connection errors
+      const ws = controller.getWebSocket();
       const timeout = setTimeout(() => {
         if (!hasResolved && !hasRejected) {
           hasRejected = true;
-          void controller.disconnect().catch(() => undefined);
+          try {
+            ws.terminate();
+          } catch {
+            // Ignore termination errors
+          }
           reject(new Error('Connection timeout'));
         }
       }, 8000);
-
-      const ws = controller.getWebSocket();
       ws.on('error', (error: Error) => {
+        if (debugMode) {
+          console.error('WebSocket error:', error);
+        } else {
+          // Extract address and port from the error message for cleaner output
+          const addressMatch = error.message.match(/(\S+:\d+)/);
+          const addressPort = addressMatch ? addressMatch[1] : candidateUrl;
+          console.error(chalk.red(`WebSocket connection failed to ${addressPort}`));
+        }
         if (!hasResolved && !hasRejected) {
           hasRejected = true;
           clearTimeout(timeout);
@@ -330,8 +268,10 @@ async function createController(
 
         clearTimeout(timeout);
         if (!success) {
-          hasRejected = true;
-          reject(new Error(message || 'Failed to fetch device list'));
+          if (!hasRejected) {
+            hasRejected = true;
+            reject(new Error(message || 'Failed to fetch device list'));
+          }
           return;
         }
         if (!hasResolved) {
@@ -366,8 +306,8 @@ async function createController(
   try {
     return await connectWithUrl(url);
   } catch (e) {
-    const config = loadConfig();
-    const autoStartEnabled = config?.autoStartApp !== false; // Default to true
+    const freshConfig = cfgMod.loadConfig();
+    const autoStartEnabled = freshConfig?.autoStartApp !== false; // Default to true
 
     if (autoStartEnabled) {
       console.log(chalk.blue('🚀 Amaran desktop app not running, starting...'));
@@ -378,18 +318,17 @@ async function createController(
     }
 
     // Attempt to start the Amaran desktop app
+    const { handleAutostart, waitForDesktopWebSocket } = await import('./deviceControl/autostart.js');
     const autostartSuccess = await handleAutostart(debugMode);
 
-    if (autostartSuccess) {
-      // Give the app a moment to fully start up and begin listening
-      if (debugMode) {
-        console.log(chalk.blue('Waiting for app to initialize...'));
-      }
-      await new Promise((resolve) => setTimeout(resolve, 3000));
+    if (autostartSuccess && debugMode) {
+      console.log(chalk.blue('Waiting for app to initialize...'));
     }
 
-    // Try discovery again (in case the app started on a different port)
-    const found = await discoverLocalWebSocket('127.0.0.1', debugMode);
+    // Poll for discovery with bounded backoff if autostart ran (or try once otherwise)
+    const found = autostartSuccess
+      ? await waitForDesktopWebSocket(() => discoverLocalWebSocket('127.0.0.1', debugMode), { maxWaitMs: 5000 })
+      : await discoverLocalWebSocket('127.0.0.1', debugMode);
     if (found) {
       if (debugMode) {
         console.log(chalk.green(`✓ Discovered fallback WebSocket at ${found.url}`));
@@ -401,7 +340,7 @@ async function createController(
     // Provide appropriate error message based on what happened
     if (!autoStartEnabled) {
       console.log(chalk.yellow('Amaran desktop app is not running and autostart is disabled.'));
-      console.log(chalk.yellow('Enable autostart with: amaran-cli config --auto-start-app true'));
+      console.log(chalk.yellow('Enable autostart with: amaran config --auto-start-app true'));
     } else if (!autostartSuccess) {
       console.log(chalk.yellow('Could not start Amaran desktop app. Please ensure it is installed and try again.'));
     } else {
@@ -416,7 +355,8 @@ async function createController(
 function asyncCommand<T extends unknown[]>(fn: (...args: T) => Promise<void>) {
   return (...args: T): Promise<void> => {
     return fn(...args).catch((error) => {
-      console.error(chalk.red('Error:'), error.message);
+      const prefix = chalkInstance ? chalkInstance.red('Error:') : 'Error:';
+      console.error(prefix, error.message);
       process.exit(1);
     });
   };
@@ -441,34 +381,202 @@ function findDevice(controller: LightController, deviceQuery: string): Device | 
   return device || null;
 }
 
-registerCommands(program, {
+function buildProgram(
+  CommandClass: typeof import('commander').Command,
+  chalk: ChalkInstance,
+  version: string
+): Command {
+  const prog = new CommandClass();
+
+  prog
+    .name('amaran-cli')
+    .description(
+      'Control Aputure Amaran lights through Amaran Desktop or the verified local Bluetooth Mesh daemon, with circadian automation.'
+    )
+    .version(version, '-v, --version', 'output the current version')
+    .option('--service-mode', 'Internal flag for being run from background service')
+    .configureHelp({
+      sortSubcommands: true,
+      sortOptions: true,
+      showGlobalOptions: true,
+      formatHelp: (cmd, helper) => {
+        const isRoot = cmd.name() === 'amaran-cli';
+        const commandPath = isRoot ? [] : [cmd.name()];
+        let current = cmd.parent;
+
+        // Build the full command path
+        while (current && current.name() !== 'amaran-cli') {
+          commandPath.unshift(current.name());
+          current = current.parent;
+        }
+
+        const commandName = commandPath.join(' ');
+        const displayName = 'amaran-cli';
+
+        const sections = [
+          `${chalk.blue(`Amaran Light Control CLI - v${version}${getRuntimeLabel()}`)}`,
+          '',
+          `${chalk.blue('Usage:')} ${displayName}${commandName ? ` ${commandName}` : ''} [options]${isRoot ? ' [command]' : ''}`,
+          '',
+        ];
+
+        // Add command description if available
+        if (cmd.description()) {
+          sections.push(`${chalk.blue('Description:')} ${cmd.description()}`, '');
+        }
+
+        // Add command usage pattern if available
+        if (cmd.usage() && cmd.usage() !== '[options] [command]') {
+          const usage = cmd.usage().replace(/^\s*/, '');
+          sections.push(`${chalk.blue('Usage:')} ${cmd.name()} ${chalk.blue(usage)}`, '');
+        }
+
+        // Add options
+        const options = helper.visibleOptions(cmd);
+        if (options.length > 0) {
+          sections.push(chalk.blue('Options:'));
+
+          // Calculate the maximum length of the raw flags (visible text)
+          const maxOptionWidth = Math.max(
+            ...options.map((o) => o.flags.length),
+            20 // Minimum width
+          );
+
+          sections.push(
+            ...options.map((option) => {
+              // Split the flags and replace parameter placeholders with bright white
+              const formattedFlags = option.flags
+                .split(/\s+/)
+                .map((part) => {
+                  // Match parameter placeholders like <curve> or <date>
+                  const match = part.match(/^(--?[\w-]+)(?:\s+(<[^>]+>))?/);
+                  if (!match) return part;
+
+                  const [_, flag, param] = match;
+                  // Use blue for parameters and long options for better visibility in light mode
+                  const isShortFlag = flag.startsWith('-') && !flag.startsWith('--');
+                  const flagColor = isShortFlag ? chalk.cyan : chalk.blue;
+                  return param ? `${flagColor(flag)} ${chalk.blue(param)}` : flagColor(flag);
+                })
+                .join(' ');
+
+              // Calculate padding needed based on the original flags length
+              const padding = ' '.repeat(maxOptionWidth - option.flags.length + 2);
+
+              return `  ${formattedFlags}${padding}${option.description}`;
+            })
+          );
+          sections.push('');
+        }
+
+        // Add commands
+        const commands = helper.visibleCommands(cmd);
+        if (commands.length > 0) {
+          sections.push(chalk.blue('Commands:'));
+
+          // Get the max command + usage length for alignment
+          const maxCommandWidth = Math.max(
+            ...commands.map((c) => {
+              const usage = c.usage() || '';
+              return c.name().length + (usage ? usage.length + 1 : 0);
+            }),
+            25 // Minimum width
+          );
+
+          sections.push(
+            ...commands.map((subcmd) => {
+              const name = subcmd.name();
+              const usage = subcmd.usage() || '';
+              const desc = subcmd.description() || '';
+              return `  ${chalk.green(name)} ${chalk.blue(usage || '').padEnd(maxCommandWidth - name.length - 1)}  ${desc}`;
+            })
+          );
+          sections.push('');
+        }
+
+        const details = HELP_DETAILS[commandName];
+        if (details?.notes?.length) {
+          sections.push(chalk.blue('Notes:'), ...details.notes.map((note) => `  ${note}`), '');
+        }
+        if (details?.examples.length) {
+          sections.push(chalk.blue('Examples:'), ...details.examples.map((example) => `  $ ${example}`), '');
+        }
+
+        sections.push(`Run ${chalk.blue('amaran-cli <command> --help')} for more information about a command.`);
+
+        return sections.join('\n');
+      },
+    })
+    .showHelpAfterError('(add --help for additional information)');
+
+  return prog;
+}
+
+const commandDeps: CommandDeps = {
   createController: (wsUrl, clientId, debug, backend) =>
-    createController(wsUrl, clientId, debug, backend === undefined ? undefined : parseBackendOption(String(backend))),
+    createController(wsUrl, clientId, debug, parseBackend(backend)),
   findDevice,
   asyncCommand,
   saveWsUrl,
-  loadConfig,
+  loadConfig: loadCliConfig,
   saveConfig: saveCliConfig,
-});
+};
 
-// Add custom help command that preserves the formatting
-program.helpCommand('help [command]', 'Display help for a specific command');
+let program!: Command;
+let registerCommands!: (targetProgram: Command, deps: CommandDeps) => void;
 
-function isDirectRun(): boolean {
-  const entrypoint = process.argv[1];
-  if (!entrypoint) return false;
+const directRun = isDirectRun();
+const cliArgs = directRun ? process.argv.slice(2) : [];
+const isFastVersion = directRun && cliArgs.length === 1 && (cliArgs[0] === '-v' || cliArgs[0] === '--version');
 
-  try {
-    return realpathSync(entrypoint) === realpathSync(fileURLToPath(import.meta.url));
-  } catch {
-    return false;
+if (isFastVersion) {
+  process.stdout.write(`${readPackageVersion()}\n`);
+} else {
+  const version = readPackageVersion();
+
+  if (process.argv.includes('--service-mode')) {
+    const [{ rotateServiceLogs }, { enableGlobalTimestamps }, chalk] = await Promise.all([
+      import('./daylightSimulation/serviceLog.js'),
+      import('./deviceControl/logging.js'),
+      ensureChalk(),
+    ]);
+    rotateServiceLogs();
+    enableGlobalTimestamps();
+    // A normal run is not an error: keep the per-run marker out of the error log.
+    console.log(chalk.blue('Circadian lighting service started'));
   }
-}
 
-// If this file is run directly, parse the arguments. Resolve symlinks so npm
-// global bins like /opt/homebrew/bin/amaran-cli still execute the CLI.
-if (isDirectRun()) {
-  program.parse(process.argv);
+  const [{ Command: CommandClass }, chalk] = await Promise.all([import('commander'), ensureChalk()]);
+  program = buildProgram(CommandClass, chalk, version);
+
+  if (directRun) {
+    program.hook('preAction', async (_thisCommand, actionCommand) => {
+      if (actionCommand.name() === 'completions') return;
+      await ensureConfigModule();
+    });
+
+    const subcommand = resolveDirectSubcommand(cliArgs);
+    let registeredSingle = false;
+    if (subcommand) {
+      const { registerCommandByName } = await import('./commandRegistry.js');
+      registeredSingle = await registerCommandByName(subcommand, program, commandDeps);
+    }
+    if (!registeredSingle) {
+      const { registerCommands: reg } = await import('./commands.js');
+      registerCommands = reg;
+      reg(program, commandDeps);
+    }
+
+    // Add custom help command after registering subcommands to preserve exact help formatting
+    program.helpCommand('help [command]', 'Display help for a specific command');
+
+    await program.parseAsync(process.argv);
+  } else {
+    const [{ registerCommands: reg }] = await Promise.all([import('./commands.js'), ensureConfigModule()]);
+    registerCommands = reg;
+    reg(program, commandDeps);
+    program.helpCommand('help [command]', 'Display help for a specific command');
+  }
 }
 
 export { program, createController, findDevice, asyncCommand, registerCommands };

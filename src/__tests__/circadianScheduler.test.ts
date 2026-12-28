@@ -10,22 +10,8 @@ const lights: MeshLight[] = [
 ];
 
 type Calculate = NonNullable<CircadianSchedulerDeps['calculate']>;
-type CalculateResult = Awaited<ReturnType<Calculate>>;
-
-const makeCalculateResult = (cct: number, percent: number): CalculateResult => ({
-  lat: 37.77,
-  lon: -122.41,
-  source: 'test',
-  time: new Date('2026-12-07T18:00:00.000Z'),
-  curveType: 'HANN',
-  result: { cct, intensity: percent * 10 },
-  percent,
-  modeDescription: 'Test',
-  weatherSource: 'none',
-  warnings: [],
-});
-
-const target = (cct: number, percent: number) => vi.fn<Calculate>(async () => makeCalculateResult(cct, percent));
+const target = (cct: number, percent: number) =>
+  vi.fn(async () => ({ result: { cct }, percent }) as unknown as Awaited<ReturnType<Calculate>>);
 
 function harness(config: Config, overrides: Partial<CircadianSchedulerDeps> = {}) {
   const timers: Array<{ callback: () => void; ms: number }> = [];
@@ -93,9 +79,9 @@ describe('CircadianScheduler', () => {
   });
 
   it('records a calculation failure without throwing or touching lights', async () => {
-    const calculate = vi.fn<Calculate>(async () => {
+    const calculate = vi.fn(async () => {
       throw new Error('Latitude and longitude are required');
-    });
+    }) as unknown as Calculate;
     const { scheduler, automaticCct, log } = harness({ circadianDaemon: { enabled: true } }, { calculate });
 
     await scheduler.runOnce();
@@ -106,14 +92,12 @@ describe('CircadianScheduler', () => {
   });
 
   it('logs only when the outcome changes', async () => {
-    const firstTarget = makeCalculateResult(2400, 40);
-    const secondTarget = makeCalculateResult(2500, 42);
-    const calculate = vi.fn<Calculate>().mockResolvedValue(firstTarget);
+    const calculate = target(2400, 40);
     const { scheduler, log } = harness({ circadianDaemon: { enabled: true } }, { calculate });
 
     await scheduler.runOnce();
     await scheduler.runOnce();
-    calculate.mockResolvedValueOnce(secondTarget);
+    calculate.mockResolvedValueOnce({ result: { cct: 2500 }, percent: 42 } as never);
     await scheduler.runOnce();
 
     expect(log.mock.calls.map(([line]) => line)).toEqual([
@@ -196,46 +180,61 @@ describe('CircadianScheduler', () => {
     expect(log).toHaveBeenLastCalledWith('Circadian run failed: Failed to load config: Unexpected end of JSON input');
   });
 
-  it('orders lights by reachability while keeping config order in state', async () => {
+  it('orders reachable lights first, skips cooling lights, re-probes after cooldown, and preserves config order', async () => {
     const orderKeys = vi.fn(() => ['back', 'desk']);
-    const calls: string[] = [];
-    const { scheduler } = harness(
+    let deskCooling = true;
+    let deskWasSilent = true;
+    const automaticCct = vi.fn(async (key: string) => {
+      if (key === 'desk') {
+        deskWasSilent = false;
+      }
+      return { skipped: false as const, strategy: 'cct' };
+    });
+    const { scheduler, log } = harness(
       { circadianDaemon: { enabled: true } },
       {
         controller: {
+          automaticCct,
           orderKeys,
-          automaticCct: vi.fn(async (key: string) => {
-            calls.push(key);
-            return { skipped: false as const, strategy: 'cct' };
-          }),
+          isCooling: (key) => key === 'desk' && deskCooling,
+          wasSilent: (key) => key === 'desk' && deskWasSilent,
         },
       }
     );
+
+    // Tick 1: desk is cooling -> skipped without probing BLE, back updated first, results stay in config order [desk, back].
     await scheduler.runOnce();
-    expect(orderKeys).toHaveBeenCalledWith(['desk', 'back']);
-    expect(calls).toEqual(['back', 'desk']);
-    expect(scheduler.state().lastLights?.map((l) => l.key)).toEqual(['desk', 'back']);
+    expect(automaticCct.mock.calls.map(([k]) => k)).toEqual(['back']);
+    expect(scheduler.state().lastLights?.map((l) => [l.key, l.outcome])).toEqual([
+      ['desk', 'skipped (unreachable-cooldown)'],
+      ['back', 'cct'],
+    ]);
+    expect(log).toHaveBeenLastCalledWith('Circadian: 2400K at 40% → desk skipped (unreachable-cooldown), back cct');
+
+    // Tick 2: cooldown expired -> back probed first, then desk re-probed and recovers!
+    deskCooling = false;
+    automaticCct.mockClear();
+    await scheduler.runOnce();
+    expect(automaticCct.mock.calls.map(([k]) => k)).toEqual(['back', 'desk']);
+    expect(scheduler.state().lastLights?.map((l) => [l.key, l.outcome])).toEqual([
+      ['desk', 'cct'],
+      ['back', 'cct'],
+    ]);
   });
 
-  it('executes ordered lights first and short-circuits on BleUnavailableError', async () => {
-    const calls: string[] = [];
-    const automaticCct = vi.fn(async (key: string) => {
-      calls.push(key);
-      if (key === 'back') throw new BleUnavailableError('No powered mesh proxy', 5000);
-      return { skipped: false as const, strategy: 'cct' };
-    });
-    const { scheduler } = harness(
-      { circadianDaemon: { enabled: true } },
-      { controller: { orderKeys: () => ['back', 'desk'], automaticCct } }
-    );
+  it('breaks early when BLE reports unavailable without probing remaining lights', async () => {
+    const automaticCct = vi.fn().mockRejectedValueOnce(new BleUnavailableError('Bluetooth adapter is off', 5000));
+    const { scheduler } = harness({ circadianDaemon: { enabled: true } }, { controller: { automaticCct } });
 
     await scheduler.runOnce();
 
-    expect(calls).toEqual(['back']);
-    expect(scheduler.state().lastError).toBe('No powered mesh proxy');
-    expect(scheduler.state().lastLights).toMatchObject([
-      { key: 'desk', outcome: 'skipped (offline)' },
-      { key: 'back', outcome: 'skipped (offline)' },
-    ]);
+    expect(automaticCct).toHaveBeenCalledTimes(1);
+    expect(scheduler.state()).toMatchObject({
+      lastError: 'desk: Bluetooth adapter is off',
+      lastLights: [
+        { key: 'desk', outcome: 'failed (Bluetooth adapter is off)' },
+        { key: 'back', outcome: 'skipped (ble-unavailable)' },
+      ],
+    });
   });
 });

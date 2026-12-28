@@ -5,13 +5,40 @@ import type { CommandDeps, CommandOptions, Device, LightController } from '../..
 import {
   addStandardOptions,
   commandCallbackPromise,
+  commandCallbackResult,
   deviceDisplayName,
+  fetchAllLightStates,
   getAppliedNumber,
   getLightDevicesOrReport,
   parseIntensityOptionOrExit,
   parseNumberInRangeOrExit,
   runDeviceAction,
 } from '../cmdUtils.js';
+
+function formatCctLine(displayName: string, data: unknown): string {
+  // Handle potential nesting: { data: { data: 1700 } } or { data: { cct: 1700 } }
+  let state = data;
+  if (state && typeof state === 'object' && 'data' in state) {
+    const innerData = (state as { data: unknown }).data;
+    // If nested data is just a number, that's our CCT
+    if (typeof innerData === 'number') {
+      state = { cct: innerData };
+    } else {
+      state = innerData;
+    }
+  }
+
+  // biome-ignore lint/suspicious/noExplicitAny: Data from server is dynamic
+  const s = state as any;
+  // Some servers return the value directly or in a 'cct' property
+  const cctValue = typeof state === 'number' ? state : s?.cct;
+
+  let output = `✓ ${displayName}: ${cctValue || 'unknown'}K`;
+  if (s?.intensity !== undefined) {
+    output += ` at ${s.intensity / 10}% intensity`;
+  }
+  return output;
+}
 
 export function registerCct(program: Command, deps: CommandDeps) {
   const { asyncCommand } = deps;
@@ -96,8 +123,25 @@ function handleCct(deps: CommandDeps) {
           const lightDevices = getLightDevicesOrReport(controller);
           if (!lightDevices) return;
 
-          for (const device of lightDevices) {
-            await printDeviceCct(device, controller);
+          const fetched = await fetchAllLightStates(
+            controller,
+            lightDevices,
+            (bulk) => bulk,
+            (device) => commandCallbackResult((cb) => controller.getCCT(device.node_id, cb))
+          );
+
+          for (const entry of fetched) {
+            const displayName = deviceDisplayName(entry.device);
+            if (entry.kind === 'disconnected') {
+              console.log(chalk.yellow(`⚠ ${displayName}: Disconnected (away)`));
+            } else if (entry.kind === 'unreachable') {
+              console.log(chalk.yellow(`⚠ ${displayName}: Unreachable (silent/cooling)`));
+            } else if (entry.kind === 'error') {
+              process.exitCode = 1;
+              console.error(chalk.red(`✗ ${displayName}: Failed to get CCT: ${entry.error.message}`));
+            } else {
+              console.log(chalk.green(formatCctLine(displayName, entry.data)));
+            }
           }
         }
       );

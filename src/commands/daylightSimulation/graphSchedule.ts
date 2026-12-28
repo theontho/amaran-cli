@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import chalk from 'chalk';
 import type { Command } from 'commander';
-import { type GraphScheduleOptions, graphSchedule } from '../../daylightSimulation/graphSchedule.js';
+import type { GraphScheduleOptions } from '../../daylightSimulation/graphSchedule.js';
 import { parseStrictInteger } from '../../daylightSimulation/parseUtils.js';
 import type { CommandDeps, CommandOptions } from '../../deviceControl/types.js';
 import { addDaylightScheduleOptions, buildScheduleOrExit, parseCliNumberOrExit } from './scheduleHelpers.js';
@@ -61,19 +61,21 @@ function handleGraphSchedule(deps: CommandDeps) {
       options.height !== undefined ? parseCliNumberOrExit(options.height, 'height', parsePositiveInteger) : undefined;
     const metrics = parseMetrics(options.metrics);
 
-    // Minute-by-minute granularity produces a smooth curve; regular intervals keep the graph clean.
-    const schedule = await buildScheduleOrExit(deps, {
-      lat: options.lat,
-      lon: options.lon,
-      date: options.date,
-      intervalMinutes: 1,
-      curves: options.curve,
-      includeSpecialTimes: false,
-      bufferMinutes: 30,
-      cloudCover: options.cloudCover,
-      precipitation: options.precipitation,
-      maxLux: options.maxLux,
-    });
+    const [schedule, { graphSchedule }] = await Promise.all([
+      buildScheduleOrExit(deps, {
+        lat: options.lat,
+        lon: options.lon,
+        date: options.date,
+        intervalMinutes: 1,
+        curves: options.curve,
+        includeSpecialTimes: false,
+        bufferMinutes: 30,
+        cloudCover: options.cloudCover,
+        precipitation: options.precipitation,
+        maxLux: options.maxLux,
+      }),
+      import('../../daylightSimulation/graphSchedule.js'),
+    ]);
 
     try {
       const buffer = await graphSchedule(schedule, {

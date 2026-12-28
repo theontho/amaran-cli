@@ -127,10 +127,7 @@ export async function startAmaranApp(debug: boolean = false): Promise<boolean> {
           console.log(chalk.green(`[AUTOSTART] Started Amaran app using: ${method}`));
         }
 
-        // Give the app a moment to start up
-        setTimeout(() => {
-          resolve(true);
-        }, 2000);
+        resolve(true);
       });
     };
 
@@ -180,4 +177,37 @@ export async function handleAutostart(debug: boolean = false): Promise<boolean> 
   }
 
   return started;
+}
+
+export interface ReadinessPollOptions {
+  maxWaitMs?: number;
+  backoffMs?: readonly number[];
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+}
+
+/**
+ * Poll for a local Amaran Desktop WebSocket with bounded backoff (50ms -> 100ms -> 200ms)
+ * up to `maxWaitMs` (default 5000ms), replacing fixed blind sleeps after autostart.
+ */
+export async function waitForDesktopWebSocket<T>(
+  discover: () => Promise<T | null>,
+  options: ReadinessPollOptions = {}
+): Promise<T | null> {
+  const maxWaitMs = options.maxWaitMs ?? 5000;
+  const backoffMs = options.backoffMs ?? [50, 100, 200];
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const now = options.now ?? (() => performance.now());
+  const deadline = now() + maxWaitMs;
+  let attempt = 0;
+
+  while (true) {
+    const found = await discover();
+    if (found) return found;
+    const remaining = deadline - now();
+    if (remaining <= 0) return null;
+    const delayMs = backoffMs[Math.min(attempt, backoffMs.length - 1)] ?? 200;
+    attempt++;
+    await sleep(Math.min(delayMs, remaining));
+  }
 }

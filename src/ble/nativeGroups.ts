@@ -1,6 +1,9 @@
+import { MESH_PIPELINE_WIDTH, mapBounded } from './async.js';
 import {
+  type Composition,
   type ConfigurationLink,
   changeSubscription,
+  type MeshModel,
   modelBindings,
   readComposition,
   readConfiguration,
@@ -17,32 +20,65 @@ export class NativeGroups {
   ) {}
 
   async inspect() {
-    const result = [];
-    for (const light of this.config.lights) {
-      const data = await readComposition(this.link, light.address);
-      const model = data.models.find(
+    const lights = this.config.lights;
+    if (!lights.length) return [];
+
+    // Round 1: pipeline composition and key-refresh phase reads together (bounded W=6).
+    const compositions = new Array<Composition>(lights.length);
+    const phases = new Array<Buffer>(lights.length);
+    const round1Tasks = lights.flatMap((light, index) => [
+      { kind: 'composition' as const, light, index },
+      { kind: 'phase' as const, light, index },
+    ]);
+    await mapBounded(round1Tasks, MESH_PIPELINE_WIDTH, async (task) => {
+      if (task.kind === 'composition') {
+        compositions[task.index] = await readComposition(this.link, task.light.address);
+      } else {
+        phases[task.index] = await readConfiguration(
+          this.link,
+          task.light.address,
+          Buffer.from([0x80, 0x15, 0, 0]),
+          (data) => data.length === 6 && data[0] === 0x80 && data[1] === 0x17 && data.readUInt16LE(3) === 0
+        );
+      }
+    });
+
+    const models = lights.map((light, index) => {
+      const model = compositions[index].models.find(
         (item) => item.element === light.address && item.company === undefined && item.model === 0x1000
       );
-      if (!model || !(await modelBindings(this.link, light.address, model)).includes(0))
-        throw new Error(`${light.name}: no supported, bound native group model`);
-      const groups = await subscriptions(this.link, light.address, model);
-      const phase = await readConfiguration(
-        this.link,
-        light.address,
-        Buffer.from([0x80, 0x15, 0, 0]),
-        (data) => data.length === 6 && data[0] === 0x80 && data[1] === 0x17 && data.readUInt16LE(3) === 0
-      );
+      if (!model) throw new Error(`${light.name}: no supported, bound native group model`);
+      return model;
+    });
+
+    // Round 2: pipeline model-binding and subscription reads together (bounded W=6).
+    const bindingsList = new Array<number[]>(lights.length);
+    const groupsList = new Array<number[]>(lights.length);
+    const round2Tasks = lights.flatMap((light, index) => [
+      { kind: 'bindings' as const, light, model: models[index] as MeshModel, index },
+      { kind: 'subscriptions' as const, light, model: models[index] as MeshModel, index },
+    ]);
+    await mapBounded(round2Tasks, MESH_PIPELINE_WIDTH, async (task) => {
+      if (task.kind === 'bindings') {
+        bindingsList[task.index] = await modelBindings(this.link, task.light.address, task.model);
+      } else {
+        groupsList[task.index] = await subscriptions(this.link, task.light.address, task.model);
+      }
+    });
+
+    return lights.map((light, index) => {
+      if (!bindingsList[index].includes(0)) throw new Error(`${light.name}: no supported, bound native group model`);
+      const phase = phases[index];
       if (phase[2] !== 0) throw new Error(`${light.name}: key-refresh phase query failed (${phase[2]})`);
-      result.push({
+      return {
         key: light.key,
         address: light.address,
-        composition: data,
-        model,
-        groups,
+        composition: compositions[index],
+        model: models[index],
+        groups: groupsList[index],
         keyRefreshPhase: phase[5],
-      });
-    }
-    return result;
+      };
+    });
   }
 
   async enable(key: string, address?: number): Promise<LightingGroup> {
@@ -73,25 +109,30 @@ export class NativeGroups {
   async sync(key: string, actual?: Awaited<ReturnType<NativeGroups['inspect']>>): Promise<LightingGroup> {
     const group = this.library.group(key);
     if (!group.native) throw new Error('Group has no native configuration');
-    this.library.setNativeGroup(group.id, { ...group.native, status: 'pending' });
+    const native = group.native;
+    this.library.setNativeGroup(group.id, { ...native, status: 'pending' });
     const observations = actual ?? (await this.inspect());
     if (observations.some((item) => item.keyRefreshPhase !== 0))
       throw new Error('Cannot configure groups during mesh key refresh');
-    for (const member of [...group.native.managed, ...group.members])
+    for (const member of [...native.managed, ...group.members])
       if (!observations.some((item) => item.key === member))
         throw new Error(`Native group member ${member} is unavailable`);
     for (const item of observations) {
-      if (!group.native.managed.includes(item.key) && item.groups.includes(group.native.address))
+      if (!native.managed.includes(item.key) && item.groups.includes(native.address))
         throw new Error(`Unmanaged fixture ${item.key} already uses this group address`);
     }
-    const managed = [...new Set([...group.native.managed, ...group.members])];
-    this.library.setNativeGroup(group.id, { ...group.native, managed, status: 'pending' });
-    for (const item of observations.filter((item) => managed.includes(item.key))) {
-      const desired = group.members.includes(item.key);
-      if (item.groups.includes(group.native.address) !== desired)
-        await changeSubscription(this.link, item.address, item.model, group.native.address, !desired);
-    }
-    return this.library.setNativeGroup(group.id, { ...group.native, managed, status: 'ready' });
+    const managed = [...new Set([...native.managed, ...group.members])];
+    this.library.setNativeGroup(group.id, { ...native, managed, status: 'pending' });
+    const changes = observations
+      .filter((item) => managed.includes(item.key))
+      .flatMap((item) => {
+        const desired = group.members.includes(item.key);
+        return item.groups.includes(native.address) !== desired ? [{ item, remove: !desired }] : [];
+      });
+    await mapBounded(changes, MESH_PIPELINE_WIDTH, ({ item, remove }) =>
+      changeSubscription(this.link, item.address, item.model, native.address, remove)
+    );
+    return this.library.setNativeGroup(group.id, { ...native, managed, status: 'ready' });
   }
 
   async member(key: string, member: string, remove: boolean): Promise<LightingGroup> {
@@ -107,16 +148,20 @@ export class NativeGroups {
   async disable(key: string): Promise<LightingGroup> {
     const group = this.library.group(key);
     if (!group.native) return group;
-    this.library.setNativeGroup(group.id, { ...group.native, status: 'pending' });
+    const native = group.native;
+    this.library.setNativeGroup(group.id, { ...native, status: 'pending' });
     const observations = await this.inspect();
     if (observations.some((item) => item.keyRefreshPhase !== 0))
       throw new Error('Cannot configure groups during mesh key refresh');
-    for (const member of group.native.managed) {
+    const toRemove = [];
+    for (const member of native.managed) {
       const item = observations.find((entry) => entry.key === member);
       if (!item) throw new Error(`Cannot remove subscription from missing fixture ${member}`);
-      if (item.groups.includes(group.native.address))
-        await changeSubscription(this.link, item.address, item.model, group.native.address, true);
+      if (item.groups.includes(native.address)) toRemove.push(item);
     }
+    await mapBounded(toRemove, MESH_PIPELINE_WIDTH, (item) =>
+      changeSubscription(this.link, item.address, item.model, native.address, true)
+    );
     return this.library.setNativeGroup(group.id, undefined);
   }
 }

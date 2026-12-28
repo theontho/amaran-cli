@@ -313,3 +313,72 @@ fn sequence_store_treats_out_of_range_pid_as_stale() {
     let store = SequenceStore::open(dir.path(), "test", 32766).unwrap();
     drop(store);
 }
+
+#[test]
+fn mesh_config_validate_matches_from_json_directly_for_small_and_large_configs() {
+    use amaran_mesh::{LightModel, MeshLight};
+
+    let base = MeshConfig::from_json(&config()).unwrap();
+    base.validate().unwrap();
+
+    // Small config invalid field parity checks
+    let mut bad = base.clone();
+    bad.net_key = "00".into();
+    bad.app_key = "zz".repeat(16);
+    bad.source = 1;
+    bad.lights[0].key = "bad key".into();
+    bad.lights[0].name = String::new();
+    bad.lights[0].address = 0x8000;
+    bad.lights[1].device_key = Some("1234".into());
+    let direct_err = bad.validate().unwrap_err().to_string();
+    let serde_err = MeshConfig::from_json(&serde_json::to_value(&bad).unwrap())
+        .unwrap_err()
+        .to_string();
+    assert_eq!(direct_err, serde_err);
+
+    // Empty lights parity
+    let mut empty = base.clone();
+    empty.lights.clear();
+    assert_eq!(
+        empty.validate().unwrap_err().to_string(),
+        MeshConfig::from_json(&serde_json::to_value(&empty).unwrap())
+            .unwrap_err()
+            .to_string()
+    );
+
+    // Overlap & duplicate key parity for both small (N<=16) and large (N>16) configs
+    for n in [4usize, 24usize] {
+        let mut lights: Vec<MeshLight> = (0..n)
+            .map(|i| MeshLight {
+                key: format!("light_{i}"),
+                name: format!("Light {i}"),
+                mac: format!("aa:bb:cc:dd:00:{:02x}", i),
+                address: (4 + i * 2) as u16,
+                model: LightModel::Amaran200xS,
+                device_key: None,
+            })
+            .collect();
+        let valid = MeshConfig {
+            net_key: base.net_key.clone(),
+            app_key: base.app_key.clone(),
+            source: 32766,
+            lights: lights.clone(),
+        };
+        valid.validate().unwrap();
+
+        // Source overlap + element overlap + duplicate key simultaneously
+        lights[n - 1].address = lights[0].address + 1;
+        lights[n - 1].key = lights[0].key.clone();
+        let mut invalid = valid.clone();
+        invalid.source = lights[1].address + 1;
+        invalid.lights = lights;
+        let direct = invalid.validate().unwrap_err().to_string();
+        let via_serde = MeshConfig::from_json(&serde_json::to_value(&invalid).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(direct, via_serde);
+        assert!(direct.contains("Controller source overlaps a fixture element"));
+        assert!(direct.contains("Overlapping fixture elements"));
+        assert!(direct.contains("Duplicate fixture keys"));
+    }
+}
