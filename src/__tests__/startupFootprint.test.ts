@@ -121,15 +121,18 @@ describe('startup footprint', () => {
 
     const probeCli = (args: string[]) => {
       const hook = `
-        import { registerHooks } from 'node:module';
+        import * as nodeModule from 'node:module';
         const loaded = [];
-        registerHooks({
-          load(url, context, nextLoad) {
-            if (url.startsWith('file:')) loaded.push(url);
-            return nextLoad(url, context);
-          },
-        });
-        const emit = () => process.stderr.write('\\n__LOADED__' + JSON.stringify(loaded) + '\\n');
+        const hasRegisterHooks = typeof nodeModule.registerHooks === 'function';
+        if (hasRegisterHooks) {
+          nodeModule.registerHooks({
+            load(url, context, nextLoad) {
+              if (url.startsWith('file:')) loaded.push(url);
+              return nextLoad(url, context);
+            },
+          });
+        }
+        const emit = () => process.stderr.write('\\n__LOADED__' + JSON.stringify({ hasRegisterHooks, loaded }) + '\\n');
         const origExit = process.exit.bind(process);
         process.on('beforeExit', emit);
         process.exit = (code) => { emit(); origExit(code); };
@@ -144,23 +147,33 @@ describe('startup footprint', () => {
       expect(res.status).toBe(0);
       const line = res.stderr.split('\n').find((entry) => entry.startsWith('__LOADED__'));
       expect(line).toBeDefined();
-      return { stdout: res.stdout, loaded: JSON.parse((line ?? '').slice('__LOADED__'.length)) as string[] };
+      const parsed = JSON.parse((line ?? '').slice('__LOADED__'.length)) as {
+        hasRegisterHooks: boolean;
+        loaded: string[];
+      };
+      return { stdout: res.stdout, ...parsed };
     };
 
     // --version fast path loads only dist/cli.js (no commander, chalk, zod, ws, bleHttpControl, lightControl)
     const ver = probeCli(['--version']);
     expect(ver.stdout.trim()).toBe(pkg.version);
-    expect(ver.loaded).toHaveLength(1);
-    expect(ver.loaded.some((u) => /commander|chalk|zod|bleHttpControl|lightControl|\/ws\//.test(u))).toBe(false);
+    if (ver.hasRegisterHooks) {
+      expect(ver.loaded).toHaveLength(1);
+      expect(ver.loaded.some((u) => /commander|chalk|zod|bleHttpControl|lightControl|\/ws\//.test(u))).toBe(false);
+    }
 
     // weather --help loads only weather command (no zod, bleHttpControl, lightControl, ws, or cct)
     const weather = probeCli(['weather', '--help']);
     expect(weather.stdout).toContain('Usage: amaran-cli weather');
-    expect(weather.loaded.some((u) => /bleHttpControl|lightControl|\/zod\/|\/ws\/|\/cct\.js$/.test(u))).toBe(false);
+    if (weather.hasRegisterHooks) {
+      expect(weather.loaded.some((u) => /bleHttpControl|lightControl|\/zod\/|\/ws\/|\/cct\.js$/.test(u))).toBe(false);
+    }
 
     // cct --help loads only cct command + cmdUtils (no zod, bleHttpControl, lightControl, ws, or weather)
     const cct = probeCli(['cct', '--help']);
     expect(cct.stdout).toContain('Usage: amaran-cli cct');
-    expect(cct.loaded.some((u) => /bleHttpControl|lightControl|\/zod\/|\/ws\/|\/weather\.js$/.test(u))).toBe(false);
+    if (cct.hasRegisterHooks) {
+      expect(cct.loaded.some((u) => /bleHttpControl|lightControl|\/zod\/|\/ws\/|\/weather\.js$/.test(u))).toBe(false);
+    }
   });
 });
