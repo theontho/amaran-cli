@@ -3,8 +3,7 @@ import * as path from 'node:path';
 import chalk from 'chalk';
 import type { Command } from 'commander';
 import { CURVE_HELP_TEXT } from '../../daylightSimulation/constants.js';
-import { graphSchedule } from '../../daylightSimulation/graphSchedule.js';
-import { ScheduleMaker } from '../../daylightSimulation/scheduleMaker.js';
+import type { Schedule } from '../../daylightSimulation/scheduleMaker.js';
 import type { CommandDeps, CommandOptions } from '../../deviceControl/types.js';
 
 type GraphCommandOptions = {
@@ -43,9 +42,13 @@ export function registerGraphSchedule(program: Command, deps: CommandDeps) {
 
 function handleGraphSchedule(deps: CommandDeps) {
   return async (options: CommandOptions & GraphCommandOptions) => {
+    const [{ ScheduleMaker }, { graphSchedule }] = await Promise.all([
+      import('../../daylightSimulation/scheduleMaker.js'),
+      import('../../daylightSimulation/graphSchedule.js'),
+    ]);
     const maker = new ScheduleMaker(deps);
 
-    let schedule: Awaited<ReturnType<typeof maker.makeSchedule>>;
+    let schedule: Schedule;
     try {
       // For graphing, we want minute-by-minute granularity for a smooth curve
       schedule = await maker.makeSchedule({

@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
+use futures_util::stream::{self, StreamExt};
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -372,9 +373,16 @@ pub async fn run(command: BleCommand) -> Result<()> {
                             })
                             .cloned()
                             .collect();
-                        for device in lights {
-                            let id = nid(&device);
-                            let data = ok(controller.get_product_info(&id).await)?;
+                        let controller_ref = &controller;
+                        let mut ordered = stream::iter(lights)
+                            .map(|device| async move {
+                                let id = nid(&device);
+                                let res = controller_ref.get_product_info(&id).await;
+                                (device, res)
+                            })
+                            .buffered(6);
+                        while let Some((device, res)) = ordered.next().await {
+                            let data = ok(res)?;
                             println!(
                                 "{} {}",
                                 to_js_string(device.get("node_id")),
@@ -746,16 +754,15 @@ async fn stream_samples(
     let result = async {
         let mut process = MediaProcess::spawn(source).map_err(|error| anyhow!("{error}"))?;
         let streamed = async {
+            if !matches!(state_of(status), "preparing" | "running") {
+                return Ok(());
+            }
             let id = id_of(status);
             while let Some(sample) = process
                 .next(&capture)
                 .await
                 .map_err(|error| anyhow!("{error}"))?
             {
-                *status = program_status(ok(controller.get_programs(Some(&id)).await)?.as_ref())?;
-                if !matches!(state_of(status), "preparing" | "running") {
-                    break;
-                }
                 let sample = serde_json::to_value(sample)?;
                 if let Err(error) = ok(controller.program_sample(&id, sample).await) {
                     *status =

@@ -1,8 +1,14 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { getWeatherData, weatherCachePath } from '../daylightSimulation/weatherUtil.js';
+import {
+  getWeatherCacheStatsForTests,
+  getWeatherData,
+  resetWeatherCacheForTests,
+  WEATHER_MAX_CACHE_ENTRIES,
+  weatherCachePath,
+} from '../daylightSimulation/weatherUtil.js';
 
 const openMeteoCloudy = {
   current: {
@@ -42,6 +48,7 @@ describe('weather cache & providers', () => {
     mkdirSync(process.env.HOME);
   });
   afterEach(() => {
+    resetWeatherCacheForTests();
     vi.unstubAllGlobals();
     process.env = { ...env };
     rmSync(root, { recursive: true, force: true });
@@ -123,5 +130,142 @@ describe('weather cache & providers', () => {
 
     expect((await getWeatherData(37.8, -122.4)).source).toBe('cache');
     expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('hedges to wttr.in and returns live weather when Open-Meteo hangs', async () => {
+    let openMeteoCalls = 0;
+    let wttrCalls = 0;
+    const fetch = vi.fn((url: string, init?: RequestInit) => {
+      if (url.includes('open-meteo')) {
+        openMeteoCalls += 1;
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+        });
+      }
+      wttrCalls += 1;
+      return new Promise<Response>((resolve) => setTimeout(() => resolve(new Response(JSON.stringify(cloudy))), 20));
+    });
+    vi.stubGlobal('fetch', fetch);
+
+    const started = Date.now();
+    const weather = await getWeatherData(37.8, -122.4, new Date(), false, 400);
+    const elapsed = Date.now() - started;
+
+    expect(openMeteoCalls).toBe(1);
+    expect(wttrCalls).toBe(1);
+    expect(weather.source).toBe('api');
+    expect(weather.description).toBe('Overcast');
+    expect(weather.cloudCover).toBeCloseTo(1.0);
+    expect(elapsed).toBeLessThan(350);
+  });
+
+  it('coalesces concurrent cold-cache weather fetches into one network request', async () => {
+    let calls = 0;
+    const fetch = vi.fn(() => {
+      calls += 1;
+      return new Promise<Response>((resolve) =>
+        setTimeout(() => resolve(new Response(JSON.stringify(openMeteoCloudy))), 40)
+      );
+    });
+    vi.stubGlobal('fetch', fetch);
+
+    const results = await Promise.all(Array.from({ length: 10 }, () => getWeatherData(37.8, -122.4)));
+
+    expect(calls).toBe(1);
+    for (const result of results) {
+      expect(result.cloudCover).toBeCloseTo(0.65);
+    }
+  });
+
+  it('invalidates the in-memory weather cache immediately on external file edit or deletion', async () => {
+    const fetch = vi.fn(async () => new Response(JSON.stringify(openMeteoCloudy)));
+    vi.stubGlobal('fetch', fetch);
+
+    const first = await getWeatherData(37.8, -122.4);
+    expect(first.cloudCover).toBeCloseTo(0.65);
+
+    // Externally edit cache file with different cloud cover and bumped mtime
+    const updated = {
+      ...openMeteoCloudy,
+      current: { ...openMeteoCloudy.current, cloud_cover: 20 },
+    };
+    const cacheFile = weatherCachePath();
+    writeFileSync(cacheFile, JSON.stringify({ lat: 37.8, lon: -122.4, timestamp: Date.now(), data: updated }));
+    const future = new Date(Date.now() + 5000);
+    utimesSync(cacheFile, future, future);
+
+    const afterEdit = await getWeatherData(37.8, -122.4);
+    expect(afterEdit.source).toBe('cache');
+    expect(afterEdit.cloudCover).toBeCloseTo(0.2);
+    expect(fetch).toHaveBeenCalledTimes(1);
+
+    // Delete cache file -> immediately refetches
+    rmSync(cacheFile);
+    const afterDelete = await getWeatherData(37.8, -122.4);
+    expect(afterDelete.source).toBe('api');
+    expect(afterDelete.cloudCover).toBeCloseTo(0.65);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('backs off repeated offline fetches and allows forceRefresh to bypass', async () => {
+    let calls = 0;
+    const fetch = vi.fn(async () => {
+      calls += 1;
+      throw new Error('network unreachable');
+    });
+    vi.stubGlobal('fetch', fetch);
+
+    for (let i = 0; i < 5; i++) {
+      const res = await getWeatherData(37.8, -122.4, new Date(), false, 100);
+      expect(res).toMatchObject({ cloudCover: 0, precipitation: 'none', source: 'cache' });
+    }
+    // First attempt tries Open-Meteo + wttr.in fallback (2 calls); next 4 calls hit backoff (0 calls).
+    expect(calls).toBe(2);
+
+    // Explicit forceRefresh bypasses negative backoff
+    await getWeatherData(37.8, -122.4, new Date(), false, 100, { forceRefresh: true });
+    expect(calls).toBe(4);
+  });
+
+  it('invalidates the weather cache on immediate same-size racy-mtime external edit', async () => {
+    const fetch = vi.fn(async () => new Response(JSON.stringify(openMeteoCloudy)));
+    vi.stubGlobal('fetch', fetch);
+
+    const first = await getWeatherData(37.8, -122.4);
+    expect(first.cloudCover).toBeCloseTo(0.65);
+
+    // Overwrite immediately in-place with the exact same byte length (65 -> 25) and no mtime bump
+    const cacheFile = weatherCachePath();
+    const before = readFileSync(cacheFile, 'utf8');
+    const replaced = before.replace('"cloud_cover":65', '"cloud_cover":25').replace('[65,', '[25,');
+    expect(replaced.length).toBe(before.length);
+    writeFileSync(cacheFile, replaced);
+
+    const second = await getWeatherData(37.8, -122.4);
+    expect(second.source).toBe('cache');
+    expect(second.cloudCover).toBeCloseTo(0.25);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('enforces bounded caps on disk cache and negative backoff maps', async () => {
+    const total = WEATHER_MAX_CACHE_ENTRIES + 20;
+    const okFetch = vi.fn(async () => new Response(JSON.stringify(openMeteoCloudy)));
+    vi.stubGlobal('fetch', okFetch);
+
+    for (let i = 0; i < total; i++) {
+      process.env.AMARAN_CLI_CONFIG_DIR = path.join(root, `cfg-${i}`);
+      await getWeatherData(37.8, -122.4);
+    }
+    expect(getWeatherCacheStatsForTests().diskCacheCount).toBeLessThanOrEqual(WEATHER_MAX_CACHE_ENTRIES);
+
+    const failFetch = vi.fn(async () => {
+      throw new Error('offline');
+    });
+    vi.stubGlobal('fetch', failFetch);
+    process.env.AMARAN_CLI_CONFIG_DIR = path.join(root, 'cfg-offline');
+    for (let i = 0; i < total; i++) {
+      await getWeatherData(10 + i * 0.2, -120, new Date(), false, 100);
+    }
+    expect(getWeatherCacheStatsForTests().negativeBackoffCount).toBeLessThanOrEqual(WEATHER_MAX_CACHE_ENTRIES);
   });
 });

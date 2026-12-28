@@ -1,6 +1,5 @@
 import chalk from 'chalk';
 import type { Command } from 'commander';
-import { discoverLocalWebSocket } from '../../deviceControl/discovery.js';
 import type { CommandDeps, CommandOptions, Device } from '../../deviceControl/types.js';
 import { runDeviceAction } from '../cmdUtils.js';
 
@@ -35,6 +34,7 @@ export function registerDiscover(program: Command, deps: CommandDeps) {
 function handleDiscover(deps: CommandDeps) {
   const { saveWsUrl } = deps;
   return async (options: CommandOptions) => {
+    const { discoverLocalWebSocket } = await import('../../deviceControl/discovery.js');
     const res = await discoverLocalWebSocket('127.0.0.1', !!options.debug);
     if (res) {
       console.log(chalk.green(`Found WebSocket: ${res.url} (process: ${res.process})`));

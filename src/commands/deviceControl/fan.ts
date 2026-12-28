@@ -2,9 +2,14 @@ import chalk from 'chalk';
 import type { Command } from 'commander';
 import { FanStatesSchema } from '../../ble/fan.js';
 import { FAN_MODES, type FanMode, type FanState, parseFanMode, validateFanRpm } from '../../ble/telink.js';
-import BleHttpController from '../../deviceControl/bleHttpControl.js';
 import type { CommandDeps, CommandOptions, Device, LightController } from '../../deviceControl/types.js';
-import { addStandardOptions, commandCallbackResult, getLightDevices, runDeviceAction } from '../cmdUtils.js';
+import {
+  addStandardOptions,
+  commandCallbackResult,
+  getLightDevices,
+  isBleHttpController,
+  runDeviceAction,
+} from '../cmdUtils.js';
 
 export function registerFan(program: Command, deps: CommandDeps) {
   const fan = program
@@ -69,7 +74,7 @@ async function fanAction(
   rpm?: number
 ) {
   const work = async (controller: LightController, device?: Device) => {
-    if (controller instanceof BleHttpController) {
+    if (isBleHttpController(controller)) {
       const result = FanStatesSchema.parse(
         await commandCallbackResult((callback) =>
           controller.fanStates(device ? [device.node_id as string] : 'all', desired, callback, rpm)
@@ -88,18 +93,32 @@ async function fanAction(
       throw new Error('Extended fan modes require --backend ble for capability and safety checks');
     const lights = device ? [device] : getLightDevices(controller.getDevices());
     if (!lights.length) throw new Error('No lights available for fan control');
-    for (const light of lights) {
-      const key = light.node_id;
-      if (!key) throw new Error('Fan target has no node ID');
-      if (desired !== undefined) {
-        await commandCallbackResult((callback) => controller.setFanMode(key, FAN_MODES[desired], callback));
-        console.log(chalk.green(`Fan mode set to ${FAN_MODES[desired]} (${desired}) on ${light.device_name}`));
-      } else {
-        const mode = await commandCallbackResult((callback) => controller.getFanMode(key, callback));
-        const speed = await commandCallbackResult((callback) => controller.getFanSpeed(key, callback));
+    if (desired === undefined) {
+      const targets = lights.map((light) => {
+        const key = light.node_id;
+        if (!key) throw new Error('Fan target has no node ID');
+        return { light, key };
+      });
+      const results = await Promise.all(
+        targets.map(async ({ light, key }) => {
+          const [mode, speed] = await Promise.all([
+            commandCallbackResult((callback) => controller.getFanMode(key, callback)),
+            commandCallbackResult((callback) => controller.getFanSpeed(key, callback)),
+          ]);
+          return { light, mode, speed };
+        })
+      );
+      for (const { light, mode, speed } of results) {
         console.log(chalk.blue(`Fan Information for ${light.device_name}:`));
         console.log(`  Mode: ${mode}\n  Reported RPM: ${speed}`);
       }
+      return;
+    }
+    for (const light of lights) {
+      const key = light.node_id;
+      if (!key) throw new Error('Fan target has no node ID');
+      await commandCallbackResult((callback) => controller.setFanMode(key, FAN_MODES[desired], callback));
+      console.log(chalk.green(`Fan mode set to ${FAN_MODES[desired]} (${desired}) on ${light.device_name}`));
     }
   };
   await runDeviceAction(

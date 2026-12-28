@@ -90,4 +90,56 @@ describe('simulate-schedule command', () => {
 
     expect(disconnect).toHaveBeenCalled();
   });
+
+  test('routes schedule simulate all on BLE through turnOnAllLights and setCCTAndIntensityForAllLights and skips disconnected lights', async () => {
+    const turnOnAllLights = vi.fn(async (cb?: (success: boolean, message: string) => void) => {
+      cb?.(true, 'OK');
+    });
+    const setCCTAndIntensityForAllLights = vi.fn(
+      async (_cct: number, _intensity?: number, cb?: (success: boolean, message: string) => void) => {
+        cb?.(true, 'OK');
+      }
+    );
+    const turnLightOn = vi.fn();
+    const setCCT = vi.fn();
+    const disconnect = vi.fn(async () => undefined);
+
+    const bleDevices = Array.from({ length: 20 }, (_, i) => ({
+      node_id: `l${i + 1}`,
+      device_name: `Light ${i + 1}`,
+      device_type: 'ble-light',
+      backend: 'ble',
+      disconnected: i === 19,
+    }));
+
+    const controllerStub = {
+      getDevices: vi.fn(() => bleDevices),
+      turnOnAllLights,
+      setCCTAndIntensityForAllLights,
+      turnLightOn,
+      setCCT,
+      disconnect,
+    };
+
+    const program = new Command();
+    program.exitOverride();
+    registerCommands(program, {
+      createController: async () => controllerStub as unknown as LightController,
+      findDevice: () => null,
+      asyncCommand:
+        <T extends unknown[]>(fn: (...args: T) => Promise<void>) =>
+        (...args: T) =>
+          fn(...args),
+      loadConfig: () => ({ cctMin: 2700, cctMax: 6500 }) as Record<string, unknown>,
+      sleep: async () => undefined,
+    });
+
+    await program.parseAsync(['node', 'test', 'schedule', 'simulate', 'all', '--duration', '1']);
+
+    expect(turnOnAllLights).toHaveBeenCalledTimes(1);
+    expect(setCCTAndIntensityForAllLights).toHaveBeenCalled();
+    expect(turnLightOn).not.toHaveBeenCalled();
+    expect(setCCT).not.toHaveBeenCalled();
+    expect(disconnect).toHaveBeenCalledTimes(1);
+  });
 });

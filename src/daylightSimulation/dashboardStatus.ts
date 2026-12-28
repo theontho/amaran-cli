@@ -1,20 +1,295 @@
 import { execFile } from 'node:child_process';
-import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { promisify } from 'node:util';
 import type { Config } from '../config.js';
-import { CCT_DEFAULTS, CURVE_METADATA, DEFAULT_CURVE, SPECIAL_TIME_CONFIG } from './constants.js';
+import { calculateCCT } from './cctUtil.js';
+import { CCT_DEFAULTS, CURVE_METADATA, DEFAULT_CURVE, SPECIAL_TIME_CONFIG, VALIDATION_RANGES } from './constants.js';
 import { calculateCurrentCCT } from './currentCct.js';
 import { type DaemonCircadianState, daemonCircadianSettings } from './daemonCircadianSettings.js';
+import { interpolateMaxLux } from './mathUtil.js';
 import { formatLocation } from './privacyUtil.js';
 import { ScheduleMaker } from './scheduleMaker.js';
-import { CurveType } from './types.js';
+import { SolarDayCache } from './solarCache.js';
+import { type CCTOptions, CurveType, type WeatherOptions } from './types.js';
 
 const execFileAsync = promisify(execFile);
 const SERVICE_LABEL = 'com.hmmfn.amaran.circadian-service';
 const SYSTEMD_SERVICE = 'amaran-circadian.service';
 const SYSTEMD_TIMER = 'amaran-circadian.timer';
+const SERVICE_STATUS_TTL_MS = 5_000;
+const DAILY_SCHEDULE_CACHE_MAX = 8;
+
+interface CachedScheduleEntry {
+  date: string;
+  timeZone: string;
+  intervalMinutes: number;
+  intensityLimit: number;
+  points: CircadianSchedulePoint[];
+}
+
+const dailyScheduleCache = new Map<string, CachedScheduleEntry>();
+
+interface StatStamp {
+  mtimeNs: bigint;
+  size: bigint;
+  ino: bigint;
+}
+
+interface CachedFileText {
+  stamp: StatStamp;
+  content: string;
+}
+
+interface CachedLogTarget {
+  primaryStamp: StatStamp | null;
+  previousStamp: StatStamp | null;
+  latest?: { time: string; cct: number; intensity: number };
+}
+
+const fileTextCache = new Map<string, CachedFileText>();
+const logTargetCache = new Map<string, CachedLogTarget>();
+let launchdLoadedCache: { atMs: number; loaded: boolean } | undefined;
+let systemdActiveCache: { atMs: number; active: boolean } | undefined;
+
+export function invalidateCircadianServiceCache(): void {
+  launchdLoadedCache = undefined;
+  systemdActiveCache = undefined;
+  fileTextCache.clear();
+  logTargetCache.clear();
+}
+
+function statFileStamp(filePath: string): { stamp: StatStamp; racy: boolean } | null {
+  try {
+    const stat = statSync(filePath, { bigint: true });
+    const mtimeMs = Number(stat.mtimeNs / 1_000_000n);
+    const racyWindowMs = stat.mtimeNs % 1_000_000_000n === 0n ? 1100 : 25;
+    return {
+      stamp: { mtimeNs: stat.mtimeNs, size: stat.size, ino: stat.ino },
+      racy: Math.abs(Date.now() - mtimeMs) < racyWindowMs,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function sameStamp(a: StatStamp | null, b: StatStamp | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.mtimeNs === b.mtimeNs && a.size === b.size && a.ino === b.ino;
+}
+
+function readCachedTextFile(filePath: string): string | undefined {
+  const info = statFileStamp(filePath);
+  if (!info) {
+    fileTextCache.delete(filePath);
+    return undefined;
+  }
+  const cached = fileTextCache.get(filePath);
+  if (!info.racy && cached && sameStamp(cached.stamp, info.stamp)) {
+    return cached.content;
+  }
+  const content = readFileSync(filePath, 'utf8');
+  if (fileTextCache.size >= 32) {
+    const oldest = fileTextCache.keys().next().value;
+    if (oldest !== undefined) fileTextCache.delete(oldest);
+  }
+  fileTextCache.set(filePath, { stamp: info.stamp, content });
+  return content;
+}
+
+function readCachedLatestTargetFromLog(logPath: string): { time: string; cct: number; intensity: number } | undefined {
+  const primary = statFileStamp(logPath);
+  if (!primary) {
+    logTargetCache.delete(logPath);
+    return undefined;
+  }
+  const previous = statFileStamp(`${logPath}.1`);
+  const cached = logTargetCache.get(logPath);
+  if (
+    !primary.racy &&
+    !(previous?.racy ?? false) &&
+    cached &&
+    sameStamp(cached.primaryStamp, primary.stamp) &&
+    sameStamp(cached.previousStamp, previous?.stamp ?? null)
+  ) {
+    return cached.latest;
+  }
+  const latest = parseLatestTarget(readTail(logPath));
+  if (logTargetCache.size >= 16) {
+    const oldest = logTargetCache.keys().next().value;
+    if (oldest !== undefined) logTargetCache.delete(oldest);
+  }
+  logTargetCache.set(logPath, {
+    primaryStamp: primary.stamp,
+    previousStamp: previous?.stamp ?? null,
+    latest,
+  });
+  return latest;
+}
+
+function clampValue(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+function getOrBuildDailySchedule(
+  start: Date,
+  end: Date,
+  lat: number,
+  lon: number,
+  curveKey: keyof typeof CurveType,
+  weatherOptions: WeatherOptions | undefined,
+  config: Config
+): CachedScheduleEntry {
+  const dateStr = localDate(start);
+  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const intervalMinutes = 15;
+  const intensityLimit = config.intensityMax ?? 100;
+
+  const minKCfg = typeof config.cctMin === 'number' ? config.cctMin : undefined;
+  const maxKCfg = typeof config.cctMax === 'number' ? config.cctMax : undefined;
+  const minKBound =
+    minKCfg !== undefined
+      ? clampValue(minKCfg, VALIDATION_RANGES.cct.min, VALIDATION_RANGES.cct.max)
+      : CCT_DEFAULTS.cctMinK;
+  const maxKBound =
+    maxKCfg !== undefined
+      ? clampValue(maxKCfg, VALIDATION_RANGES.cct.min, VALIDATION_RANGES.cct.max)
+      : CCT_DEFAULTS.cctMaxK;
+  const minK = Math.min(minKBound, maxKBound);
+  const maxK = Math.max(minKBound, maxKBound);
+
+  const minPctCfg = typeof config.intensityMin === 'number' ? config.intensityMin : CCT_DEFAULTS.intensityMinPct;
+  const maxPctCfg = typeof config.intensityMax === 'number' ? config.intensityMax : CCT_DEFAULTS.intensityMaxPct;
+  const appliedMinPct = clampValue(
+    Math.min(minPctCfg, maxPctCfg),
+    VALIDATION_RANGES.intensity.min,
+    VALIDATION_RANGES.intensity.max
+  );
+  const appliedMaxPct = clampValue(
+    Math.max(minPctCfg, maxPctCfg),
+    VALIDATION_RANGES.intensity.min,
+    VALIDATION_RANGES.intensity.max
+  );
+  const naturalMinPct = clampValue(
+    Math.min(minPctCfg, 100),
+    VALIDATION_RANGES.intensity.min,
+    VALIDATION_RANGES.intensity.max
+  );
+  const naturalMaxPct = clampValue(
+    Math.max(minPctCfg, 100),
+    VALIDATION_RANGES.intensity.min,
+    VALIDATION_RANGES.intensity.max
+  );
+
+  const cacheKey = JSON.stringify([
+    dateStr,
+    timeZone,
+    start.getTime(),
+    end.getTime(),
+    lat,
+    lon,
+    curveKey,
+    weatherOptions?.cloudCover ?? null,
+    weatherOptions?.precipitation ?? null,
+    minK,
+    maxK,
+    appliedMinPct,
+    appliedMaxPct,
+    naturalMinPct,
+    naturalMaxPct,
+    intensityLimit,
+    config.maxLux ?? null,
+  ]);
+
+  const cached = dailyScheduleCache.get(cacheKey);
+  if (cached) {
+    return {
+      ...cached,
+      points: cached.points.map((point) => ({ ...point })),
+    };
+  }
+
+  const systemMaxLux = config.maxLux;
+  const curveEnum = CurveType[curveKey];
+  const naturalOpts: CCTOptions = {
+    cctMinK: minK,
+    cctMaxK: maxK,
+    intensityMinPct: naturalMinPct,
+    intensityMaxPct: naturalMaxPct,
+    maxLux: systemMaxLux,
+    weather: weatherOptions,
+  };
+  const appliedOpts: CCTOptions = {
+    cctMinK: minK,
+    cctMaxK: maxK,
+    intensityMinPct: appliedMinPct,
+    intensityMaxPct: appliedMaxPct,
+    maxLux: systemMaxLux,
+    weather: weatherOptions,
+  };
+  const hasPositiveCapacity =
+    systemMaxLux !== undefined &&
+    (typeof systemMaxLux === 'number'
+      ? systemMaxLux > 0
+      : Object.values(systemMaxLux).some((v) => Number.isFinite(v) && v > 0));
+  const canClampApplied = hasPositiveCapacity && appliedMinPct === naturalMinPct;
+  const solarCache = new SolarDayCache(lat, lon);
+  const points: CircadianSchedulePoint[] = [];
+
+  for (let time = start.getTime(); time <= end.getTime(); time += intervalMinutes * 60_000) {
+    const pointDate = new Date(time);
+    const solarCtx = solarCache.pointContext(pointDate);
+    const naturalResult = calculateCCT(lat, lon, pointDate, naturalOpts, curveEnum, solarCtx);
+    const naturalRawPct = naturalResult.intensity / 10;
+    const naturalPercent = Math.round(clampValue(naturalRawPct, naturalMinPct, naturalMaxPct) * 10) / 10;
+
+    let appliedPercent: number;
+    if (canClampApplied) {
+      appliedPercent = Math.round(clampValue(naturalRawPct, appliedMinPct, appliedMaxPct) * 10) / 10;
+    } else {
+      const appliedResult = calculateCCT(lat, lon, pointDate, appliedOpts, curveEnum, solarCtx);
+      appliedPercent = Math.round(clampValue(appliedResult.intensity / 10, appliedMinPct, appliedMaxPct) * 10) / 10;
+    }
+
+    const systemCapacityLux =
+      systemMaxLux !== undefined && naturalResult.lightOutput !== undefined
+        ? typeof systemMaxLux === 'number'
+          ? systemMaxLux
+          : interpolateMaxLux(naturalResult.cct, systemMaxLux as Record<string, number>)
+        : undefined;
+
+    points.push({
+      time: pointDate.toISOString(),
+      cct: naturalResult.cct,
+      intensity: naturalPercent,
+      appliedIntensity: appliedPercent,
+      lightOutput: naturalResult.lightOutput,
+      sunlightLux: naturalResult.lightOutput,
+      systemCapacityLux,
+    });
+  }
+
+  const entry: CachedScheduleEntry = {
+    date: dateStr,
+    timeZone,
+    intervalMinutes,
+    intensityLimit,
+    points,
+  };
+  if (dailyScheduleCache.size >= DAILY_SCHEDULE_CACHE_MAX) {
+    const oldest = dailyScheduleCache.keys().next().value;
+    if (oldest !== undefined) dailyScheduleCache.delete(oldest);
+  }
+  dailyScheduleCache.set(cacheKey, entry);
+
+  return {
+    ...entry,
+    points: entry.points.map((point) => ({ ...point })),
+  };
+}
 
 export interface CircadianSchedulePoint {
   time: string;
@@ -113,16 +388,17 @@ export async function getCircadianDashboardStatus(deps: CircadianDashboardDeps):
     ? (deps.daemonCircadian?.() ?? daemonSettings)
     : undefined;
   const serviceState = daemon
-    ? { installed: true, loaded: daemon.enabled, intervalSeconds: daemon.intervalSeconds, args: [], log: '' }
+    ? {
+        installed: true,
+        loaded: daemon.enabled,
+        intervalSeconds: daemon.intervalSeconds,
+        args: [] as string[],
+        latest: daemon.lastRunAt && daemon.lastTarget ? { time: daemon.lastRunAt, ...daemon.lastTarget } : undefined,
+      }
     : platform === 'linux'
       ? await readSystemdState(homeDir, deps)
       : await readLaunchdState(homeDir, deps);
-  const { installed, loaded, intervalSeconds, args, log } = serviceState;
-  const latest = daemon
-    ? daemon.lastRunAt && daemon.lastTarget
-      ? { time: daemon.lastRunAt, ...daemon.lastTarget }
-      : undefined
-    : parseLatestTarget(log);
+  const { installed, loaded, intervalSeconds, args, latest } = serviceState;
   const recent =
     latest !== undefined &&
     now.getTime() - new Date(latest.time).getTime() <= Math.max(intervalSeconds * 3 * 1000, 180_000);
@@ -212,46 +488,18 @@ export async function getCircadianDashboardStatus(deps: CircadianDashboardDeps):
         : {}),
     };
 
-    const intervalMinutes = 15;
     const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     const end = new Date(start);
     end.setDate(end.getDate() + 1);
-    const points: CircadianSchedulePoint[] = [];
-    const uncappedConfig: Config = { ...config, intensityMax: 100 };
-    for (let time = start.getTime(); time <= end.getTime(); time += intervalMinutes * 60_000) {
-      const options = {
-        lat: current.lat,
-        lon: current.lon,
-        time: new Date(time),
-        curve,
-        weather: false,
-        cloudCover: current.weatherOptions?.cloudCover,
-        precipitation: current.weatherOptions?.precipitation,
-      };
-      const natural = await calculateCurrentCCT(options, { loadConfig: () => uncappedConfig });
-      const applied = await calculateCurrentCCT(
-        {
-          ...options,
-        },
-        { loadConfig: () => config }
-      );
-      points.push({
-        time: new Date(time).toISOString(),
-        cct: natural.result.cct,
-        intensity: natural.percent,
-        appliedIntensity: applied.percent,
-        lightOutput: natural.result.lightOutput,
-        sunlightLux: natural.result.lightOutput,
-        systemCapacityLux: natural.effectiveMaxLux,
-      });
-    }
-    result.schedule = {
-      date: localDate(start),
-      timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-      intervalMinutes,
-      intensityLimit: config.intensityMax ?? 100,
-      points,
-    };
+    result.schedule = getOrBuildDailySchedule(
+      start,
+      end,
+      current.lat,
+      current.lon,
+      current.curveType,
+      current.weatherOptions,
+      config
+    );
   } catch (error) {
     result.calculationError = (error as Error).message;
   }
@@ -262,14 +510,14 @@ export async function getCircadianDashboardStatus(deps: CircadianDashboardDeps):
 async function readLaunchdState(homeDir: string, deps: CircadianDashboardDeps) {
   const plistPath = path.join(homeDir, 'Library', 'LaunchAgents', `${SERVICE_LABEL}.plist`);
   const logPath = path.join(homeDir, 'Library', 'Logs', 'amaran-circadian-service.log');
-  const installed = existsSync(plistPath);
-  const plist = installed ? readFileSync(plistPath, 'utf8') : '';
+  const plist = readCachedTextFile(plistPath);
+  const installed = plist !== undefined;
   return {
     installed,
-    loaded: installed && (await (deps.isServiceLoaded ?? isServiceLoaded)()),
-    intervalSeconds: parseInteger(plist, 'StartInterval') ?? 60,
-    args: parseProgramArguments(plist),
-    log: existsSync(logPath) ? readTail(logPath) : '',
+    loaded: installed && (await (deps.isServiceLoaded ?? isServiceLoadedCached)()),
+    intervalSeconds: parseInteger(plist ?? '', 'StartInterval') ?? 60,
+    args: parseProgramArguments(plist ?? ''),
+    latest: readCachedLatestTargetFromLog(logPath),
   };
 }
 
@@ -278,22 +526,43 @@ async function readSystemdState(homeDir: string, deps: CircadianDashboardDeps) {
   const servicePath = path.join(unitDirectory, SYSTEMD_SERVICE);
   const timerPath = path.join(unitDirectory, SYSTEMD_TIMER);
   const logPath = path.join(homeDir, '.config', 'amaran-cli', 'circadian.log');
-  const installed = existsSync(servicePath) && existsSync(timerPath);
-  const service = installed ? readFileSync(servicePath, 'utf8') : '';
-  const timer = installed ? readFileSync(timerPath, 'utf8') : '';
+  const service = readCachedTextFile(servicePath);
+  const timer = readCachedTextFile(timerPath);
+  const installed = service !== undefined && timer !== undefined;
+  const latest = !installed
+    ? undefined
+    : deps.readSystemdLog
+      ? parseLatestTarget(await deps.readSystemdLog())
+      : existsSync(logPath)
+        ? readCachedLatestTargetFromLog(logPath)
+        : parseLatestTarget(await readSystemdLog());
   return {
     installed,
-    loaded: installed && (await (deps.isSystemdTimerActive ?? isSystemdTimerActive)()),
-    intervalSeconds: parseSystemdInterval(timer) ?? 60,
-    args: parseSystemdArguments(service),
-    log: !installed
-      ? ''
-      : deps.readSystemdLog
-        ? await deps.readSystemdLog()
-        : existsSync(logPath)
-          ? readTail(logPath)
-          : await readSystemdLog(),
+    loaded: installed && (await (deps.isSystemdTimerActive ?? isSystemdTimerActiveCached)()),
+    intervalSeconds: parseSystemdInterval(timer ?? '') ?? 60,
+    args: parseSystemdArguments(service ?? ''),
+    latest,
   };
+}
+
+async function isServiceLoadedCached(): Promise<boolean> {
+  const nowMs = performance.now();
+  if (launchdLoadedCache && nowMs - launchdLoadedCache.atMs < SERVICE_STATUS_TTL_MS) {
+    return launchdLoadedCache.loaded;
+  }
+  const loaded = await isServiceLoaded();
+  launchdLoadedCache = { atMs: nowMs, loaded };
+  return loaded;
+}
+
+async function isSystemdTimerActiveCached(): Promise<boolean> {
+  const nowMs = performance.now();
+  if (systemdActiveCache && nowMs - systemdActiveCache.atMs < SERVICE_STATUS_TTL_MS) {
+    return systemdActiveCache.active;
+  }
+  const active = await isSystemdTimerActive();
+  systemdActiveCache = { atMs: nowMs, active };
+  return active;
 }
 
 async function isServiceLoaded(): Promise<boolean> {

@@ -690,3 +690,117 @@ fn auto_cct_skips_inter_light_sleep_on_ble_backend() {
         "BLE auto-cct should not sleep 250ms between lights (took {elapsed:?})"
     );
 }
+
+#[test]
+fn auto_cct_uses_batch_endpoint_and_skips_disconnected_ble_lights() {
+    let daemon = FakeDaemon::start(move |req: &Request| {
+        if req.method == "GET" && req.url == "/" {
+            return Response::json(json!({
+                "ok": true,
+                "features": { "automaticCct": true, "automaticCctBatch": true, "verifiedCommands": true },
+                "lights": [
+                    { "key": "l1", "name": "Light 1" },
+                    { "key": "l2", "name": "Light 2" },
+                    { "key": "l3", "name": "Away Light", "disconnected": true },
+                ],
+                "groups": [],
+            }));
+        }
+        if req.method == "POST" && req.url == "/auto-cct" {
+            return Response::json(json!({
+                "ok": true,
+                "verified": true,
+                "result": {
+                    "results": {
+                        "l1": {
+                            "skipped": false,
+                            "strategy": "cct",
+                            "state": { "sleep": false, "intensity": 990, "mode": "cct", "cct": 5300, "observedAt": "t" }
+                        },
+                        "l2": { "skipped": true, "reason": "light-off" }
+                    }
+                }
+            }));
+        }
+        Response::status(404, r#"{"ok":false,"error":"unexpected route"}"#)
+    });
+    let cli = cli_for(&daemon, json!({}));
+    let run = auto_cct(&cli, &["--lat", "40.7", "--lon", "-74", "--time", NOON]);
+    assert_eq!(run.status, 0, "{}", run.output());
+    assert!(
+        run.stdout.contains("skipped 1 disconnected light(s)"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout.contains("Light 2: Skipped: light-off"),
+        "{}",
+        run.stdout
+    );
+    let cmds = bodies(&daemon);
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(cmds[0].0, "/auto-cct");
+    let targets = cmds[0].1["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets[0]["key"], "l1");
+    assert_eq!(targets[1]["key"], "l2");
+}
+
+#[test]
+fn schedule_simulate_all_uses_batch_endpoint_on_ble_with_20_lights_and_disconnected() {
+    let daemon = FakeDaemon::start(move |req: &Request| {
+        if req.method == "GET" && req.url == "/" {
+            let lights: Vec<Value> = (1..=20)
+                .map(|i| {
+                    json!({
+                        "key": format!("l{i}"),
+                        "name": format!("Light {i}"),
+                        "disconnected": i == 20,
+                    })
+                })
+                .collect();
+            return Response::json(json!({
+                "ok": true,
+                "features": { "batch": true, "verifiedCommands": true },
+                "lights": lights,
+                "groups": [],
+            }));
+        }
+        if req.method == "POST" && req.url == "/batch" {
+            return Response::json(json!({
+                "ok": true,
+                "verified": true,
+                "result": { "delivery": "batched-unicast", "states": {} }
+            }));
+        }
+        Response::status(400, r#"{"ok":false,"error":"should have used /batch"}"#)
+    });
+    let cli = cli_for(&daemon, json!({ "cctMin": 2700, "cctMax": 6500 }));
+    let run = cli.run_env(
+        &[
+            "schedule",
+            "simulate",
+            "all",
+            "--lat",
+            "40.7",
+            "--lon",
+            "-74",
+            "--duration",
+            "1",
+        ],
+        &[TZ],
+        None,
+    );
+    assert_eq!(run.status, 0, "{}", run.output());
+    assert!(run.stdout.contains("Device: 19 lights\n"), "{}", run.stdout);
+    let cmds = bodies(&daemon);
+    assert_eq!(cmds.len(), 4, "{cmds:?}");
+    assert_eq!(cmds[0].0, "/batch");
+    assert_eq!(cmds[0].1["action"], "on");
+    assert_eq!(cmds[0].1["targets"], "all");
+    for (url, body) in &cmds[1..] {
+        assert_eq!(url, "/batch");
+        assert_eq!(body["action"], "cct");
+        assert_eq!(body["targets"], "all");
+    }
+}

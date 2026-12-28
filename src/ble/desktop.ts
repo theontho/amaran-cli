@@ -80,7 +80,14 @@ export function withDesktopDatabase<T>(database: string, fn: (read: DesktopQuery
   }
   const db = new sqlite.DatabaseSync(resolved, { readOnly: true });
   try {
-    db.exec('PRAGMA busy_timeout=10000; PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;');
+    db.exec(
+      'PRAGMA busy_timeout=10000; PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-64000; PRAGMA temp_store=MEMORY;'
+    );
+    try {
+      db.exec('PRAGMA mmap_size=268435456;');
+    } catch {
+      // mmap_size is a best-effort read-only optimization.
+    }
     return fn((query) => {
       const stmt = db.prepare(query);
       stmt.setReadBigInts?.(true);

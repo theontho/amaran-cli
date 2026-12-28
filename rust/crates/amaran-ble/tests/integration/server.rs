@@ -730,8 +730,8 @@ async fn coalesces_blocked_dashboard_polls_while_serving_the_page_and_health() {
     }
     assert_eq!(
         api.link.state_reads.load(Ordering::SeqCst),
-        1,
-        "one readback serves every poll"
+        2,
+        "one pipelined readback (2 fixtures) serves every coalesced poll"
     );
     open.send_replace(true);
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1486,4 +1486,1094 @@ async fn serves_bundled_atkinson_hyperlegible_fonts_and_persists_font_setting() 
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&bytes[..4], b"wOF2", "{path} should be valid WOFF2");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn caches_static_assets_with_etag_304_gzip_live_edits_and_compresses_large_json() {
+    use amaran_mesh::LightModel;
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+
+    let custom = temp_dir();
+    let js_v1 = format!("// v1\n{}", "console.log('hello');\n".repeat(120));
+    std::fs::write(custom.path().join("dashboard.js"), &js_v1).unwrap();
+    std::fs::write(custom.path().join("dashboard.html"), "<!doctype html>v1").unwrap();
+    std::fs::create_dir_all(custom.path().join("fonts")).unwrap();
+    std::fs::write(
+        custom
+            .path()
+            .join("fonts/atkinson-hyperlegible-next-latin-400.woff2"),
+        b"wOF2mockfontbytes",
+    )
+    .unwrap();
+
+    // Huge 200-light config to test large /health JSON gzip compression too.
+    let mut big_cfg = config();
+    big_cfg.lights = (0..200)
+        .map(|i| {
+            light(
+                &format!("light-{i}"),
+                &format!("Studio Light {i}"),
+                10 + i as u16,
+                if i % 3 == 0 {
+                    LightModel::Amaran150c
+                } else if i % 3 == 1 {
+                    LightModel::AmaranRay120c
+                } else {
+                    LightModel::Amaran200xS
+                },
+            )
+        })
+        .collect();
+
+    let api = api_with(
+        big_cfg,
+        ServerOptions {
+            dashboard_dir: Some(custom.path().to_path_buf()),
+            ..ServerOptions::default()
+        },
+    );
+
+    // 1. Plain static asset response includes ETag, Vary, Cache-Control: no-store.
+    let plain = api.get("/dashboard.js").await;
+    assert_eq!(plain.status, StatusCode::OK);
+    assert_eq!(plain.headers["cache-control"], "no-store");
+    assert_eq!(plain.headers["vary"], "Accept-Encoding");
+    assert!(plain.headers.get("content-encoding").is_none());
+    let etag = plain.headers["etag"].to_str().unwrap().to_owned();
+    assert!(etag.starts_with("W/\"") && etag.ends_with('"'));
+    assert_eq!(plain.text, js_v1);
+
+    // 2. If-None-Match (exact, strong, list, wildcard) returns 304 Not Modified with empty body.
+    let strong = etag.trim_start_matches("W/");
+    for inm in [etag.as_str(), strong, &format!("\"other\", {etag}"), "*"] {
+        let hit = api
+            .call("GET", "/dashboard.js", None, &[("if-none-match", inm)])
+            .await;
+        assert_eq!(hit.status, StatusCode::NOT_MODIFIED, "inm={inm}");
+        assert!(hit.text.is_empty());
+        assert_eq!(hit.headers["etag"], etag);
+    }
+
+    // 3. Mismatched or malformed If-None-Match returns 200 OK cleanly.
+    for inm in ["", ",,,", "\"wrong\"", "W/\"0000\"", "not-an-etag"] {
+        let miss = api
+            .call("GET", "/dashboard.js", None, &[("if-none-match", inm)])
+            .await;
+        assert_eq!(miss.status, StatusCode::OK);
+        assert_eq!(miss.text, js_v1);
+    }
+
+    // 4. Accept-Encoding: gzip returns pre-compressed payload; q=0 and garbage return plain.
+    let gz_resp = api
+        .router
+        .clone()
+        .oneshot(
+            Request::get("/dashboard.js")
+                .header("accept-encoding", "br, gzip;q=0.8")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gz_resp.status(), StatusCode::OK);
+    assert_eq!(gz_resp.headers()["content-encoding"], "gzip");
+    let gz_bytes = gz_resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(gz_bytes.len() < js_v1.len());
+    let mut decoded = String::new();
+    GzDecoder::new(gz_bytes.as_ref())
+        .read_to_string(&mut decoded)
+        .unwrap();
+    assert_eq!(decoded, js_v1);
+
+    for bad_ae in ["gzip;q=0", "gzip;q=0.000", "gzip;q=bogus", "br", ";;;"] {
+        let res = api
+            .call("GET", "/dashboard.js", None, &[("accept-encoding", bad_ae)])
+            .await;
+        assert_eq!(res.status, StatusCode::OK);
+        assert!(res.headers.get("content-encoding").is_none());
+        assert_eq!(res.text, js_v1);
+    }
+
+    // 5. Binary font asset is NOT gzipped, still supports ETag & 304.
+    let font = api
+        .router
+        .clone()
+        .oneshot(
+            Request::get("/fonts/atkinson-hyperlegible-next-latin-400.woff2")
+                .header("accept-encoding", "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(font.status(), StatusCode::OK);
+    assert!(font.headers().get("content-encoding").is_none());
+    let font_etag = font.headers()["etag"].to_str().unwrap().to_owned();
+    let font_304 = api
+        .call(
+            "GET",
+            "/fonts/atkinson-hyperlegible-next-latin-400.woff2",
+            None,
+            &[("if-none-match", font_etag.as_str())],
+        )
+        .await;
+    assert_eq!(font_304.status, StatusCode::NOT_MODIFIED);
+
+    // 6. Live edit on disk while server is running invalidates cache & ETag immediately.
+    let js_v2 = format!("// v2\n{}", "console.log('hello');\n".repeat(120));
+    std::fs::write(custom.path().join("dashboard.js"), &js_v2).unwrap();
+    let updated = api
+        .call(
+            "GET",
+            "/dashboard.js",
+            None,
+            &[("if-none-match", etag.as_str())],
+        )
+        .await;
+    assert_eq!(updated.status, StatusCode::OK);
+    assert_ne!(updated.headers["etag"], etag);
+    assert_eq!(updated.text, js_v2);
+
+    // 7. Huge /health JSON (200 lights) compresses cleanly with gzip and stays plain without it.
+    let health_plain = api.get("/health").await;
+    assert!(health_plain.headers.get("content-encoding").is_none());
+    assert_eq!(health_plain.headers["vary"], "Accept-Encoding");
+    let health_gz = api
+        .router
+        .clone()
+        .oneshot(
+            Request::get("/health")
+                .header("accept-encoding", "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_gz.status(), StatusCode::OK);
+    assert_eq!(health_gz.headers()["content-encoding"], "gzip");
+    let health_gz_bytes = health_gz.into_body().collect().await.unwrap().to_bytes();
+    assert!(health_gz_bytes.len() < health_plain.text.len() / 10);
+    let mut health_decoded = String::new();
+    GzDecoder::new(health_gz_bytes.as_ref())
+        .read_to_string(&mut health_decoded)
+        .unwrap();
+    assert_eq!(health_decoded, health_plain.text);
+}
+
+#[tokio::test(start_paused = true)]
+async fn monitor_gates_idle_ble_polls_with_zero_clients_and_wakes_immediately_on_sse() {
+    let config = config();
+    let link = FakeLink::new(&config);
+    let controller = VerifiedController::new(
+        shared_config(config.clone()),
+        link.clone() as Arc<dyn MeshLink>,
+        None,
+    );
+    let dashboard = Arc::new(DashboardStore::new(None, &["desk".into(), "back".into()]).unwrap());
+    let server = BleServer::new(
+        controller.clone(),
+        Arc::new(LocalLibrary::in_memory()),
+        ServerOptions {
+            dashboard: Some(dashboard.clone()),
+            monitor: true,
+            ..ServerOptions::default()
+        },
+    )
+    .unwrap();
+    let router = server.router();
+    server.start_monitoring();
+
+    // Initial startup refresh populates cache once (2 lights = 2 state reads).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(dashboard.status().is_some());
+    let after_init = link.state_reads.load(Ordering::SeqCst);
+    assert_eq!(after_init, 2);
+
+    // 30s with 0 SSE clients and 0 /dashboard/* reads -> ZERO idle BLE polls!
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(
+        link.state_reads.load(Ordering::SeqCst),
+        after_init,
+        "idle monitor must not poll BLE with 0 clients"
+    );
+
+    // Connecting GET /events wakes the monitor immediately!
+    let sse = router
+        .clone()
+        .oneshot(Request::get("/events").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(sse.status(), StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        link.state_reads.load(Ordering::SeqCst) > after_init,
+        "SSE connect must wake idle monitor immediately"
+    );
+
+    drop(sse);
+    server.stop_monitoring();
+    controller.stop().await;
+}
+
+#[tokio::test]
+async fn program_samples_do_not_trigger_mutation_guard_or_sse_changed_storm() {
+    use futures::StreamExt;
+
+    let api = api();
+    for addr in [6u16, 10u16] {
+        let mut s = api.link.fixtures.state(addr);
+        s.sleep = false;
+        api.link.fixtures.set_state(addr, &s);
+    }
+
+    // Populate live status so last_live_at is fresh.
+    let status = api.get("/dashboard/status").await;
+    assert_eq!(status.status, StatusCode::OK);
+
+    // Start a live-sample audio program.
+    let started = api
+        .post(
+            "/programs",
+            json!({
+                "kind": "audio",
+                "targets": "all",
+                "duration": 60,
+                "source": { "kind": "samples", "media": "audio" }
+            }),
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::ACCEPTED);
+    let id = started.json()["result"]["id"].as_str().unwrap().to_owned();
+    for _ in 0..100 {
+        if api.server.programs().get(&id).unwrap().state
+            == amaran_ble::programs::ProgramState::Running
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Refresh live status AFTER program start so last_live_at is populated.
+    let fresh_status = api.get("/dashboard/status").await;
+    assert_eq!(fresh_status.status, StatusCode::OK);
+
+    // Subscribe to /events SSE stream and drain the initial status frame.
+    let sse = api
+        .router
+        .clone()
+        .oneshot(Request::get("/events").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(sse.status(), StatusCode::OK);
+    let mut stream = sse.into_body().into_data_stream();
+    let initial = tokio::time::timeout(Duration::from_millis(200), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&initial).contains("event: status"));
+
+    // Push 20 rapid samples — POST /programs/:id/sample must NOT emit event: changed!
+    for i in 0..20 {
+        let res = api
+            .post(
+                &format!("/programs/{id}/sample"),
+                json!({ "rms": (i % 10) as f64 / 10.0 }),
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::OK);
+    }
+
+    let mut changed_count = 0usize;
+    while let Ok(Some(Ok(chunk))) =
+        tokio::time::timeout(Duration::from_millis(60), stream.next()).await
+    {
+        changed_count += String::from_utf8_lossy(&chunk)
+            .matches("event: changed")
+            .count();
+    }
+    assert_eq!(
+        changed_count, 0,
+        "POST /programs/:id/sample must not broadcast spurious event: changed frames"
+    );
+
+    api.server.stop_programs().await;
+    api.server.stop_monitoring();
+}
+
+#[tokio::test]
+async fn precomputed_session_cookie_authenticates_repeated_requests_and_rejects_invalid() {
+    use axum::http::header;
+
+    let api_key = "test-secret-api-key-pr11";
+    let api = api_with(
+        config(),
+        ServerOptions {
+            api_key: Some(api_key.into()),
+            ..ServerOptions::default()
+        },
+    );
+    let router = api.router;
+
+    // Unauthenticated request fails with 401.
+    let unauth = router
+        .clone()
+        .oneshot(Request::get("/effects").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Login sets deterministic session cookie.
+    let login = router
+        .clone()
+        .oneshot(
+            Request::post("/dashboard/auth")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "apiKey": api_key }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::OK);
+    let cookie = login
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // Valid cookie works across repeated requests; wrong cookie is rejected.
+    for _ in 0..5 {
+        let res = router
+            .clone()
+            .oneshot(
+                Request::get("/effects")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+    let bad_cookie = router
+        .clone()
+        .oneshot(
+            Request::get("/effects")
+                .header(
+                    header::COOKIE,
+                    "amaran_session=00000000000000000000000000000000",
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_cookie.status(), StatusCode::UNAUTHORIZED);
+
+    // Bearer token still accepted.
+    let bearer = router
+        .clone()
+        .oneshot(
+            Request::get("/effects")
+                .header(header::AUTHORIZATION, format!("Bearer {api_key}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bearer.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn auto_cct_batch_endpoint_and_group_all_info_routes() {
+    let api = api();
+    for addr in [6u16, 10u16] {
+        let mut s = api.link.fixtures.state(addr);
+        s.sleep = false;
+        api.link.fixtures.set_state(addr, &s);
+    }
+
+    let health = api.get("/health").await.json();
+    assert_eq!(health["features"]["automaticCctBatch"], true);
+
+    let batch = api
+        .post(
+            "/auto-cct",
+            json!({
+                "targets": [
+                    { "key": "desk", "kelvin": 5000, "brightness": 50 },
+                    { "key": "back", "kelvin": 2000, "brightness": 20 }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(batch.status, StatusCode::OK);
+    let body = batch.json();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["verified"], true);
+    assert_eq!(body["result"]["results"]["desk"]["strategy"], "cct");
+    assert_eq!(body["result"]["results"]["back"]["strategy"], "hsi");
+
+    let all_info = api.get("/lights/all/info").await;
+    assert_eq!(all_info.status, StatusCode::OK);
+    let all_body = all_info.json();
+    assert_eq!(all_body["ok"], true);
+    assert_eq!(all_body["verified"], true);
+    assert!(all_body["result"].get("desk").is_some());
+    assert!(all_body["result"].get("back").is_some());
+
+    let group = api
+        .post("/groups", json!({ "name": "Studio" }))
+        .await
+        .json();
+    let group_id = group["result"]["id"].as_str().unwrap().to_owned();
+    api.post(
+        &format!("/groups/{group_id}/members"),
+        json!({ "member": "desk" }),
+    )
+    .await;
+    api.post(
+        &format!("/groups/{group_id}/members"),
+        json!({ "member": "back" }),
+    )
+    .await;
+    let group_info = api.get(&format!("/lights/{group_id}/info")).await;
+    assert_eq!(group_info.status, StatusCode::OK);
+    let group_body = group_info.json();
+    assert!(group_body["result"].get("desk").is_some());
+    assert!(group_body["result"].get("back").is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn snapshot_caches_invalidate_immediately_on_every_mutation() {
+    use amaran_ble::dashboard::DashboardStatus;
+    use amaran_ble::library::{Collection, ImportEntry, ImportGroup, LibraryEntry, LibraryImport};
+    use indexmap::IndexMap;
+
+    let cfg = config();
+    let link = FakeLink::new(&cfg);
+    let library = Arc::new(LocalLibrary::in_memory());
+    let controller = VerifiedController::new(
+        shared_config(cfg),
+        link.clone() as Arc<dyn MeshLink>,
+        Some(library.clone()),
+    );
+    let server = BleServer::new(
+        controller.clone(),
+        library.clone(),
+        ServerOptions::default(),
+    )
+    .unwrap();
+    let api = Api {
+        router: server.router(),
+        server,
+        link,
+        controller,
+    };
+
+    // Prime all read caches.
+    let h0 = api.get("/health").await.json();
+    assert_eq!(h0["connected"], true);
+    assert_eq!(h0["groups"].as_array().unwrap().len(), 0);
+    assert_eq!(h0["lights"][0]["disconnected"], false);
+    assert_eq!(
+        api.get("/dashboard/settings").await.json()["result"]["title"],
+        "Amaran Control"
+    );
+    assert_eq!(
+        api.get("/library/scenes").await.json()["result"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        api.get("/groups").await.json()["result"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // 1. Dashboard settings update invalidates /dashboard/settings.
+    assert_eq!(
+        api.post("/dashboard/settings", json!({"title": "Studio A"}))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        api.get("/dashboard/settings").await.json()["result"]["title"],
+        "Studio A"
+    );
+
+    // 2. Dashboard status update invalidates /dashboard/status-cache and /events initial frame.
+    let make_status = |intensity: u32, ts: &str| {
+        let mut lighting = IndexMap::new();
+        let mut st = initial_state();
+        st.intensity = intensity;
+        st.observed_at = ts.into();
+        lighting.insert("desk".into(), st);
+        DashboardStatus {
+            version: 1,
+            updated_at: ts.into(),
+            connected: true,
+            lighting,
+            fans: IndexMap::new(),
+            simulated_cct: IndexMap::new(),
+            estimated_lux: IndexMap::new(),
+        }
+    };
+    api.server
+        .dashboard()
+        .save_status(make_status(400, "2026-01-01T12:00:00.000Z"))
+        .unwrap();
+    assert_eq!(
+        api.get("/dashboard/status-cache").await.json()["result"]["lighting"]["desk"]["intensity"],
+        400
+    );
+    api.server
+        .dashboard()
+        .save_status(make_status(750, "2026-01-01T12:00:05.000Z"))
+        .unwrap();
+    assert_eq!(
+        api.get("/dashboard/status-cache").await.json()["result"]["lighting"]["desk"]["intensity"],
+        750
+    );
+    let mut sse_resp = api
+        .router
+        .clone()
+        .oneshot(
+            Request::get("/events")
+                .header("host", "127.0.0.1:2708")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let frame = sse_resp.body_mut().frame().await.unwrap().unwrap();
+    let frame_text = String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap();
+    assert!(frame_text.contains("event: status\n") && frame_text.contains("\"intensity\":750"));
+
+    // 3. Library scene save, delete, and import invalidate /library/scenes.
+    let saved = api
+        .post("/library/scenes", json!({"name": "Evening"}))
+        .await
+        .json();
+    let scene_id = saved["result"]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        api.get("/library/scenes").await.json()["result"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        api.call("DELETE", &format!("/library/scenes/{scene_id}"), None, &[])
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        api.get("/library/scenes").await.json()["result"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // 4. Group create, add member, rename, delete invalidate both /groups and /health.
+    let grp = api.post("/groups", json!({"name": "Studio"})).await.json();
+    let grp_id = grp["result"]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        api.get("/groups").await.json()["result"][0]["name"],
+        "Studio"
+    );
+    assert_eq!(
+        api.get("/health").await.json()["groups"][0]["name"],
+        "Studio"
+    );
+
+    assert_eq!(
+        api.post(
+            &format!("/groups/{grp_id}/members"),
+            json!({"member": "desk"})
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        api.get("/groups").await.json()["result"][0]["members"],
+        json!(["desk"])
+    );
+    assert_eq!(
+        api.get("/health").await.json()["groups"][0]["members"],
+        json!(["desk"])
+    );
+
+    assert_eq!(
+        api.post(
+            &format!("/groups/{grp_id}/rename"),
+            json!({"name": "Stage"})
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        api.get("/groups").await.json()["result"][0]["name"],
+        "Stage"
+    );
+    assert_eq!(
+        api.get("/health").await.json()["groups"][0]["name"],
+        "Stage"
+    );
+
+    assert_eq!(
+        api.call("DELETE", &format!("/groups/{grp_id}"), None, &[])
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        api.get("/groups").await.json()["result"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        api.get("/health").await.json()["groups"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // 5. Library import invalidates /library/scenes, /groups, and /health.
+    let mut imported_states = IndexMap::new();
+    imported_states.insert("desk".into(), initial_state());
+    library
+        .import_library(
+            &LibraryImport {
+                groups: vec![ImportGroup {
+                    id: "group:imported".into(),
+                    name: "Imported Group".into(),
+                    members: vec!["desk".into()],
+                }],
+                entries: vec![ImportEntry {
+                    collection: Collection::Scenes,
+                    entry: LibraryEntry {
+                        id: "scene-imported".into(),
+                        name: "Imported Scene".into(),
+                        states: imported_states,
+                    },
+                }],
+            },
+            true,
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        api.get("/library/scenes").await.json()["result"][0]["name"],
+        "Imported Scene"
+    );
+    assert_eq!(
+        api.get("/groups").await.json()["result"][0]["name"],
+        "Imported Group"
+    );
+    assert_eq!(
+        api.get("/health").await.json()["groups"][0]["name"],
+        "Imported Group"
+    );
+
+    // 6. Light disconnect / reconnect invalidates /health immediately.
+    assert_eq!(
+        api.post("/lights/desk/disconnect", json!({})).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        api.get("/health").await.json()["lights"][0]["disconnected"],
+        true
+    );
+    assert_eq!(
+        api.post("/lights/desk/reconnect", json!({"force": true}))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        api.get("/health").await.json()["lights"][0]["disconnected"],
+        false
+    );
+
+    // 7. BLE connection readiness & connectionStatus changes invalidate /health immediately.
+    api.link.set_ready(false);
+    *api.link.status.lock().unwrap() = Some(ConnectionStatus {
+        state: ConnectionState::Offline,
+        next_retry_at: 42_000,
+        last_error: Some("radio reset".into()),
+        reset_required: false,
+    });
+    let offline = api.get("/health").await.json();
+    assert_eq!(offline["connected"], false);
+    assert_eq!(offline["connection"]["state"], "offline");
+    assert_eq!(offline["connection"]["lastError"], "radio reset");
+
+    api.link.set_ready(true);
+    *api.link.status.lock().unwrap() = Some(ConnectionStatus {
+        state: ConnectionState::Connected,
+        next_retry_at: 0,
+        last_error: None,
+        reset_required: false,
+    });
+    let online = api.get("/health").await.json();
+    assert_eq!(online["connected"], true);
+    assert_eq!(online["connection"]["state"], "connected");
+
+    api.server.stop_monitoring();
+}
+
+#[tokio::test(start_paused = true)]
+async fn preset_batch_recall_validates_all_targets_before_writing_and_rejects_bad_inputs() {
+    let api = api();
+    let health = api.get("/health").await.json();
+    assert_eq!(health["features"]["presetBatchRecall"], true);
+
+    // Wake fixtures and save a CCT preset + an HSI preset + a 2-light scene.
+    api.post(
+        "/batch",
+        json!({"targets": "all", "action": "on", "args": {}}),
+    )
+    .await;
+    api.post(
+        "/lights/desk/cct",
+        json!({"kelvin": 4500, "brightness": 50}),
+    )
+    .await;
+    let saved_cct = api
+        .post(
+            "/library/presets",
+            json!({"name": "Warm", "keys": ["desk"]}),
+        )
+        .await;
+    assert_eq!(saved_cct.status, StatusCode::OK);
+
+    api.post(
+        "/lights/back/hsi",
+        json!({"hue": 180, "saturation": 100, "brightness": 40}),
+    )
+    .await;
+    let saved_hsi = api
+        .post(
+            "/library/presets",
+            json!({"name": "Teal", "keys": ["back"]}),
+        )
+        .await;
+    assert_eq!(saved_hsi.status, StatusCode::OK);
+
+    let saved_scene = api
+        .post(
+            "/library/scenes",
+            json!({"name": "Both", "keys": ["desk", "back"]}),
+        )
+        .await;
+    assert_eq!(saved_scene.status, StatusCode::OK);
+
+    // Batched steady recall onto both lights succeeds.
+    let recall = api
+        .post(
+            "/library/presets/warm/recall",
+            json!({"targets": ["desk", "back"]}),
+        )
+        .await;
+    assert_eq!(recall.status, StatusCode::OK);
+    assert_eq!(recall.json()["result"]["desk"]["cct"], 4500);
+    assert_eq!(recall.json()["result"]["back"]["cct"], 4500);
+
+    // Batched transition recall onto both lights succeeds.
+    let trans = api
+        .post(
+            "/library/presets/warm/recall",
+            json!({"targets": ["desk", "back"], "seconds": 1.0}),
+        )
+        .await;
+    assert_eq!(trans.status, StatusCode::OK);
+
+    // Bad inputs: target + targets (400), empty targets (400), multi-fixture scene retarget (400).
+    let both = api
+        .post(
+            "/library/presets/warm/recall",
+            json!({"target": "desk", "targets": ["back"]}),
+        )
+        .await;
+    assert_eq!(both.status, StatusCode::BAD_REQUEST);
+    assert!(both.json()["error"].as_str().unwrap().contains("not both"));
+
+    let empty = api
+        .post("/library/presets/warm/recall", json!({"targets": []}))
+        .await;
+    assert_eq!(empty.status, StatusCode::BAD_REQUEST);
+
+    let scene_retarget = api
+        .post(
+            "/library/scenes/both/recall",
+            json!({"targets": ["desk", "back"]}),
+        )
+        .await;
+    assert_eq!(scene_retarget.status, StatusCode::BAD_REQUEST);
+
+    // Incompatible fixture in targets (HSI preset onto bi-color desk) is rejected BEFORE any BLE write
+    // AND does not cancel a running program on valid sibling target `back`.
+    let job = api
+        .post(
+            "/programs",
+            json!({
+                "kind": "timeline",
+                "targets": ["back"],
+                "duration": 20,
+                "steps": [{ "at": 0, "action": "on", "args": {} }]
+            }),
+        )
+        .await;
+    assert_eq!(job.status, StatusCode::ACCEPTED);
+    let job_id = job.json()["result"]["id"].as_str().unwrap().to_owned();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        api.get(&format!("/programs/{job_id}")).await.json()["result"]["state"],
+        "running"
+    );
+
+    let writes_before = api.link.sends.lock().unwrap().len();
+    let bad = api
+        .post(
+            "/library/presets/teal/recall",
+            json!({"targets": ["back", "desk"]}),
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    assert!(bad.json()["error"].as_str().unwrap().contains("200x desk"));
+    assert_eq!(api.link.sends.lock().unwrap().len(), writes_before);
+    assert_eq!(
+        api.get(&format!("/programs/{job_id}")).await.json()["result"]["state"],
+        "running",
+        "rejected incompatible preset recall must not cancel running program on valid target"
+    );
+
+    // Nonexistent target in batch also fails before cancelling running program on `back`.
+    let missing = api
+        .post(
+            "/library/presets/warm/recall",
+            json!({"targets": ["back", "nonexistent"]}),
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        api.get(&format!("/programs/{job_id}")).await.json()["result"]["state"],
+        "running",
+        "rejected unknown-target preset recall must not cancel running program on valid target"
+    );
+
+    api.server.stop_programs().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn circadian_table_http_route_caches_coalesces_and_invalidates_on_settings_and_tick() {
+    struct CountingCircadian {
+        version: AtomicUsize,
+        table_calls: AtomicUsize,
+        status_calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl CircadianService for CountingCircadian {
+        async fn status(&self) -> amaran_ble::Result<Value> {
+            self.status_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "version": self.version.load(Ordering::SeqCst) }))
+        }
+        async fn schedule_table(
+            &self,
+            query: &std::collections::BTreeMap<String, String>,
+        ) -> amaran_ble::Result<Value> {
+            let call = self.table_calls.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            Ok(json!({
+                "call": call,
+                "version": self.version.load(Ordering::SeqCst),
+                "date": query.get("date").cloned().unwrap_or_default(),
+                "interval": query.get("interval").cloned().unwrap_or_else(|| "30".into()),
+            }))
+        }
+        async fn update_settings(&self, _body: Args) -> amaran_ble::Result<Value> {
+            self.version.fetch_add(1, Ordering::SeqCst);
+            Ok(Value::Null)
+        }
+        async fn tick(&self) -> amaran_ble::Result<Value> {
+            self.version.fetch_add(1, Ordering::SeqCst);
+            Ok(Value::Null)
+        }
+        fn supports_tick(&self) -> bool {
+            true
+        }
+    }
+
+    let inner = Arc::new(CountingCircadian {
+        version: AtomicUsize::new(0),
+        table_calls: AtomicUsize::new(0),
+        status_calls: AtomicUsize::new(0),
+    });
+    let cached = Arc::new(amaran_ble::circadian::CachedCircadian::new(inner.clone()));
+    let api = api_with(
+        config(),
+        ServerOptions {
+            circadian: Some(cached),
+            ..ServerOptions::default()
+        },
+    );
+
+    // Reordered query params hit the same cache entry.
+    let r1 = api
+        .get("/dashboard/circadian/table?interval=30&date=2026-06-21")
+        .await;
+    assert_eq!(r1.status, StatusCode::OK);
+    let r2 = api
+        .get("/dashboard/circadian/table?date=2026-06-21&interval=30")
+        .await;
+    assert_eq!(r2.status, StatusCode::OK);
+    assert_eq!(r1.text, r2.text);
+    assert_eq!(inner.table_calls.load(Ordering::SeqCst), 1);
+
+    // 10 concurrent cold misses coalesce to 1 compute call.
+    let before = inner.table_calls.load(Ordering::SeqCst);
+    let mut handles = Vec::new();
+    for _ in 0..10 {
+        let router = api.router.clone();
+        handles.push(tokio::spawn(async move {
+            let req = Request::builder()
+                .method("GET")
+                .uri("/dashboard/circadian/table?date=2026-12-21&interval=5")
+                .header("host", "127.0.0.1:2708")
+                .body(Body::empty())
+                .unwrap();
+            let resp = router.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+    assert_eq!(inner.table_calls.load(Ordering::SeqCst) - before, 1);
+
+    // Settings update and tick invalidate both status and table caches.
+    api.post("/dashboard/circadian/settings", json!({"curve": "physics"}))
+        .await;
+    let after_settings = api
+        .get("/dashboard/circadian/table?date=2026-06-21&interval=30")
+        .await
+        .json();
+    assert_eq!(after_settings["result"]["version"], 1);
+
+    api.post("/dashboard/circadian/tick", json!({})).await;
+    let after_tick = api
+        .get("/dashboard/circadian/table?date=2026-06-21&interval=30")
+        .await
+        .json();
+    assert_eq!(after_tick["result"]["version"], 2);
+
+    // Percent-encoded '&' / '=' inside a query value must NEVER collide with separate query params.
+    let calls_before_collision = inner.table_calls.load(Ordering::SeqCst);
+    let encoded_resp = api
+        .get("/dashboard/circadian/table?date=2026-06-21&foo=1%26interval%3D15")
+        .await;
+    assert_eq!(encoded_resp.status, StatusCode::OK);
+    let separate_resp = api
+        .get("/dashboard/circadian/table?date=2026-06-21&foo=1&interval=15")
+        .await;
+    assert_eq!(separate_resp.status, StatusCode::OK);
+    assert_eq!(encoded_resp.json()["result"]["interval"], "30");
+    assert_eq!(separate_resp.json()["result"]["interval"], "15");
+    assert_ne!(
+        encoded_resp.json()["result"]["call"],
+        separate_resp.json()["result"]["call"]
+    );
+    assert_eq!(
+        inner.table_calls.load(Ordering::SeqCst) - calls_before_collision,
+        2
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn programs_start_deduplicates_by_model_and_reports_exact_first_failing_fixture() {
+    let mut cfg = config();
+    cfg.lights = vec![
+        light(
+            "color-1",
+            "Color One",
+            10,
+            amaran_mesh::LightModel::Amaran150c,
+        ),
+        light(
+            "color-2",
+            "Color Two",
+            11,
+            amaran_mesh::LightModel::Amaran150c,
+        ),
+        light(
+            "desk-1",
+            "Desk First",
+            12,
+            amaran_mesh::LightModel::Amaran200xS,
+        ),
+        light(
+            "desk-2",
+            "Desk Second",
+            13,
+            amaran_mesh::LightModel::Amaran200xS,
+        ),
+    ];
+    let api = api_with(cfg, ServerOptions::default());
+
+    let bad = api
+        .post(
+            "/programs",
+            json!({
+                "kind": "timeline",
+                "targets": ["color-1", "color-2", "desk-1", "desk-2"],
+                "duration": 2,
+                "steps": [{ "at": 0, "action": "hsi", "args": { "hue": 120, "saturation": 100, "brightness": 50 } }]
+            }),
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    assert!(
+        bad.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("Desk First does not support HSI")
+    );
+
+    let unknown = api
+        .post(
+            "/programs",
+            json!({
+                "kind": "timeline",
+                "targets": ["color-1", "color-2", "missing"],
+                "duration": 2,
+                "steps": [{ "at": 0, "action": "brightness", "args": { "value": 20 } }]
+            }),
+        )
+        .await;
+    assert_eq!(unknown.status, StatusCode::BAD_REQUEST);
+    assert!(
+        unknown.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("Unknown fixture missing")
+    );
 }

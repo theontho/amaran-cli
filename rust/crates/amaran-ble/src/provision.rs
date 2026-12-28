@@ -120,6 +120,16 @@ fn open_transport(
     Ok((transport, shared, sequences))
 }
 
+fn connect_retry_delay(transport: &MeshTransport) -> Duration {
+    let remaining = crate::transport::retry_remaining(transport.status().next_retry_at);
+    let wait_ms = if remaining > 0 {
+        (remaining as u64).saturating_add(25).max(2_000)
+    } else {
+        2_000
+    };
+    Duration::from_millis(wait_ms)
+}
+
 async fn connect(transport: &MeshTransport, attempts: u32) -> Result<()> {
     let mut last = None;
     for attempt in 0..attempts {
@@ -128,7 +138,12 @@ async fn connect(transport: &MeshTransport, attempts: u32) -> Result<()> {
             Err(error) => {
                 eprintln!("Mesh connect attempt {} failed: {error}", attempt + 1);
                 last = Some(error);
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                if attempt + 1 < attempts {
+                    if transport.status().reset_required {
+                        break;
+                    }
+                    tokio::time::sleep(connect_retry_delay(transport)).await;
+                }
             }
         }
     }
@@ -1176,5 +1191,97 @@ mod tests {
         assert_eq!(next_address(&config, 2, &[14]).unwrap(), 15);
         assert_eq!(reserved_in(&config, &[20], 19, 2), Some(20));
         assert_eq!(reserved_in(&config, &[20], 21, 2), None);
+    }
+
+    struct CountingOfflineAdapter {
+        scans: Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    #[async_trait]
+    impl BleAdapter for CountingOfflineAdapter {
+        async fn wait_powered_on(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn powered_on(&self) -> bool {
+            true
+        }
+        async fn start_scan(
+            &self,
+            _service: u16,
+        ) -> Result<mpsc::UnboundedReceiver<Advertisement>> {
+            self.scans.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (_tx, rx) = mpsc::unbounded_channel();
+            Ok(rx)
+        }
+        async fn stop_scan(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn clear_scan_cache(&self) {}
+        async fn peripheral(&self, id: &str) -> Result<Arc<dyn BlePeripheral>> {
+            Err(BleError::msg(format!("unknown {id}")))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_honors_transport_backoff_and_executes_every_attempt_without_trailing_sleep() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        // Prime now_ms() anchor before paused clock advances.
+        let _ = crate::clock::now_ms();
+        tokio::time::advance(Duration::from_secs(1)).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config: MeshConfig = serde_json::from_value(serde_json::json!({
+            "netKey": "00".repeat(16),
+            "appKey": "11".repeat(16),
+            "source": 100,
+            "lights": [
+                { "key": "a", "name": "a", "mac": "", "address": 10, "model": "200x" }
+            ]
+        }))
+        .unwrap();
+        let crypto = MeshCrypto::new(&config.net_key, &config.app_key).unwrap();
+        let seq_file = dir.path().join(amaran_mesh::storage::SEQUENCE_FILE);
+        std::fs::write(
+            &seq_file,
+            serde_json::json!({
+                "networkId": hex(crypto.network_id()),
+                "source": config.source,
+                "next": 0
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let scans = Arc::new(AtomicU32::new(0));
+        let adapter: Arc<dyn BleAdapter> = Arc::new(CountingOfflineAdapter {
+            scans: scans.clone(),
+        });
+        let (transport, _, sequences) =
+            open_transport(dir.path(), &config, adapter, false).unwrap();
+
+        let start = tokio::time::Instant::now();
+        let err = connect(&transport, 3).await.unwrap_err();
+        let elapsed = start.elapsed();
+        // All 3 attempts must have executed real BLE scans (before fix, attempts 2 & 3 hit 5s backoff -> only 1 scan).
+        assert_eq!(scans.load(Ordering::SeqCst), 3, "err={err}");
+        // Must NOT have wasted an extra sleep after the 3rd (final) failed attempt:
+        // 3 scans (~15s) + 5s backoff + 10s backoff (~30s), well under 30s + 20s trailing backoff.
+        assert!(
+            elapsed < Duration::from_secs(36),
+            "unexpected trailing sleep after final attempt: {elapsed:?}"
+        );
+        let _ = sequences.lock().unwrap().close();
+
+        // Also verify attempts = 5 executes 5 real scans.
+        let scans5 = Arc::new(AtomicU32::new(0));
+        let adapter5: Arc<dyn BleAdapter> = Arc::new(CountingOfflineAdapter {
+            scans: scans5.clone(),
+        });
+        let (transport5, _, sequences5) =
+            open_transport(dir.path(), &config, adapter5, false).unwrap();
+        let _ = connect(&transport5, 5).await.unwrap_err();
+        assert_eq!(scans5.load(Ordering::SeqCst), 5);
+        let _ = sequences5.lock().unwrap().close();
     }
 }

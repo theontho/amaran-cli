@@ -96,7 +96,7 @@ describe('mesh transport outage recovery', () => {
     const input = {
       uuid: '2add',
       properties: ['write'],
-      writeAsync: vi.fn(async (fragment: Buffer) => {
+      writeAsync: vi.fn(async (fragment: Buffer, _withoutResponse?: boolean) => {
         if (fragment[0] >> 6 === 1 || fragment[0] >> 6 === 2) return;
         const packet = link.crypto.network(
           {
@@ -255,5 +255,43 @@ describe('mesh transport outage recovery', () => {
     old.peripheral.emit('disconnect');
     expect(link.ready).toBe(true);
     expect(fresh.input.writeAsync.mock.calls.every(([fragment]) => (fragment[0] & 63) === 2)).toBe(true);
+  });
+
+  it('settles proxy scans early, reconnects fast with cached IV, retries filter once on timeout, and prefers writeWithoutResponse', async () => {
+    // 1. Prefer writeWithoutResponse when both writeWithoutResponse and write are advertised.
+    const first = proxy();
+    first.input.properties = ['writeWithoutResponse', 'write'];
+    const t0 = Date.now();
+    const connect1 = link.connect();
+    // Single configured light advertises immediately -> finishes well under 5000ms (0ms scan + 0ms filter delay!)
+    await vi.advanceTimersByTimeAsync(100);
+    await connect1;
+    expect(Date.now() - t0).toBeLessThan(200);
+    expect(link.ready).toBe(true);
+    expect(first.input.writeAsync.mock.calls.every(([, withoutResponse]) => withoutResponse === true)).toBe(true);
+    await link.disconnect();
+
+    // 2. Ray 120c reconnect (no beacon) uses 1000ms cached-IV timeout instead of 8000ms,
+    //    and retries configureFilter once if the very first filter PDU times out.
+    const second = proxy();
+    second.output.subscribeAsync.mockImplementation(async () => undefined); // skip beacon!
+    let droppedFirstFilter = false;
+    const origWrite = second.input.writeAsync.getMockImplementation();
+    second.input.writeAsync.mockImplementation(async (fragment: Buffer, withoutResponse?: boolean) => {
+      if (!droppedFirstFilter && fragment[0] >> 6 !== 1 && fragment[0] >> 6 !== 2) {
+        droppedFirstFilter = true;
+        return; // simulate proxy dropping first filter PDU
+      }
+      if (origWrite) await origWrite(fragment, withoutResponse);
+    });
+    const t1 = Date.now();
+    const connect2 = link.connect();
+    // 1000ms cached-IV beacon timeout + 2000ms first filter timeout + 300ms retry delay = 3300ms (< 8000ms!).
+    await vi.advanceTimersByTimeAsync(3500);
+    await connect2;
+    expect(Date.now() - t1).toBeLessThan(4000);
+    expect(link.ready).toBe(true);
+    expect(droppedFirstFilter).toBe(true);
+    await link.disconnect();
   });
 });

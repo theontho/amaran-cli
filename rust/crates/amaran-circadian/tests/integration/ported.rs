@@ -796,8 +796,220 @@ async fn gives_up_on_a_weather_service_that_never_answers() {
     let started = Instant::now();
     let w = get_weather_data(&http, &ctx, 37.8, -122.4, Timestamp::now()).await;
     assert!(started.elapsed() < Duration::from_secs(2));
-    assert_eq!(http.calls.load(Ordering::SeqCst), 1);
+    // Open-Meteo primary + hedged wttr.in fallback are both attempted before the deadline expires.
+    assert_eq!(http.calls.load(Ordering::SeqCst), 2);
     assert_eq!((w.cloud_cover, w.precipitation), (0.0, Precipitation::None));
+}
+
+#[tokio::test]
+async fn falls_back_to_wttr_when_open_meteo_hangs() {
+    struct HangingPrimaryHttp {
+        open_meteo_calls: AtomicUsize,
+        wttr_calls: AtomicUsize,
+    }
+
+    impl HttpClient for HangingPrimaryHttp {
+        async fn get(
+            &self,
+            url: &str,
+            _headers: &[(&str, &str)],
+        ) -> Result<HttpResponse, DaylightError> {
+            if url.starts_with("https://api.open-meteo.com/") {
+                self.open_meteo_calls.fetch_add(1, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+                unreachable!();
+            }
+            self.wttr_calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok(HttpResponse {
+                status: 200,
+                status_text: "OK".into(),
+                body: cloudy().to_string(),
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctx = context(dir.path());
+    ctx.timeout = Duration::from_millis(500);
+    let http = HangingPrimaryHttp {
+        open_meteo_calls: AtomicUsize::new(0),
+        wttr_calls: AtomicUsize::new(0),
+    };
+    let started = Instant::now();
+    let w = get_weather_data(&http, &ctx, 37.8, -122.4, Timestamp::now()).await;
+    assert_eq!(http.open_meteo_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(http.wttr_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(w.source, WeatherSource::Api);
+    assert_eq!(w.description.as_deref(), Some("Overcast"));
+    assert!(started.elapsed() < Duration::from_millis(450));
+}
+
+#[tokio::test]
+async fn coalesces_concurrent_cold_weather_fetches() {
+    struct SlowHttp {
+        calls: AtomicUsize,
+    }
+
+    impl HttpClient for SlowHttp {
+        async fn get(
+            &self,
+            _url: &str,
+            _headers: &[(&str, &str)],
+        ) -> Result<HttpResponse, DaylightError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            Ok(HttpResponse {
+                status: 200,
+                status_text: "OK".into(),
+                body: open_meteo_cloudy().to_string(),
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let http = SlowHttp {
+        calls: AtomicUsize::new(0),
+    };
+    let now = Timestamp::now();
+    let results = tokio::join!(
+        get_weather_data(&http, &ctx, 37.8, -122.4, now),
+        get_weather_data(&http, &ctx, 37.8, -122.4, now),
+        get_weather_data(&http, &ctx, 37.8, -122.4, now),
+        get_weather_data(&http, &ctx, 37.8, -122.4, now),
+        get_weather_data(&http, &ctx, 37.8, -122.4, now),
+        get_weather_data(&http, &ctx, 37.8, -122.4, now),
+        get_weather_data(&http, &ctx, 37.8, -122.4, now),
+        get_weather_data(&http, &ctx, 37.8, -122.4, now),
+        get_weather_data(&http, &ctx, 37.8, -122.4, now),
+        get_weather_data(&http, &ctx, 37.8, -122.4, now),
+    );
+    assert_eq!(http.calls.load(Ordering::SeqCst), 1);
+    for w in [
+        results.0, results.1, results.2, results.3, results.4, results.5, results.6, results.7,
+        results.8, results.9,
+    ] {
+        assert!((w.cloud_cover - 0.65).abs() < 1e-9);
+    }
+}
+
+#[tokio::test]
+async fn invalidates_in_memory_weather_cache_when_file_changes_or_is_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let http = StubHttp::new(false);
+    let now = Timestamp::now();
+    let first = get_weather_data(&http, &ctx, 37.8, -122.4, now).await;
+    assert!((first.cloud_cover - 0.65).abs() < 1e-9);
+    assert_eq!(http.calls.load(Ordering::SeqCst), 1);
+
+    // Externally rewrite the cache with different cloud cover and size.
+    let mut updated = open_meteo_cloudy();
+    updated["current"]["cloud_cover"] = json!(15);
+    updated["extra_padding"] = json!("change-file-length-for-immediate-invalidation");
+    std::fs::write(
+        &ctx.paths.cache,
+        json!({ "lat": 37.8, "lon": -122.4, "timestamp": now.as_millisecond(), "data": updated })
+            .to_string(),
+    )
+    .unwrap();
+    let edited = get_weather_data(&http, &ctx, 37.8, -122.4, now).await;
+    assert_eq!(edited.source, WeatherSource::Cache);
+    assert!((edited.cloud_cover - 0.15).abs() < 1e-9);
+    assert_eq!(http.calls.load(Ordering::SeqCst), 1);
+
+    // Delete cache file -> immediately refetches.
+    std::fs::remove_file(&ctx.paths.cache).unwrap();
+    let refetched = get_weather_data(&http, &ctx, 37.8, -122.4, now).await;
+    assert_eq!(refetched.source, WeatherSource::Api);
+    assert!((refetched.cloud_cover - 0.65).abs() < 1e-9);
+    assert_eq!(http.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn backs_off_repeated_offline_weather_fetches() {
+    struct OfflineWeatherHttp {
+        calls: AtomicUsize,
+    }
+
+    impl HttpClient for OfflineWeatherHttp {
+        async fn get(
+            &self,
+            _url: &str,
+            _headers: &[(&str, &str)],
+        ) -> Result<HttpResponse, DaylightError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(DaylightError::Http("offline".into()))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let http = OfflineWeatherHttp {
+        calls: AtomicUsize::new(0),
+    };
+    for _ in 0..5 {
+        let w = get_weather_data(&http, &ctx, 37.8, -122.4, Timestamp::now()).await;
+        assert_eq!((w.cloud_cover, w.precipitation), (0.0, Precipitation::None));
+    }
+    // First tick attempts Open-Meteo + wttr.in (2 calls); next 4 ticks hit negative backoff (0 calls).
+    assert_eq!(http.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn live_deps_resolves_self_location_in_single_hop_and_caches() {
+    struct SingleHopGeoHttp {
+        calls: AtomicUsize,
+    }
+
+    impl HttpClient for SingleHopGeoHttp {
+        async fn get(
+            &self,
+            url: &str,
+            _headers: &[(&str, &str)],
+        ) -> Result<HttpResponse, DaylightError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(url, "https://ipwho.is/");
+            Ok(HttpResponse {
+                status: 200,
+                status_text: "OK".into(),
+                body: json!({
+                    "success": true,
+                    "ip": "203.0.113.77",
+                    "city": "San Francisco",
+                    "region": "California",
+                    "country_code": "US",
+                    "latitude": 37.7749,
+                    "longitude": -122.4194
+                })
+                .to_string(),
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let deps = LiveDeps {
+        http: SingleHopGeoHttp {
+            calls: AtomicUsize::new(0),
+        },
+        weather: context(dir.path()),
+    };
+    let opts = CurrentCctOptions {
+        time: Some(t("2025-06-21T16:00:00Z")),
+        weather: Some(false),
+        ..Default::default()
+    };
+    let settings = DaylightSettings::default();
+    for _ in 0..5 {
+        let res = calculate_current_cct(&opts, &settings, &deps)
+            .await
+            .unwrap();
+        assert!((res.lat - 37.7749).abs() < 1e-6);
+        assert!((res.lon - (-122.4194)).abs() < 1e-6);
+        assert_eq!(res.source, "geoip (203.0.113.77)");
+    }
+    assert_eq!(deps.http.calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

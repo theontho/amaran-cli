@@ -8,6 +8,7 @@ use super::{
 };
 use crate::ble_http::number_in_range;
 use crate::cli::{DeviceValue, EffectCommand, StdOpts};
+use crate::controller::Controller;
 use crate::devices::light_devices;
 use crate::js;
 use crate::style::green;
@@ -117,13 +118,23 @@ pub async fn run(command: EffectCommand) -> Result<()> {
                         .await)
                     .map(drop),
                     Target::All => {
-                        for light in light_devices(controller.devices()) {
-                            ok(controller
-                                .ble()?
-                                .set_effect_animation_speed(&nid(&light), speed)
-                                .await)?;
+                        let ble = controller.ble()?;
+                        if ble.has_feature("batch") {
+                            ok(ble
+                                .batch(
+                                    json!("all"),
+                                    "effect-animation-speed",
+                                    json!({ "value": js::num(speed) }),
+                                    false,
+                                )
+                                .await)
+                            .map(drop)
+                        } else {
+                            for light in light_devices(controller.devices()) {
+                                ok(ble.set_effect_animation_speed(&nid(&light), speed).await)?;
+                            }
+                            Ok(())
                         }
-                        Ok(())
                     }
                 }
             }
@@ -210,6 +221,24 @@ async fn run_control(kind: Control, number: f64, device: &str, std: &StdOpts) ->
                     return ok(controller
                         .ble()?
                         .batch(json!("all"), "effect-stop", json!({}), false)
+                        .await)
+                    .map(drop);
+                }
+                if let Controller::Ble(ble) = &controller
+                    && ble.has_feature("batch")
+                {
+                    let (action, value) = match kind {
+                        Control::Speed => ("effect-speed", number),
+                        Control::Intensity => ("effect-intensity", number / 10.0),
+                        Control::Stop => unreachable!(),
+                    };
+                    return ok(ble
+                        .batch(
+                            json!("all"),
+                            action,
+                            json!({ "value": js::num(value) }),
+                            false,
+                        )
                         .await)
                     .map(drop);
                 }

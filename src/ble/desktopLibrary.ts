@@ -595,9 +595,11 @@ function planDesktopImportWith(config: MeshConfig, prefix: string, read: Desktop
   const detailsByShot = parseShotDetailsIndexFast(
     read('SELECT quick_shot_id, node_name, light_mode, parameters, update_time FROM quickshot_detail')
   );
-  const presets = parsePresetsFast(read('SELECT id, category, type, name, data, update_time FROM presets')).sort(
-    (a, b) => (a.update_time ?? 0) - (b.update_time ?? 0) || a.id.localeCompare(b.id)
-  );
+  const presets = parsePresetsFast(
+    read(
+      "SELECT id, category, type, name, CASE WHEN category = 2 THEN data ELSE '' END AS data, update_time FROM presets"
+    )
+  ).sort((a, b) => (a.update_time ?? 0) - (b.update_time ?? 0) || a.id.localeCompare(b.id));
   const errors: string[] = [];
   const warnings = [
     'Desktop scenes are workspaces, not lighting snapshots; they are imported as local groups. Native subscriptions and fan profiles are not changed.',

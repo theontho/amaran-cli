@@ -1,7 +1,35 @@
 import chalk from 'chalk';
 import type { Command } from 'commander';
 import type { CommandDeps, CommandOptions, Device } from '../../deviceControl/types.js';
-import { addStandardOptions, commandCallbackPromise, getLightDevices, runDeviceAction } from '../cmdUtils.js';
+import {
+  addStandardOptions,
+  commandCallbackPromise,
+  commandCallbackResult,
+  fetchAllLightStates,
+  getLightDevices,
+  runDeviceAction,
+} from '../cmdUtils.js';
+
+function formatPowerLine(displayName: string, data: unknown): string {
+  // Handle potential nesting: { data: { data: false } } or { data: { sleep: false } }
+  let state = data;
+  if (state && typeof state === 'object' && 'data' in state) {
+    const innerData = (state as { data: unknown }).data;
+    if (typeof innerData === 'boolean') {
+      state = { sleep: innerData };
+    } else {
+      state = innerData;
+    }
+  }
+
+  // biome-ignore lint/suspicious/noExplicitAny: Data from server is dynamic
+  const s = state as any;
+  // sleep = true means OFF, sleep = false means ON
+  const sleepVal = typeof state === 'boolean' ? state : s?.sleep;
+  const status = sleepVal === undefined ? 'Unknown' : sleepVal ? 'OFF' : 'ON';
+
+  return `✓ ${displayName}: ${status}`;
+}
 
 export function registerPower(program: Command, deps: CommandDeps) {
   const { asyncCommand } = deps;
@@ -48,25 +76,7 @@ async function getPowerStatus(
             resolve();
             return;
           }
-
-          // Handle potential nesting: { data: { data: false } } or { data: { sleep: false } }
-          let state = data;
-          if (state && typeof state === 'object' && 'data' in state) {
-            const innerData = (state as { data: unknown }).data;
-            if (typeof innerData === 'boolean') {
-              state = { sleep: innerData };
-            } else {
-              state = innerData;
-            }
-          }
-
-          // biome-ignore lint/suspicious/noExplicitAny: Data from server is dynamic
-          const s = state as any;
-          // sleep = true means OFF, sleep = false means ON
-          const sleepVal = typeof state === 'boolean' ? state : s?.sleep;
-          const status = sleepVal === undefined ? 'Unknown' : sleepVal ? 'OFF' : 'ON';
-
-          console.log(chalk.green(`✓ ${displayName}: ${status}`));
+          console.log(chalk.green(formatPowerLine(displayName, data)));
           resolve();
         });
       });
@@ -86,33 +96,24 @@ async function getPowerStatus(
         return;
       }
 
-      for (const device of lightDevices) {
-        if (device.node_id) {
-          await new Promise<void>((resolve) => {
-            controller.getLightSleepStatus(device.node_id as string, (success, message, data) => {
-              const displayName = device.device_name || device.name || device.id || device.node_id || 'Unknown';
-              if (success) {
-                let state = data;
-                if (state && typeof state === 'object' && 'data' in state) {
-                  const innerData = (state as { data: unknown }).data;
-                  if (typeof innerData === 'boolean') {
-                    state = { sleep: innerData };
-                  } else {
-                    state = innerData;
-                  }
-                }
-                // biome-ignore lint/suspicious/noExplicitAny: Data from server is dynamic
-                const s = state as any;
-                const sleepVal = typeof state === 'boolean' ? state : s?.sleep;
-                const status = sleepVal === undefined ? 'Unknown' : sleepVal ? 'OFF' : 'ON';
+      const fetched = await fetchAllLightStates(
+        controller,
+        lightDevices,
+        (bulk) => bulk,
+        (device) => commandCallbackResult((cb) => controller.getLightSleepStatus(device.node_id, cb))
+      );
 
-                console.log(chalk.green(`✓ ${displayName}: ${status}`));
-              } else {
-                console.error(chalk.red(`✗ ${displayName}: Failed to get status: ${message}`));
-              }
-              resolve();
-            });
-          });
+      for (const entry of fetched) {
+        const displayName =
+          entry.device.device_name || entry.device.name || entry.device.id || entry.device.node_id || 'Unknown';
+        if (entry.kind === 'disconnected') {
+          console.log(chalk.yellow(`⚠ ${displayName}: Disconnected (away)`));
+        } else if (entry.kind === 'unreachable') {
+          console.log(chalk.yellow(`⚠ ${displayName}: Unreachable (silent/cooling)`));
+        } else if (entry.kind === 'error') {
+          console.error(chalk.red(`✗ ${displayName}: Failed to get status: ${entry.error.message}`));
+        } else {
+          console.log(chalk.green(formatPowerLine(displayName, entry.data)));
         }
       }
     }

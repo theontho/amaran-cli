@@ -8,15 +8,20 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use amaran_circadian::constants::{DEFAULT_CURVE, SPECIAL_TIMES, cct_defaults};
 use amaran_circadian::js;
 use amaran_circadian::{
-    CloudCoverInput, CurrentCctDeps, CurrentCctOptions, MakeScheduleOptions, WeatherMode,
-    calculate_current_cct, format_location, make_schedule,
+    CctOptions, CloudCoverInput, CurrentCctDeps, CurrentCctOptions, CurveType, DaylightSettings,
+    MakeScheduleOptions, MaxLux, SolarDayCache, WeatherMode, WeatherOptions,
+    calculate_cct_with_solar, calculate_current_cct, effective_max_lux, format_location,
+    make_schedule, resolve_bounds,
 };
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
+use serde::{Serialize, Serializer};
 use serde_json::{Map, Value, json};
 
 use crate::circadian::settings_from_config;
@@ -27,6 +32,447 @@ use crate::js::num;
 use crate::service::{LAUNCHD_LABEL, Platform, SYSTEMD_SERVICE, SYSTEMD_TIMER};
 
 const LOG_TAIL_BYTES: u64 = 256 * 1024;
+const DAILY_SCHEDULE_CACHE_MAX: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    ino: u64,
+}
+
+#[derive(Debug, Clone)]
+struct CachedFileText {
+    path: PathBuf,
+    stamp: FileStamp,
+    content: String,
+}
+
+#[derive(Debug, Clone)]
+struct CachedLogLatest {
+    path: PathBuf,
+    primary: FileStamp,
+    previous: Option<FileStamp>,
+    latest: Option<Latest>,
+}
+
+fn file_stamp(path: &Path) -> Option<(FileStamp, bool)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok();
+    let racy = match modified {
+        Some(mtime) => {
+            let subsec = mtime
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0);
+            let window_ms: u128 = if subsec == 0 { 1100 } else { 25 };
+            let now = SystemTime::now();
+            let diff_ms = now
+                .duration_since(mtime)
+                .or_else(|e| Ok::<_, ()>(e.duration()))
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            diff_ms < window_ms
+        }
+        None => true,
+    };
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let ino = 0u64;
+    Some((
+        FileStamp {
+            modified,
+            len: meta.len(),
+            ino,
+        },
+        racy,
+    ))
+}
+
+fn file_text_cache() -> &'static Mutex<Vec<CachedFileText>> {
+    static CACHE: OnceLock<Mutex<Vec<CachedFileText>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn log_latest_cache() -> &'static Mutex<Vec<CachedLogLatest>> {
+    static CACHE: OnceLock<Mutex<Vec<CachedLogLatest>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn daily_schedule_cache() -> &'static Mutex<Vec<(String, Value)>> {
+    static CACHE: OnceLock<Mutex<Vec<(String, Value)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Clears cached service unit files and parsed log tails (called when circadian settings change).
+pub fn invalidate_service_file_cache() {
+    file_text_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    log_latest_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+}
+
+fn read_cached_text_file(path: &Path) -> Option<String> {
+    let (stamp, racy) = file_stamp(path)?;
+    if !racy {
+        let cache = file_text_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = cache.iter().find(|e| e.path == path && e.stamp == stamp) {
+            return Some(entry.content.clone());
+        }
+    }
+    let content = std::fs::read_to_string(path).ok()?;
+    let mut cache = file_text_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(entry) = cache.iter_mut().find(|e| e.path == path) {
+        entry.stamp = stamp;
+        entry.content.clone_from(&content);
+    } else {
+        if cache.len() >= 32 {
+            cache.remove(0);
+        }
+        cache.push(CachedFileText {
+            path: path.to_path_buf(),
+            stamp,
+            content: content.clone(),
+        });
+    }
+    Some(content)
+}
+
+fn read_cached_latest_target(log_path: &Path) -> Option<Latest> {
+    let (primary, primary_racy) = file_stamp(log_path)?;
+    let mut previous_path = log_path.as_os_str().to_owned();
+    previous_path.push(".1");
+    let previous_info = file_stamp(Path::new(&previous_path));
+    let previous_stamp = previous_info.map(|(s, _)| s);
+    let previous_racy = previous_info.is_some_and(|(_, r)| r);
+    if !primary_racy && !previous_racy {
+        let cache = log_latest_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = cache
+            .iter()
+            .find(|e| e.path == log_path && e.primary == primary && e.previous == previous_stamp)
+        {
+            return entry.latest.clone();
+        }
+    }
+    let latest = parse_latest_target(&read_tail(log_path));
+    let mut cache = log_latest_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(entry) = cache.iter_mut().find(|e| e.path == log_path) {
+        entry.primary = primary;
+        entry.previous = previous_stamp;
+        entry.latest.clone_from(&latest);
+    } else {
+        if cache.len() >= 16 {
+            cache.remove(0);
+        }
+        cache.push(CachedLogLatest {
+            path: log_path.to_path_buf(),
+            primary,
+            previous: previous_stamp,
+            latest: latest.clone(),
+        });
+    }
+    latest
+}
+
+#[derive(Debug, Clone, Copy)]
+struct JsNum(f64);
+
+impl Serialize for JsNum {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let v = self.0;
+        if v.is_finite() && v.fract() == 0.0 && v.abs() < 9_007_199_254_740_992.0 {
+            serializer.serialize_i64(v as i64)
+        } else if v.is_finite() {
+            serializer.serialize_f64(v)
+        } else {
+            serializer.serialize_none()
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DailySchedulePoint {
+    time: String,
+    cct: JsNum,
+    intensity: JsNum,
+    applied_intensity: JsNum,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    light_output: Option<JsNum>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sunlight_lux: Option<JsNum>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system_capacity_lux: Option<JsNum>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DailySchedulePayload<'a> {
+    date: String,
+    time_zone: &'a str,
+    interval_minutes: i64,
+    intensity_limit: JsNum,
+    points: Vec<DailySchedulePoint>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TableLocation<'a> {
+    label: String,
+    source: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TableWeather<'a> {
+    active: bool,
+    mode: &'a str,
+    cloud_cover: Option<f64>,
+    precipitation: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TableSunTime {
+    key: &'static str,
+    code: &'static str,
+    label: String,
+    category: &'static str,
+    time: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TableCurve {
+    id: &'static str,
+    short_name: &'static str,
+    label: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TableCurveValue {
+    cct: i64,
+    intensity: JsNum,
+    applied_intensity: JsNum,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    light_output: Option<JsNum>,
+}
+
+struct OrderedCurveValues(Vec<(&'static str, TableCurveValue)>);
+
+impl Serialize for OrderedCurveValues {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (k, v) in &self.0 {
+            map.serialize_entry(k, v)?;
+        }
+        map.end()
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TableRow {
+    time: String,
+    is_special: bool,
+    values: OrderedCurveValues,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    event_key: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    event_code: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    event_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    event_category: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScheduleTablePayload<'a> {
+    date: String,
+    time_zone: &'a str,
+    location: TableLocation<'a>,
+    interval_minutes: JsNum,
+    active_curve: &'a str,
+    intensity_min: JsNum,
+    intensity_limit: JsNum,
+    weather: TableWeather<'a>,
+    sun_times: Vec<TableSunTime>,
+    curves: Vec<TableCurve>,
+    rows: Vec<TableRow>,
+}
+
+fn max_lux_cache_key(max_lux: Option<&MaxLux>) -> String {
+    match max_lux {
+        None => "none".into(),
+        Some(MaxLux::Single(v)) => format!("s:{:x}", v.to_bits()),
+        Some(MaxLux::Map(pairs)) => {
+            let mut out = String::from("m:");
+            for (c, l) in pairs {
+                use std::fmt::Write as _;
+                let _ = write!(out, "{:x}={:x},", c.to_bits(), l.to_bits());
+            }
+            out
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn get_or_build_daily_schedule(
+    start: &jiff::Zoned,
+    end: &jiff::Zoned,
+    tz_name: &str,
+    lat: f64,
+    lon: f64,
+    curve_type: CurveType,
+    weather_options: Option<WeatherOptions>,
+    settings: &DaylightSettings,
+    intensity_limit: f64,
+) -> Result<Value, String> {
+    let date_str = start.strftime("%Y-%m-%d").to_string();
+    let applied_bounds = resolve_bounds(settings);
+    let mut uncapped_settings = settings.clone();
+    uncapped_settings.intensity_max = Some(100.0);
+    let natural_bounds = resolve_bounds(&uncapped_settings);
+
+    let key = format!(
+        "{date_str}|{tz_name}|{}|{}|{:x}|{:x}|{}|{:?}|{:?}|{:x}|{:x}|{:x}|{:x}|{:x}|{:x}|{:x}|{}",
+        start.timestamp().as_millisecond(),
+        end.timestamp().as_millisecond(),
+        lat.to_bits(),
+        lon.to_bits(),
+        curve_type.as_str(),
+        weather_options
+            .and_then(|w| w.cloud_cover)
+            .map(f64::to_bits),
+        weather_options.and_then(|w| w.precipitation),
+        applied_bounds.min_k.to_bits(),
+        applied_bounds.max_k.to_bits(),
+        applied_bounds.min_pct.to_bits(),
+        applied_bounds.max_pct.to_bits(),
+        natural_bounds.min_pct.to_bits(),
+        natural_bounds.max_pct.to_bits(),
+        intensity_limit.to_bits(),
+        max_lux_cache_key(settings.max_lux.as_ref()),
+    );
+
+    {
+        let cache = daily_schedule_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, val)) = cache.iter().find(|(k, _)| *k == key) {
+            return Ok(val.clone());
+        }
+    }
+
+    let interval_minutes: i64 = 15;
+    let natural_opts = CctOptions {
+        cct_min_k: Some(natural_bounds.min_k),
+        cct_max_k: Some(natural_bounds.max_k),
+        intensity_min_pct: Some(natural_bounds.min_pct),
+        intensity_max_pct: Some(natural_bounds.max_pct),
+        weather: weather_options,
+        max_lux: settings.max_lux.clone(),
+        simulation_max_lux: None,
+    };
+    let applied_opts = CctOptions {
+        cct_min_k: Some(applied_bounds.min_k),
+        cct_max_k: Some(applied_bounds.max_k),
+        intensity_min_pct: Some(applied_bounds.min_pct),
+        intensity_max_pct: Some(applied_bounds.max_pct),
+        weather: weather_options,
+        max_lux: settings.max_lux.clone(),
+        simulation_max_lux: None,
+    };
+    let has_positive_capacity = settings.max_lux.as_ref().is_some_and(|m| match m {
+        MaxLux::Single(n) => *n > 0.0,
+        MaxLux::Map(pts) => pts.iter().any(|(_, v)| *v > 0.0),
+    });
+    let can_clamp_applied =
+        has_positive_capacity && applied_bounds.min_pct == natural_bounds.min_pct;
+
+    let mut solar_cache = SolarDayCache::new(lat, lon);
+    let mut points = Vec::with_capacity(97);
+    let mut time = start.timestamp();
+    let end_ts = end.timestamp();
+    while time <= end_ts {
+        let solar_ctx = solar_cache.point_context(time);
+        let natural =
+            calculate_cct_with_solar(lat, lon, time, &natural_opts, curve_type, &solar_ctx);
+        let natural_raw_pct = natural.intensity / 10.0;
+        let natural_clamped = js::min(
+            natural_bounds.max_pct,
+            js::max(natural_bounds.min_pct, natural_raw_pct),
+        );
+        let natural_percent = js::round(natural_clamped * 10.0) / 10.0;
+
+        let applied_percent = if can_clamp_applied {
+            let clamped = js::min(
+                applied_bounds.max_pct,
+                js::max(applied_bounds.min_pct, natural_raw_pct),
+            );
+            js::round(clamped * 10.0) / 10.0
+        } else {
+            let applied =
+                calculate_cct_with_solar(lat, lon, time, &applied_opts, curve_type, &solar_ctx);
+            let clamped = js::min(
+                applied_bounds.max_pct,
+                js::max(applied_bounds.min_pct, applied.intensity / 10.0),
+            );
+            js::round(clamped * 10.0) / 10.0
+        };
+
+        let capacity = match (&settings.max_lux, natural.light_output) {
+            (Some(system), Some(_)) => Some(JsNum(effective_max_lux(system, natural.cct))),
+            _ => None,
+        };
+        let lux = natural.light_output.map(JsNum);
+        points.push(DailySchedulePoint {
+            time: iso(time),
+            cct: JsNum(natural.cct),
+            intensity: JsNum(natural_percent),
+            applied_intensity: JsNum(applied_percent),
+            light_output: lux,
+            sunlight_lux: lux,
+            system_capacity_lux: capacity,
+        });
+        time = time
+            .checked_add(jiff::SignedDuration::from_mins(interval_minutes))
+            .map_err(|e| e.to_string())?;
+    }
+
+    let payload = DailySchedulePayload {
+        date: date_str,
+        time_zone: tz_name,
+        interval_minutes,
+        intensity_limit: JsNum(intensity_limit),
+        points,
+    };
+    let value = serde_json::to_value(payload).map_err(|e| e.to_string())?;
+    let mut cache = daily_schedule_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.len() >= DAILY_SCHEDULE_CACHE_MAX {
+        cache.remove(0);
+    }
+    cache.push((key, value.clone()));
+    Ok(value)
+}
 
 /// Inputs of [`get_circadian_dashboard_status`] (`CircadianDashboardDeps`).
 pub struct StatusDeps<'a> {
@@ -49,9 +495,10 @@ struct ServiceState {
     loaded: bool,
     interval_seconds: f64,
     args: Vec<String>,
-    log: String,
+    latest: Option<Latest>,
 }
 
+#[derive(Debug, Clone)]
 struct Latest {
     time: String,
     cct: f64,
@@ -81,22 +528,19 @@ pub async fn get_circadian_dashboard_status<D: CurrentCctDeps>(
             loaded: daemon.enabled,
             interval_seconds: daemon.interval_seconds,
             args: Vec::new(),
-            log: String::new(),
+            latest: match (&daemon.last_run_at, &daemon.last_target) {
+                (Some(time), Some(target)) => Some(Latest {
+                    time: time.clone(),
+                    cct: target.cct,
+                    intensity: target.intensity,
+                }),
+                _ => None,
+            },
         },
         None if deps.platform == Platform::Systemd => read_systemd_state(deps),
         None => read_launchd_state(deps),
     };
-    let latest = match &daemon {
-        Some(daemon) => match (&daemon.last_run_at, &daemon.last_target) {
-            (Some(time), Some(target)) => Some(Latest {
-                time: time.clone(),
-                cct: target.cct,
-                intensity: target.intensity,
-            }),
-            _ => None,
-        },
-        None => parse_latest_target(&service.log),
-    };
+    let latest = service.latest.as_ref();
     let recent = latest.as_ref().is_some_and(|latest| {
         latest.time.parse::<Timestamp>().is_ok_and(|time| {
             let age = now.as_millisecond() - time.as_millisecond();
@@ -299,7 +743,6 @@ async fn calculations<D: CurrentCctDeps>(
         current_json.insert("weatherEffect".into(), Value::Object(effect));
     }
 
-    let interval_minutes = 15;
     let start = now
         .to_zoned(deps.tz.clone())
         .start_of_day()
@@ -308,53 +751,17 @@ async fn calculations<D: CurrentCctDeps>(
         .checked_add(1.day())
         .and_then(|z| z.start_of_day())
         .map_err(|e| e.to_string())?;
-    let mut uncapped = settings.clone();
-    uncapped.intensity_max = Some(100.0);
-    let mut points = Vec::new();
-    let mut time = start.timestamp();
-    while time <= end.timestamp() {
-        let options = CurrentCctOptions {
-            lat: Some(current.lat),
-            lon: Some(current.lon),
-            time: Some(time),
-            curve: curve.clone(),
-            weather: Some(false),
-            cloud_cover: weather_options
-                .and_then(|w| w.cloud_cover)
-                .map(CloudCoverInput::Number),
-            precipitation: weather_options.and_then(|w| w.precipitation),
-            ..CurrentCctOptions::default()
-        };
-        let natural = calculate_current_cct(&options, &uncapped, calc)
-            .await
-            .map_err(|e| e.to_string())?;
-        let applied = calculate_current_cct(&options, &settings, calc)
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut point = Map::new();
-        point.insert("time".into(), json!(iso(time)));
-        point.insert("cct".into(), num(natural.result.cct));
-        point.insert("intensity".into(), num(natural.percent));
-        point.insert("appliedIntensity".into(), num(applied.percent));
-        if let Some(output) = natural.result.light_output {
-            point.insert("lightOutput".into(), num(output));
-            point.insert("sunlightLux".into(), num(output));
-        }
-        if let Some(capacity) = natural.effective_max_lux {
-            point.insert("systemCapacityLux".into(), num(capacity));
-        }
-        points.push(Value::Object(point));
-        time = time
-            .checked_add(jiff::SignedDuration::from_mins(interval_minutes))
-            .map_err(|e| e.to_string())?;
-    }
-    let schedule = json!({
-        "date": start.strftime("%Y-%m-%d").to_string(),
-        "timeZone": deps.tz.iana_name().unwrap_or("UTC"),
-        "intervalMinutes": interval_minutes,
-        "intensityLimit": num(config.intensity_max.unwrap_or(100.0)),
-        "points": points,
-    });
+    let schedule = get_or_build_daily_schedule(
+        &start,
+        &end,
+        deps.tz.iana_name().unwrap_or("UTC"),
+        current.lat,
+        current.lon,
+        current.curve_type,
+        weather_options,
+        &settings,
+        config.intensity_max.unwrap_or(100.0),
+    )?;
     Ok((Value::Object(current_json), schedule))
 }
 
@@ -369,22 +776,15 @@ fn read_launchd_state(deps: &StatusDeps<'_>) -> ServiceState {
         .join("Library")
         .join("Logs")
         .join("amaran-circadian-service.log");
-    let installed = plist_path.exists();
-    let plist = if installed {
-        std::fs::read_to_string(&plist_path).unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let plist = read_cached_text_file(&plist_path);
+    let installed = plist.is_some();
+    let plist_str = plist.as_deref().unwrap_or("");
     ServiceState {
         installed,
         loaded: installed && (deps.is_service_loaded)(),
-        interval_seconds: plist_integer(&plist, "StartInterval").unwrap_or(60.0),
-        args: plist_program_arguments(&plist),
-        log: if log_path.exists() {
-            read_tail(&log_path)
-        } else {
-            String::new()
-        },
+        interval_seconds: plist_integer(plist_str, "StartInterval").unwrap_or(60.0),
+        args: plist_program_arguments(plist_str),
+        latest: read_cached_latest_target(&log_path),
     }
 }
 
@@ -397,29 +797,24 @@ fn read_systemd_state(deps: &StatusDeps<'_>) -> ServiceState {
         .join(".config")
         .join("amaran-cli")
         .join("circadian.log");
-    let installed = service_path.exists() && timer_path.exists();
-    let read = |path: &Path| {
-        if installed {
-            std::fs::read_to_string(path).unwrap_or_default()
-        } else {
-            String::new()
-        }
-    };
-    let service = read(&service_path);
-    let timer = read(&timer_path);
-    let log = if !installed {
-        String::new()
+    let service = read_cached_text_file(&service_path);
+    let timer = read_cached_text_file(&timer_path);
+    let installed = service.is_some() && timer.is_some();
+    let latest = if !installed {
+        None
     } else if log_path.exists() {
-        read_tail(&log_path)
+        read_cached_latest_target(&log_path)
     } else {
-        (deps.read_systemd_log)().unwrap_or_default()
+        (deps.read_systemd_log)()
+            .ok()
+            .and_then(|log| parse_latest_target(&log))
     };
     ServiceState {
         installed,
         loaded: installed && (deps.is_systemd_timer_active)(),
-        interval_seconds: systemd_interval(&timer).unwrap_or(60.0),
-        args: systemd_arguments(&service),
-        log,
+        interval_seconds: systemd_interval(timer.as_deref().unwrap_or("")).unwrap_or(60.0),
+        args: systemd_arguments(service.as_deref().unwrap_or("")),
+        latest,
     }
 }
 
@@ -713,7 +1108,7 @@ pub async fn get_circadian_schedule_table<D: CurrentCctDeps>(
         .intensity_max
         .unwrap_or(cct_defaults::INTENSITY_MAX_PCT);
 
-    let mut sun_times: Vec<(i64, Value)> = SPECIAL_TIMES
+    let mut sun_times: Vec<(i64, TableSunTime)> = SPECIAL_TIMES
         .iter()
         .map(|(k, _)| *k)
         .chain(std::iter::once("nadir"))
@@ -722,94 +1117,95 @@ pub async fn get_circadian_schedule_table<D: CurrentCctDeps>(
             let (code, category) = event_code_and_category(key);
             Some((
                 ts.as_millisecond(),
-                json!({
-                    "key": key,
-                    "code": code,
-                    "label": title_case_event(key),
-                    "category": category,
-                    "time": iso(ts),
-                }),
+                TableSunTime {
+                    key,
+                    code,
+                    label: title_case_event(key),
+                    category,
+                    time: iso(ts),
+                },
             ))
         })
         .collect();
     sun_times.sort_by_key(|(ms, _)| *ms);
-    let sun_times_json: Vec<Value> = sun_times.into_iter().map(|(_, v)| v).collect();
+    let sun_times: Vec<TableSunTime> = sun_times.into_iter().map(|(_, v)| v).collect();
 
-    let curves_json: Vec<Value> = schedule
+    let curves: Vec<TableCurve> = schedule
         .curves
         .iter()
-        .map(|c| {
-            json!({
-                "id": c.as_str(),
-                "shortName": c.short_name(),
-                "label": c.full_name(),
-            })
+        .map(|c| TableCurve {
+            id: c.as_str(),
+            short_name: c.short_name(),
+            label: c.full_name(),
         })
         .collect();
 
-    let rows_json: Vec<Value> = schedule
+    let rows: Vec<TableRow> = schedule
         .points
         .iter()
         .map(|point| {
-            let mut values = Map::new();
+            let mut values = Vec::with_capacity(schedule.curves.len());
             for curve in &schedule.curves {
                 if let Some(val) = point.values.get(curve) {
                     let natural_pct = (val.intensity / 10.0 * 10.0).round() / 10.0;
                     let applied_pct =
                         (natural_pct.clamp(intensity_min, intensity_limit) * 10.0).round() / 10.0;
-                    let mut entry = json!({
-                        "cct": val.cct.round() as i64,
-                        "intensity": num(natural_pct),
-                        "appliedIntensity": num(applied_pct),
-                    });
-                    if let Some(lux) = val.light_output {
-                        entry["lightOutput"] = num(lux.round());
-                    }
-                    values.insert(curve.as_str().to_owned(), entry);
+                    values.push((
+                        curve.as_str(),
+                        TableCurveValue {
+                            cct: val.cct.round() as i64,
+                            intensity: JsNum(natural_pct),
+                            applied_intensity: JsNum(applied_pct),
+                            light_output: val.light_output.map(|lux| JsNum(lux.round())),
+                        },
+                    ));
                 }
             }
             let event_key = point.event_name;
-            let (event_code, event_category) =
-                event_key.map(event_code_and_category).unwrap_or(("", ""));
-            let mut row = json!({
-                "time": iso(point.time),
-                "isSpecial": point.is_special,
-                "values": Value::Object(values),
-            });
-            if let Some(k) = event_key {
-                row["eventKey"] = json!(k);
-                row["eventCode"] = json!(event_code);
-                row["eventLabel"] = json!(title_case_event(k));
-                row["eventCategory"] = json!(event_category);
+            let (event_code, event_label, event_category) = match event_key {
+                Some(k) => {
+                    let (code, category) = event_code_and_category(k);
+                    (Some(code), Some(title_case_event(k)), Some(category))
+                }
+                None => (None, None, None),
+            };
+            TableRow {
+                time: iso(point.time),
+                is_special: point.is_special,
+                values: OrderedCurveValues(values),
+                event_key,
+                event_code,
+                event_label,
+                event_category,
             }
-            row
         })
         .collect();
 
     let date_label =
         date_param.unwrap_or_else(|| schedule.date.to_zoned(deps.tz.clone()).date().to_string());
 
-    Ok(json!({
-        "date": date_label,
-        "timeZone": deps.tz.iana_name().unwrap_or("UTC"),
-        "location": {
-            "label": format_location(schedule.lat, schedule.lon, &schedule.source, false),
-            "source": schedule.source,
+    let payload = ScheduleTablePayload {
+        date: date_label,
+        time_zone: deps.tz.iana_name().unwrap_or("UTC"),
+        location: TableLocation {
+            label: format_location(schedule.lat, schedule.lon, &schedule.source, false),
+            source: &schedule.source,
         },
-        "intervalMinutes": num(interval_minutes),
-        "activeCurve": active_curve,
-        "intensityMin": num(intensity_min),
-        "intensityLimit": num(intensity_limit),
-        "weather": {
-            "active": weather_mode != "clear",
-            "mode": weather_mode,
-            "cloudCover": effective_cloud,
-            "precipitation": effective_precip,
+        interval_minutes: JsNum(interval_minutes),
+        active_curve: &active_curve,
+        intensity_min: JsNum(intensity_min),
+        intensity_limit: JsNum(intensity_limit),
+        weather: TableWeather {
+            active: weather_mode != "clear",
+            mode: weather_mode,
+            cloud_cover: effective_cloud,
+            precipitation: effective_precip,
         },
-        "sunTimes": sun_times_json,
-        "curves": curves_json,
-        "rows": rows_json,
-    }))
+        sun_times,
+        curves,
+        rows,
+    };
+    serde_json::to_value(payload).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

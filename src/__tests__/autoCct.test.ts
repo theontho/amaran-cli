@@ -250,4 +250,161 @@ describe('auto-cct command', () => {
     expect(setAutomaticCCT).toHaveBeenCalledTimes(4);
     expect(elapsedMs).toBeLessThan(200);
   });
+
+  test('uses batched POST /auto-cct when supported, skips disconnected BLE lights, and falls back cleanly on older daemons', async () => {
+    const applyAutomaticCctBatch = vi.fn(async (targets: Array<{ key: string }>) =>
+      Object.fromEntries(
+        targets.map((t) => [
+          t.key,
+          t.key === 'l2'
+            ? { ok: true, message: 'Skipped: light-off', data: { skipped: true, reason: 'light-off' } }
+            : { ok: true, message: 'OK', data: { skipped: false, strategy: 'cct' } },
+        ])
+      )
+    );
+    const setAutomaticCCT = vi.fn();
+    const controllerStub = {
+      getDevices: vi.fn(() => [
+        { node_id: 'l1', device_name: 'Light 1', backend: 'ble' },
+        { node_id: 'l2', device_name: 'Light 2', backend: 'ble' },
+        { node_id: 'l3', device_name: 'Away Light', backend: 'ble', disconnected: true },
+      ]),
+      applyAutomaticCctBatch,
+      setAutomaticCCT,
+      disconnect: vi.fn(async () => undefined),
+    };
+    const program = new Command();
+    program.exitOverride();
+    registerCommands(program, {
+      createController: async () => controllerStub as unknown as LightController,
+      findDevice: () => null,
+      asyncCommand:
+        <T extends unknown[]>(fn: (...args: T) => Promise<void>) =>
+        (...args: T) =>
+          fn(...args),
+      loadConfig: (): Config => ({}),
+    });
+
+    await program.parseAsync(['node', 'test', 'auto-cct']);
+
+    expect(applyAutomaticCctBatch).toHaveBeenCalledTimes(1);
+    expect(applyAutomaticCctBatch).toHaveBeenCalledWith([
+      { key: 'l1', cct: 5600, intensity: 500 },
+      { key: 'l2', cct: 5600, intensity: 500 },
+    ]);
+    expect(setAutomaticCCT).not.toHaveBeenCalled();
+
+    // Older daemon fallback: applyAutomaticCctBatch returns null -> falls back to setAutomaticCCT per light.
+    const fallbackSet = vi.fn(
+      (_: string, _cct: number, _intensity: number, cb?: (success: boolean, message: string) => void) => {
+        cb?.(true, 'OK');
+      }
+    );
+    const legacyStub = {
+      getDevices: vi.fn(() => [
+        { node_id: 'l1', device_name: 'Light 1', backend: 'ble' },
+        { node_id: 'l2', device_name: 'Light 2', backend: 'ble' },
+      ]),
+      applyAutomaticCctBatch: vi.fn(async () => null),
+      setAutomaticCCT: fallbackSet,
+      disconnect: vi.fn(async () => undefined),
+    };
+    const legacyProgram = new Command();
+    legacyProgram.exitOverride();
+    registerCommands(legacyProgram, {
+      createController: async () => legacyStub as unknown as LightController,
+      findDevice: () => null,
+      asyncCommand:
+        <T extends unknown[]>(fn: (...args: T) => Promise<void>) =>
+        (...args: T) =>
+          fn(...args),
+      loadConfig: (): Config => ({}),
+    });
+    await legacyProgram.parseAsync(['node', 'test', 'auto-cct']);
+    expect(fallbackSet).toHaveBeenCalledTimes(2);
+  });
+
+  test('cancels timed-out Desktop WS get_sleep callback so disconnect does not hang for 5s and handles missing node_id errors', async () => {
+    const { WebSocketServer } = await import('ws');
+    const { default: RealLightController } = await import('../deviceControl/lightControl.js');
+    const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((resolve) => wss.once('listening', resolve));
+    const address = wss.address();
+    if (!address || typeof address === 'string') throw new Error('Missing WS address');
+    wss.on('connection', (ws) => {
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString()) as { type: string; node_id?: string };
+        if (msg.type === 'get_device_list') {
+          ws.send(
+            JSON.stringify({
+              code: 0,
+              action: 'get_device_list',
+              message: 'OK',
+              data: {
+                data: [
+                  { node_id: '400J5-F2C008', device_name: 'Alive Light' },
+                  { node_id: '400J5-ERR001', device_name: 'Error Light' },
+                  { node_id: '400J5-DEAD01', device_name: 'Silent Light' },
+                ],
+              },
+            })
+          );
+        } else if (msg.type === 'get_sleep' && msg.node_id === '400J5-F2C008') {
+          ws.send(
+            JSON.stringify({
+              code: 0,
+              action: 'get_sleep',
+              node_id: '400J5-F2C008',
+              message: 'OK',
+              data: { sleep: false },
+            })
+          );
+        } else if (msg.type === 'get_sleep' && msg.node_id === '400J5-ERR001') {
+          // Error reply intentionally missing node_id!
+          ws.send(JSON.stringify({ code: -1, action: 'get_sleep', message: 'Device offline' }));
+        } else if (msg.type === 'set_cct') {
+          ws.send(
+            JSON.stringify({
+              code: 0,
+              action: 'set_cct',
+              node_id: msg.node_id,
+              message: 'OK',
+              data: {},
+            })
+          );
+        }
+      });
+    });
+
+    try {
+      let disconnectMs = -1;
+      const program = new Command();
+      program.exitOverride();
+      registerCommands(program, {
+        createController: async () => {
+          const ctrl = await new Promise<InstanceType<typeof RealLightController>>((resolve) => {
+            const c = new RealLightController(`ws://127.0.0.1:${address.port}`, 'test', () => resolve(c));
+          });
+          const origDisconnect = ctrl.disconnect.bind(ctrl);
+          ctrl.disconnect = async () => {
+            const d0 = performance.now();
+            await origDisconnect();
+            disconnectMs = performance.now() - d0;
+          };
+          return ctrl;
+        },
+        findDevice: () => null,
+        asyncCommand:
+          <T extends unknown[]>(fn: (...args: T) => Promise<void>) =>
+          (...args: T) =>
+            fn(...args),
+        loadConfig: (): Config => ({}),
+      });
+      await program.parseAsync(['node', 'test', 'auto-cct', '--backend', 'desktop']);
+      expect(disconnectMs).toBeGreaterThanOrEqual(0);
+      expect(disconnectMs).toBeLessThan(500);
+    } finally {
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+    }
+  }, 15_000);
 });

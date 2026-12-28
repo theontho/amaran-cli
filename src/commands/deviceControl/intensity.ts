@@ -4,10 +4,28 @@ import type { CommandDeps, CommandOptions, Device } from '../../deviceControl/ty
 import {
   addStandardOptions,
   commandCallbackPromise,
+  commandCallbackResult,
+  fetchAllLightStates,
   getAppliedNumber,
   getLightDevices,
   runDeviceAction,
 } from '../cmdUtils.js';
+
+function formatIntensityLine(displayName: string, data: unknown): string {
+  // Handle potential nesting: { data: { data: 500 } }
+  let state = data;
+  if (state && typeof state === 'object' && 'data' in state) {
+    state = (state as { data: unknown }).data;
+  }
+
+  // biome-ignore lint/suspicious/noExplicitAny: Data from server is dynamic
+  const s = state as any;
+  // Some servers return the value directly
+  const intensityVal = typeof state === 'number' ? state : s?.intensity;
+  const displayIntensity = typeof intensityVal === 'number' ? intensityVal / 10 : 'unknown';
+
+  return `✓ ${displayName}: ${displayIntensity}%`;
+}
 
 export function registerIntensity(program: Command, deps: CommandDeps) {
   const { asyncCommand } = deps;
@@ -43,28 +61,7 @@ function handleIntensity(deps: CommandDeps) {
                 resolve();
                 return;
               }
-
-              // Handle potential nesting: { data: { data: 500 } }
-              let state = data;
-              if (state && typeof state === 'object' && 'data' in state) {
-                const innerData = (state as { data: unknown }).data;
-                // If nested data is just a number, that's our intensity
-                if (typeof innerData === 'number') {
-                  state = innerData;
-                } else {
-                  // Fallback if it's an object inside data
-                  state = innerData;
-                }
-              }
-
-              // biome-ignore lint/suspicious/noExplicitAny: Data from server is dynamic
-              const s = state as any;
-              // Some servers return the value directly
-              const intensityVal = typeof state === 'number' ? state : s?.intensity;
-
-              const displayIntensity = typeof intensityVal === 'number' ? intensityVal / 10 : 'unknown';
-
-              console.log(chalk.green(`✓ ${displayName}: ${displayIntensity}%`));
+              console.log(chalk.green(formatIntensityLine(displayName, data)));
               resolve();
             });
           });
@@ -84,33 +81,24 @@ function handleIntensity(deps: CommandDeps) {
             return;
           }
 
-          for (const device of lightDevices) {
-            if (device.node_id) {
-              await new Promise<void>((resolve) => {
-                controller.getIntensity(device.node_id as string, (success, message, data) => {
-                  const displayName = device.device_name || device.name || device.id || device.node_id || 'Unknown';
-                  if (success) {
-                    let state = data;
-                    if (state && typeof state === 'object' && 'data' in state) {
-                      const innerData = (state as { data: unknown }).data;
-                      if (typeof innerData === 'number') {
-                        state = innerData;
-                      } else {
-                        state = innerData;
-                      }
-                    }
-                    // biome-ignore lint/suspicious/noExplicitAny: Data from server is dynamic
-                    const s = state as any;
-                    const intensityVal = typeof state === 'number' ? state : s?.intensity;
-                    const displayIntensity = typeof intensityVal === 'number' ? intensityVal / 10 : 'unknown';
+          const fetched = await fetchAllLightStates(
+            controller,
+            lightDevices,
+            (bulk) => bulk,
+            (device) => commandCallbackResult((cb) => controller.getIntensity(device.node_id, cb))
+          );
 
-                    console.log(chalk.green(`✓ ${displayName}: ${displayIntensity}%`));
-                  } else {
-                    console.error(chalk.red(`✗ ${displayName}: Failed to get intensity: ${message}`));
-                  }
-                  resolve();
-                });
-              });
+          for (const entry of fetched) {
+            const displayName =
+              entry.device.device_name || entry.device.name || entry.device.id || entry.device.node_id || 'Unknown';
+            if (entry.kind === 'disconnected') {
+              console.log(chalk.yellow(`⚠ ${displayName}: Disconnected (away)`));
+            } else if (entry.kind === 'unreachable') {
+              console.log(chalk.yellow(`⚠ ${displayName}: Unreachable (silent/cooling)`));
+            } else if (entry.kind === 'error') {
+              console.error(chalk.red(`✗ ${displayName}: Failed to get intensity: ${entry.error.message}`));
+            } else {
+              console.log(chalk.green(formatIntensityLine(displayName, entry.data)));
             }
           }
         }

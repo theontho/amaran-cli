@@ -2,7 +2,7 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Command } from 'commander';
 import { z } from 'zod';
-import { MediaSourceSchema, mediaCommand, mediaSamples } from '../../ble/media.js';
+import type BleHttpController from '../../deviceControl/bleHttpControl.js';
 import type { CommandDeps, CommandOptions } from '../../deviceControl/types.js';
 import { addStandardOptions, commandCallbackResult, requireBleController } from '../cmdUtils.js';
 
@@ -13,6 +13,34 @@ const Status = z
     error: z.string().optional(),
   })
   .passthrough();
+
+export type ProgramStatus = z.infer<typeof Status>;
+
+/**
+ * Push live media samples to a running program without a redundant `GET /programs/:id`
+ * before each sample. The daemon rejects `POST /programs/:id/sample` immediately if the
+ * job is no longer accepting samples, at which point we fetch status once to confirm.
+ */
+export async function streamProgramSamples(
+  ble: Pick<BleHttpController, 'getPrograms' | 'programSample'>,
+  initialStatus: ProgramStatus,
+  samples: AsyncIterable<Record<string, unknown>>
+): Promise<ProgramStatus> {
+  let status = initialStatus;
+  if (!['preparing', 'running'].includes(status.state)) return status;
+  for await (const sample of samples) {
+    try {
+      await commandCallbackResult((cb) => ble.programSample(status.id, sample, cb));
+    } catch (error) {
+      status = z
+        .object({ data: Status })
+        .parse(await commandCallbackResult((cb) => ble.getPrograms(status.id, cb))).data;
+      if (!['preparing', 'running'].includes(status.state)) break;
+      throw error;
+    }
+  }
+  return status;
+}
 const targets = (value: unknown) =>
   value === undefined || value === 'all'
     ? 'all'
@@ -21,6 +49,7 @@ const targets = (value: unknown) =>
         .map((key) => key.trim());
 
 async function run(deps: CommandDeps, options: CommandOptions, body: Record<string, unknown>) {
+  const { MediaSourceSchema, mediaCommand, mediaSamples } = await import('../../ble/media.js');
   const source = body.source === undefined ? undefined : MediaSourceSchema.parse(body.source);
   const localSource = source && (source.kind === 'camera' || source.kind === 'microphone') ? source : undefined;
   if (localSource && options.background)
@@ -55,21 +84,7 @@ async function run(deps: CommandDeps, options: CommandOptions, body: Record<stri
     }
     if (localSource) {
       try {
-        for await (const sample of mediaSamples(localSource, capture.signal)) {
-          status = z
-            .object({ data: Status })
-            .parse(await commandCallbackResult((cb) => ble.getPrograms(status.id, cb))).data;
-          if (!['preparing', 'running'].includes(status.state)) break;
-          try {
-            await commandCallbackResult((cb) => ble.programSample(status.id, sample, cb));
-          } catch (error) {
-            status = z
-              .object({ data: Status })
-              .parse(await commandCallbackResult((cb) => ble.getPrograms(status.id, cb))).data;
-            if (!['preparing', 'running'].includes(status.state)) break;
-            throw error;
-          }
-        }
+        status = await streamProgramSamples(ble, status, mediaSamples(localSource, capture.signal));
       } catch (error) {
         if (!interrupted) {
           await commandCallbackResult((cb) => ble.stopProgram(status.id, cb));

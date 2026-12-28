@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::serve::ListenerExt;
+
 use amaran_mesh::crypto::MeshCrypto;
 use amaran_mesh::storage::{MESH_FILE, SequenceStore, atomic_json, load_mesh_config};
 
@@ -262,6 +264,9 @@ pub async fn run(
         }
     };
     listening(listener.local_addr()?);
+    let listener = listener.tap_io(|stream| {
+        let _ = stream.set_nodelay(true);
+    });
     server.start_monitoring();
     if let Some(circadian) = &circadian {
         circadian.start();
@@ -298,8 +303,10 @@ pub async fn run(
     });
     let graceful = {
         let mut exit_rx = exit_rx.clone();
+        let server = server.clone();
         async move {
             let _ = exit_rx.wait_for(Option::is_some).await;
+            server.stop_monitoring();
         }
     };
     let drain_limit = {

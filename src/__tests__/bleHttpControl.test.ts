@@ -1,10 +1,14 @@
+import { execFile } from 'node:child_process';
 import http from 'node:http';
+import { promisify } from 'node:util';
 import { Command } from 'commander';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { commandCallbackResult, getLightDevices } from '../commands/cmdUtils.js';
 import registerAutoCct from '../commands/daylightSimulation/autoCct.js';
 import BleHttpController from '../deviceControl/bleHttpControl.js';
 import type { CommandDeps } from '../deviceControl/types.js';
+
+const execFileAsync = promisify(execFile);
 
 describe('BleHttpController', () => {
   let server: http.Server;
@@ -315,5 +319,145 @@ describe('BleHttpController', () => {
     } finally {
       await new Promise<void>((resolve) => batchServer.close(() => resolve()));
     }
+  });
+
+  it('reuses keep-alive TCP sockets across requests and cleanly tears down on disconnect', async () => {
+    let connectionCount = 0;
+    const kaServer = http.createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        if (req.url === '/' && req.method === 'GET') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              daemon: true,
+              protocolVersion: 2,
+              connected: true,
+              features: {},
+              lights: [{ key: 'key', name: 'Key Light', address: 2 }],
+            })
+          );
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: 'ok' }));
+      });
+    });
+    kaServer.on('connection', () => {
+      connectionCount += 1;
+    });
+    await new Promise<void>((resolve) => kaServer.listen(0, '127.0.0.1', resolve));
+    const addr = kaServer.address();
+    if (!addr || typeof addr === 'string') throw new Error('No address');
+
+    const controller = await BleHttpController.connect(`http://127.0.0.1:${addr.port}`);
+    try {
+      await commandCallbackResult((cb) => controller.getHealth(cb));
+      await commandCallbackResult((cb) => controller.setCCT('key', 5000, 500, cb));
+      await commandCallbackResult((cb) => controller.setIntensity('key', 300, cb));
+      expect(connectionCount).toBe(1);
+    } finally {
+      await controller.disconnect();
+      await new Promise<void>((resolve) => kaServer.close(() => resolve()));
+    }
+  });
+
+  it('reports friendly errors on connection refusal, dropped sockets, and request timeouts', async () => {
+    // 1. Connection refused on an unbound port
+    const closedServer = http.createServer();
+    await new Promise<void>((resolve) => closedServer.listen(0, '127.0.0.1', resolve));
+    const closedAddr = closedServer.address();
+    if (!closedAddr || typeof closedAddr === 'string') throw new Error('No address');
+    const unusedPort = closedAddr.port;
+    await new Promise<void>((resolve) => closedServer.close(() => resolve()));
+
+    await expect(BleHttpController.connect(`http://127.0.0.1:${unusedPort}`)).rejects.toThrow(
+      /Unable to reach BLE backend .* Make sure the BLE service is running\./
+    );
+
+    // 2. Dropped connection mid-request
+    const dropServer = http.createServer((req) => {
+      req.socket.destroy();
+    });
+    await new Promise<void>((resolve) => dropServer.listen(0, '127.0.0.1', resolve));
+    const dropAddr = dropServer.address();
+    if (!dropAddr || typeof dropAddr === 'string') throw new Error('No address');
+    try {
+      await expect(BleHttpController.connect(`http://127.0.0.1:${dropAddr.port}`)).rejects.toThrow(
+        /Unable to reach BLE backend/
+      );
+    } finally {
+      await new Promise<void>((resolve) => dropServer.close(() => resolve()));
+    }
+
+    // 3. Timeout on hanging response
+    const hangServer = http.createServer((_req, _res) => {
+      // Intentionally never responds
+    });
+    await new Promise<void>((resolve) => hangServer.listen(0, '127.0.0.1', resolve));
+    const hangAddr = hangServer.address();
+    if (!hangAddr || typeof hangAddr === 'string') throw new Error('No address');
+    const controller = new BleHttpController(`http://127.0.0.1:${hangAddr.port}`);
+    try {
+      await expect(
+        (controller as unknown as { request: (p: string, i: RequestInit, t: number) => Promise<unknown> }).request(
+          '/',
+          { method: 'GET' },
+          60
+        )
+      ).rejects.toThrow(/BLE backend request timed out after 60ms/);
+    } finally {
+      await controller.disconnect();
+      hangServer.closeAllConnections();
+      await new Promise<void>((resolve) => hangServer.close(() => resolve()));
+    }
+  });
+
+  it('rejects immediately instead of hanging when a server destroys the socket mid-body', async () => {
+    const midDropServer = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json', 'content-length': '200' });
+      res.write('{"ok":true,"partial":');
+      setTimeout(() => {
+        res.socket?.destroy();
+      }, 20);
+    });
+    await new Promise<void>((resolve) => midDropServer.listen(0, '127.0.0.1', resolve));
+    const addr = midDropServer.address();
+    if (!addr || typeof addr === 'string') throw new Error('No address');
+
+    const controller = new BleHttpController(`http://127.0.0.1:${addr.port}`);
+    try {
+      const started = Date.now();
+      await expect(
+        (controller as unknown as { request: (p: string, i: RequestInit, t: number) => Promise<unknown> }).request(
+          '/',
+          { method: 'GET' },
+          10_000
+        )
+      ).rejects.toThrow(/Unable to reach BLE backend/);
+      expect(Date.now() - started).toBeLessThan(2_000);
+    } finally {
+      await controller.disconnect();
+      midDropServer.closeAllConnections();
+      await new Promise<void>((resolve) => midDropServer.close(() => resolve()));
+    }
+  });
+
+  it('exits child process promptly without hanging on idle keep-alive sockets even without disconnect()', async () => {
+    const script = `
+      import BleHttpController from './src/deviceControl/bleHttpControl.ts';
+      const ctrl = await BleHttpController.connect(${JSON.stringify(baseUrl)});
+      await new Promise((resolve, reject) => ctrl.setCCT('key', 5000, 500, (ok, msg) => (ok ? resolve() : reject(new Error(msg)))));
+      console.log('DONE');
+    `;
+    const started = Date.now();
+    const { stdout } = await execFileAsync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {
+      cwd: process.cwd(),
+      encoding: 'utf8',
+      timeout: 5_000,
+    });
+    expect(stdout.trim()).toBe('DONE');
+    expect(Date.now() - started).toBeLessThan(4_000);
   });
 });

@@ -1,6 +1,7 @@
 //! `fan ...` (port of `src/commands/deviceControl/fan.ts`).
 
 use anyhow::{Result, anyhow, bail};
+use futures_util::future::try_join_all;
 use serde_json::{Value, json};
 
 use super::{Target, create_controller, nid, ok, print_json, report, select_target};
@@ -177,6 +178,38 @@ async fn desktop_work(
     if lights.is_empty() {
         bail!("No lights available for fan control");
     }
+    if desired.is_none() {
+        let targets: Vec<(String, String)> = lights
+            .into_iter()
+            .map(|light| {
+                let Some(key) = light
+                    .get("node_id")
+                    .filter(|v| js::truthy(Some(v)))
+                    .map(|v| to_js_string(Some(v)))
+                else {
+                    bail!("Fan target has no node ID");
+                };
+                Ok((key, to_js_string(light.get("device_name"))))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let results = try_join_all(targets.into_iter().map(|(key, name)| async move {
+            let (mode, speed) =
+                tokio::try_join!(async { ok(controller.get_fan_mode(&key).await) }, async {
+                    ok(controller.get_fan_speed(&key).await)
+                },)?;
+            Ok::<_, anyhow::Error>((name, mode, speed))
+        }))
+        .await?;
+        for (name, mode, speed) in results {
+            println!("{}", blue(&format!("Fan Information for {name}:")));
+            println!(
+                "  Mode: {}\n  Reported RPM: {}",
+                to_js_string(mode.as_ref()),
+                to_js_string(speed.as_ref())
+            );
+        }
+        return Ok(());
+    }
     for light in lights {
         let Some(key) = light
             .get("node_id")
@@ -195,15 +228,6 @@ async fn desktop_work(
             println!(
                 "{}",
                 green(&format!("Fan mode set to {mode} ({desired}) on {name}"))
-            );
-        } else {
-            let mode = ok(controller.get_fan_mode(&key).await)?;
-            let speed = ok(controller.get_fan_speed(&key).await)?;
-            println!("{}", blue(&format!("Fan Information for {name}:")));
-            println!(
-                "  Mode: {}\n  Reported RPM: {}",
-                to_js_string(mode.as_ref()),
-                to_js_string(speed.as_ref())
             );
         }
     }

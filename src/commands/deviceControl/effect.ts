@@ -2,6 +2,7 @@ import chalk from 'chalk';
 import type { Command } from 'commander';
 import { z } from 'zod';
 import { numberInRange } from '../../ble/packets.js';
+import BleHttpController from '../../deviceControl/bleHttpControl.js';
 import type { CommandDeps, CommandOptions } from '../../deviceControl/types.js';
 import {
   addStandardOptions,
@@ -120,9 +121,16 @@ export function registerEffect(program: Command, deps: CommandDeps) {
           );
         },
         async (controller) => {
+          const ble = requireBleController(controller);
+          if (ble.getInitialHealth()?.features?.batch) {
+            await commandCallbackResult((callback) =>
+              ble.batch('all', 'effect-animation-speed', { value: speed }, false, callback)
+            );
+            return;
+          }
           for (const light of getLightDevices(controller.getDevices()))
             await commandCallbackResult((callback) =>
-              requireBleController(controller).setEffectAnimationSpeed(light.node_id as string, speed, callback)
+              ble.setEffectAnimationSpeed(light.node_id as string, speed, callback)
             );
         }
       );
@@ -160,6 +168,18 @@ export function registerEffect(program: Command, deps: CommandDeps) {
           if (control === 'stop') {
             await commandCallbackResult((callback) =>
               requireBleController(controller).batch('all', 'effect-stop', {}, false, callback)
+            );
+            return;
+          }
+          if (controller instanceof BleHttpController && controller.getInitialHealth()?.features?.batch) {
+            await commandCallbackResult((callback) =>
+              controller.batch(
+                'all',
+                control === 'speed' ? 'effect-speed' : 'effect-intensity',
+                { value: control === 'speed' ? number : number / 10 },
+                false,
+                callback
+              )
             );
             return;
           }

@@ -31,7 +31,7 @@ function handleWeather(deps: CommandDeps) {
     json?: boolean;
   }) => {
     const { privacyOff } = options;
-    const { getLocationFromIP } = await import('../../daylightSimulation/geoipUtil.js');
+    const geoipUtil = await import('../../daylightSimulation/geoipUtil.js');
     const { getWeatherData, isOpenMeteoResponse } = await import('../../daylightSimulation/weatherUtil.js');
     const { formatLocation } = await import('../../daylightSimulation/privacyUtil.js');
 
@@ -70,22 +70,31 @@ function handleWeather(deps: CommandDeps) {
 
     // 3. Check GeoIP
     if (lat === undefined || lon === undefined) {
-      let ip = options.ip;
-      if (!ip) {
-        try {
-          const res = await fetch('https://api.ipify.org?format=json', {
-            signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS),
-          });
-          const data = await res.json();
-          ip = data.ip;
-        } catch (_err) {
-          ip = '127.0.0.1';
+      const lookupFn = Object.hasOwn(geoipUtil, 'lookupLocationFromIP') ? geoipUtil.lookupLocationFromIP : undefined;
+      if (typeof lookupFn === 'function') {
+        const location = await lookupFn(options.ip);
+        if (location?.ll) {
+          [lat, lon] = location.ll;
+          source = `geoip (${options.ip || location.ip || 'auto'})`;
         }
-      }
-      const location = getLocationFromIP(ip);
-      if (location?.ll) {
-        [lat, lon] = location.ll;
-        source = `geoip (${ip})`;
+      } else {
+        let ip = options.ip;
+        if (!ip) {
+          try {
+            const res = await fetch('https://api.ipify.org?format=json', {
+              signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS),
+            });
+            const data = await res.json();
+            ip = data.ip;
+          } catch (_err) {
+            ip = '127.0.0.1';
+          }
+        }
+        const location = geoipUtil.getLocationFromIP(ip);
+        if (location?.ll) {
+          [lat, lon] = location.ll;
+          source = `geoip (${ip})`;
+        }
       }
     }
 

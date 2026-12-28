@@ -4,7 +4,7 @@ import * as media from '../ble/media.js';
 
 afterEach(() => vi.restoreAllMocks());
 
-import { decodeAudio, decodeImage, MediaSourceSchema } from '../ble/media.js';
+import { decodeAudio, decodeImage, FrameAssembler, MediaSourceSchema } from '../ble/media.js';
 import { ProgramSchema, Programs } from '../ble/programs.js';
 import type { MeshConfig } from '../ble/storage.js';
 import type { FixtureState } from '../ble/telink.js';
@@ -68,7 +68,9 @@ describe('bounded media programs', () => {
       'color',
       { color: '#00ff00', brightness: 100 },
       false,
-      expect.any(AbortSignal)
+      expect.any(AbortSignal),
+      undefined,
+      { persistSteady: false }
     );
     expect(() => jobs.sample(job.id, { rms: 0.5 })).toThrow('kind');
     expect(() => jobs.sample(job.id, { rgb: [0, 256, 0] })).toThrow();
@@ -116,9 +118,27 @@ describe('bounded media programs', () => {
     pcm.writeFloatLE(0.5);
     pcm.writeFloatLE(-0.5, 4);
     expect(decodeAudio(pcm)).toEqual({ rms: 0.5 });
+    // Unaligned subarray (byteOffset % 4 !== 0) matches aligned Float32Array fast path.
+    const padded = Buffer.alloc(10);
+    pcm.copy(padded, 1);
+    expect(decodeAudio(padded.subarray(1, 9))).toEqual({ rms: 0.5 });
     pcm.writeFloatLE(NaN);
     expect(() => decodeAudio(pcm)).toThrow('Nonfinite');
     expect(decodeImage(Buffer.from([0, 255, 0, 255, 0, 0]))).toEqual({ rgb: [128, 128, 0] });
+    expect(() => decodeImage(Buffer.from([1, 2]))).toThrow('Invalid RGB frame');
+
+    // FrameAssembler handles split chunks, exact frames, and multi-frame chunks identically.
+    const frame1 = Buffer.from([10, 20, 30, 30, 40, 50]);
+    const frame2 = Buffer.from([100, 150, 200, 100, 150, 200]);
+    const assembler = new FrameAssembler(6, decodeImage);
+    expect(assembler.push(frame1.subarray(0, 2))).toBeUndefined();
+    expect(assembler.push(frame1.subarray(2, 5))).toBeUndefined();
+    expect(assembler.push(Buffer.concat([frame1.subarray(5), frame2.subarray(0, 2)]))).toEqual({
+      rgb: [20, 30, 40],
+    });
+    expect(assembler.push(frame2.subarray(2))).toEqual({ rgb: [100, 150, 200] });
+    // Multi-frame single chunk returns latest decoded frame.
+    expect(assembler.push(Buffer.concat([frame1, frame2]))).toEqual({ rgb: [100, 150, 200] });
   });
   it('runs a timeline and restores the original settings and override', async () => {
     const control = controller();
@@ -289,5 +309,68 @@ describe('bounded media programs', () => {
     await waitFor(() => allIndefJobs.get(job4.id).state === 'completed');
     expect(allIndefControl.override).toHaveBeenCalledExactlyOnceWith(['desk', 'back'], null);
     await allIndefJobs.close();
+  });
+
+  it('deduplicates validation by fixture model while preserving exact first-failing fixture name and unknown-key errors', async () => {
+    const baseState: FixtureState = {
+      mode: 'cct',
+      cct: 3200,
+      gm: 0,
+      intensity: 100,
+      sleep: false,
+      observedAt: new Date().toISOString(),
+    };
+    const mixedConfig: MeshConfig = {
+      source: 32766,
+      netKey: '0'.repeat(32),
+      appKey: '1'.repeat(32),
+      lights: [
+        { key: 'color-1', name: 'Color One', mac: '', address: 10, model: '150c' },
+        { key: 'color-2', name: 'Color Two', mac: '', address: 11, model: '150c' },
+        { key: 'desk-1', name: 'Desk First', mac: '', address: 12, model: '200x-s' },
+        { key: 'desk-2', name: 'Desk Second', mac: '', address: 13, model: '200x-s' },
+      ],
+    };
+    const ctrl = {
+      config: mixedConfig,
+      snapshot: vi.fn(async () =>
+        Object.fromEntries(mixedConfig.lights.map((l) => [l.key, structuredClone(baseState)]))
+      ),
+      overrideStatus: () => Object.fromEntries(mixedConfig.lights.map((l) => [l.key, 0])),
+      override: vi.fn(async () => Object.fromEntries(mixedConfig.lights.map((l) => [l.key, 0]))),
+      reserveControl: vi.fn(async () => undefined),
+      batch: vi.fn(
+        async (): Promise<BatchResult> => ({
+          delivery: 'batched-unicast',
+          states: Object.fromEntries(mixedConfig.lights.map((l) => [l.key, structuredClone(baseState)])),
+        })
+      ),
+      restore: vi.fn(async (states: Record<string, FixtureState>) => states),
+    };
+    const jobs = new Programs(ctrl, (t) => (t === 'all' ? mixedConfig.lights.map((l) => l.key) : t), {
+      timeScale: FAST_TIME_SCALE,
+    });
+
+    // Mixed-model HSI timeline must fail naming the exact first failing fixture ("Desk First", not "Desk Second").
+    await expect(
+      jobs.start({
+        kind: 'timeline',
+        targets: ['color-1', 'color-2', 'desk-1', 'desk-2'],
+        duration: 2,
+        steps: [{ at: 0, action: 'hsi', args: { hue: 120, saturation: 100, brightness: 50 } }],
+      })
+    ).rejects.toThrow('Desk First does not support HSI');
+
+    // Unknown fixture after valid same-model fixtures still fails with Unknown fixture.
+    await expect(
+      jobs.start({
+        kind: 'timeline',
+        targets: ['color-1', 'color-2', 'missing-light'],
+        duration: 2,
+        steps: [{ at: 0, action: 'brightness', args: { value: 20 } }],
+      })
+    ).rejects.toThrow('Unknown fixture missing-light');
+
+    await jobs.close();
   });
 });
