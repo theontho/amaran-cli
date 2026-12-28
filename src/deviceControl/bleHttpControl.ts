@@ -1159,9 +1159,13 @@ export default class BleHttpController {
     body: string | undefined,
     timeoutMs: number,
     signal?: AbortSignal | null,
-    allowReusedSocketRetry = false
+    allowReusedSocketRetry = false,
+    redirectsRemaining = 5
   ): Promise<{ status: number; raw: string }> {
     const parsedUrl = new URL(url);
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      throw new Error(`Unsupported BLE backend URL protocol: ${parsedUrl.protocol}`);
+    }
     const isHttps = parsedUrl.protocol === 'https:';
     const requestFn = isHttps ? (await import('node:https')).request : http.request;
     const agent = isHttps ? await this.getHttpsAgent() : this.getHttpAgent();
@@ -1174,7 +1178,7 @@ export default class BleHttpController {
       requestHeaders['content-length'] = String(Buffer.byteLength(body, 'utf8'));
     }
 
-    return new Promise<{ status: number; raw: string }>((resolve, reject) => {
+    const result = await new Promise<{ status: number; raw: string; location?: string }>((resolve, reject) => {
       if (signal?.aborted) {
         reject(new Error(`BLE backend request aborted: ${url}`));
         return;
@@ -1185,11 +1189,11 @@ export default class BleHttpController {
       let aborted = false;
       let responseReceived = false;
 
-      const finishResolve = (result: { status: number; raw: string }) => {
+      const finishResolve = (outcome: { status: number; raw: string; location?: string }) => {
         if (settled) return;
         settled = true;
         cleanup();
-        resolve(result);
+        resolve(outcome);
       };
 
       const finishReject = (err: Error) => {
@@ -1215,9 +1219,12 @@ export default class BleHttpController {
           res.on('end', () => {
             // Unref idle keep-alive sockets so short-lived CLI processes exit immediately.
             res.socket?.unref();
+            const locationHeader = res.headers.location;
+            const location = Array.isArray(locationHeader) ? locationHeader[0] : locationHeader;
             finishResolve({
               status: res.statusCode ?? 0,
               raw: Buffer.concat(chunks).toString('utf8'),
+              location,
             });
           });
           res.on('error', (err) => {
@@ -1285,7 +1292,10 @@ export default class BleHttpController {
           if (settled) return;
           settled = true;
           cleanup();
-          this.nodeHttpRequest(url, method, headers, body, timeoutMs, signal, false).then(resolve, reject);
+          this.nodeHttpRequest(url, method, headers, body, timeoutMs, signal, false, redirectsRemaining).then(
+            resolve,
+            reject
+          );
           return;
         }
         finishReject(new Error(this.formatNodeRequestError(url, err)));
@@ -1297,6 +1307,47 @@ export default class BleHttpController {
         req.end();
       }
     });
+
+    if (
+      result.location &&
+      (result.status === 301 ||
+        result.status === 302 ||
+        result.status === 303 ||
+        result.status === 307 ||
+        result.status === 308)
+    ) {
+      if (redirectsRemaining <= 0) {
+        throw new Error(`BLE backend exceeded maximum redirects: ${url}`);
+      }
+      const nextUrl = new URL(result.location, parsedUrl);
+      if (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') {
+        throw new Error(`Unsupported redirect protocol from ${url}: ${nextUrl.protocol}`);
+      }
+      const nextMethod =
+        result.status === 303 || ((result.status === 301 || result.status === 302) && method === 'POST')
+          ? 'GET'
+          : method;
+      const nextBody = nextMethod === 'GET' ? undefined : body;
+      const nextHeaders: Record<string, string> = {};
+      for (const [k, v] of Object.entries(headers)) {
+        const lower = k.toLowerCase();
+        if (nextUrl.origin !== parsedUrl.origin && (lower === 'authorization' || lower === 'cookie')) continue;
+        if (nextMethod === 'GET' && (lower === 'content-type' || lower === 'content-length')) continue;
+        nextHeaders[k] = v;
+      }
+      return this.nodeHttpRequest(
+        nextUrl.toString(),
+        nextMethod,
+        nextHeaders,
+        nextBody,
+        timeoutMs,
+        signal,
+        nextMethod === 'GET',
+        redirectsRemaining - 1
+      );
+    }
+
+    return { status: result.status, raw: result.raw };
   }
 
   private async request<T>(path: string, init: RequestInit, timeoutMs = REQUEST_TIMEOUT_MS): Promise<T> {

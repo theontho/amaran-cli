@@ -639,7 +639,7 @@ export async function graphSchedule(schedule: Schedule, options: GraphScheduleOp
   const series: ChartSeries[] = [];
   const labels: string[] = schedule.points.map((p) => {
     if (p.time.getMinutes() === 0) {
-      return normalizeText(p.time.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }));
+      return normalizeText(p.time.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }));
     }
     return '';
   });

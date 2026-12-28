@@ -342,10 +342,12 @@ impl Inner {
             if key.is_none() && truthy(action.as_ref()) && !truthy(node_id.as_ref()) {
                 let prefix = format!("{}_", to_js_string(action.as_ref()));
                 let state = self.state.lock().unwrap();
-                let mut matches = state.callbacks.keys().filter(|k| k.starts_with(&prefix));
-                if let (Some(first), None) = (matches.next(), matches.next()) {
-                    key = Some(first.clone());
-                }
+                key = state
+                    .callbacks
+                    .iter()
+                    .filter(|(k, q)| k.starts_with(&prefix) && !q.is_empty())
+                    .min_by_key(|(_, q)| q.front().map_or(u64::MAX, |(seq, _)| *seq))
+                    .map(|(k, _)| k.clone());
             }
             if let Some(callback) = key.and_then(|k| self.pop_callback(&k)) {
                 callback(Reply {

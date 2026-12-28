@@ -3593,4 +3593,70 @@ describe('PR 12 batched auto-cct, scene fan batching, and pipelined productInfoB
       await server.stopPrograms();
     }
   });
+
+  it('follows same-origin and relative redirects while stripping auth on cross-origin redirects', async () => {
+    const authHeaders: Array<string | undefined> = [];
+    const targetServer = http.createServer((req, res) => {
+      authHeaders.push(req.headers.authorization);
+      if (req.url === '/redirected-health') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            daemon: true,
+            protocolVersion: 2,
+            connected: true,
+            features: { state: true, verifiedCommands: true },
+            lights: [
+              {
+                key: 'desk',
+                name: 'Desk',
+                mac: '00:11:22:33:44:55',
+                address: 6,
+                model: '200x-s',
+                capabilities: { cct_min: 2700, cct_max: 6500, hsi_support: false },
+              },
+            ],
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end('{}');
+    });
+    await new Promise<void>((r) => targetServer.listen(0, '127.0.0.1', r));
+    const targetPort = (targetServer.address() as { port: number }).port;
+
+    const proxyServer = http.createServer((req, res) => {
+      if (req.url === '/') {
+        res.writeHead(302, { location: '/v2/health' });
+        res.end();
+        return;
+      }
+      if (req.url === '/v2/health') {
+        authHeaders.push(`same-origin:${req.headers.authorization ?? 'none'}`);
+        res.writeHead(307, { location: `http://127.0.0.1:${targetPort}/redirected-health` });
+        res.end();
+        return;
+      }
+      if (req.url === '/dashboard/status') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: { connected: true, lighting: {} } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end('{}');
+    });
+    await new Promise<void>((r) => proxyServer.listen(0, '127.0.0.1', r));
+    const proxyPort = (proxyServer.address() as { port: number }).port;
+
+    try {
+      const ctrl = await BleHttpController.connect(`http://127.0.0.1:${proxyPort}`, 'secret-key');
+      expect(ctrl.getDevices()).toHaveLength(1);
+      expect(authHeaders).toEqual(['same-origin:Bearer secret-key', undefined]);
+    } finally {
+      await new Promise<void>((r) => targetServer.close(() => r()));
+      await new Promise<void>((r) => proxyServer.close(() => r()));
+    }
+  });
 });

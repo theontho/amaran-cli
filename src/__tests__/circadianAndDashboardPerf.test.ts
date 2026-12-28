@@ -448,4 +448,35 @@ describe('10WH circadian, color, and dashboard HTTP optimizations', () => {
     expect(tableGzip.body.length).toBeLessThan(tablePlain.body.length / 4);
     expect(gunzipSync(tableGzip.body).equals(tablePlain.body)).toBe(true);
   });
+
+  it('recomputes interpolateMaxLux when calibration map mutates and disables clamping for empty maxLux maps', async () => {
+    const mutable: Record<number, number> = { 2700: 8000, 5600: 10000 };
+    expect(interpolateMaxLux(2700, mutable)).toBe(8000);
+    mutable[2700] = 4000;
+    expect(interpolateMaxLux(2700, mutable)).toBe(4000);
+
+    const cfg: Config = {
+      latitude: 37.7749,
+      longitude: -122.4194,
+      locationName: 'Test City',
+      locationSource: 'manual',
+      defaultCurve: 'hann',
+      intensityMin: 0,
+      intensityMax: 50,
+      maxLux: {},
+      weather: false,
+      circadianDaemon: { enabled: true, intervalSeconds: 60 },
+    };
+    const dash = await getCircadianDashboardStatus({
+      homeDir: '/nonexistent',
+      now: new Date('2026-06-21T19:30:00.000Z'),
+      platform: 'darwin',
+      loadConfig: () => cfg,
+    });
+    const midDayPoint = dash.schedule?.points.find((p) => p.intensity >= 55 && p.intensity <= 90);
+    expect(midDayPoint).toBeDefined();
+    // With empty maxLux: {} (zero effective capacity), peak intensity at 50% cap
+    // scales by intensityMaxPct rather than clamping the 100%-peak natural curve at 50%.
+    expect(midDayPoint?.appliedIntensity).toBeCloseTo((midDayPoint?.intensity ?? 0) / 2, 1);
+  });
 });

@@ -230,7 +230,12 @@ function getOrBuildDailySchedule(
     maxLux: systemMaxLux,
     weather: weatherOptions,
   };
-  const canClampApplied = systemMaxLux !== undefined && appliedMinPct === naturalMinPct;
+  const hasPositiveCapacity =
+    systemMaxLux !== undefined &&
+    (typeof systemMaxLux === 'number'
+      ? systemMaxLux > 0
+      : Object.values(systemMaxLux).some((v) => Number.isFinite(v) && v > 0));
+  const canClampApplied = hasPositiveCapacity && appliedMinPct === naturalMinPct;
   const solarCache = new SolarDayCache(lat, lon);
   const points: CircadianSchedulePoint[] = [];
 

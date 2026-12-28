@@ -399,8 +399,12 @@ fn get_or_build_daily_schedule(
         max_lux: settings.max_lux.clone(),
         simulation_max_lux: None,
     };
+    let has_positive_capacity = settings.max_lux.as_ref().is_some_and(|m| match m {
+        MaxLux::Single(n) => *n > 0.0,
+        MaxLux::Map(pts) => pts.iter().any(|(_, v)| *v > 0.0),
+    });
     let can_clamp_applied =
-        settings.max_lux.is_some() && applied_bounds.min_pct == natural_bounds.min_pct;
+        has_positive_capacity && applied_bounds.min_pct == natural_bounds.min_pct;
 
     let mut solar_cache = SolarDayCache::new(lat, lon);
     let mut points = Vec::with_capacity(97);

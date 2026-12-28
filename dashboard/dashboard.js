@@ -576,6 +576,30 @@ async function mapBounded(items, limit, worker) {
   );
   return results;
 }
+function verifyAutoCctBatch(keys, auto, label, onSuccess) {
+  const results = auto?.results;
+  if (!results || typeof results !== 'object') {
+    throw new Error(label + ' returned invalid results');
+  }
+  const failures = [];
+  for (const key of keys) {
+    const entry = results[key];
+    if (!entry || typeof entry !== 'object') {
+      failures.push(fixtureName(key) + ': missing response');
+      continue;
+    }
+    if (entry.error) {
+      if (onSuccess) log('ERROR: Apply circadian to ' + fixtureName(key), { error: entry.error });
+      failures.push(fixtureName(key) + ': ' + entry.error);
+      continue;
+    }
+    onSuccess?.(key, entry);
+  }
+  if (failures.length) {
+    throw new Error(failures.join('; '));
+  }
+  return auto;
+}
 async function applyCircadianBatch(keys) {
   if (circadian?.settings?.enabled === false || !keys.length) return;
   if (!health?.features?.automaticCctBatch) {
@@ -583,6 +607,7 @@ async function applyCircadianBatch(keys) {
     return;
   }
   const batchTargets = [],
+    kelvinByKey = new Map(),
     seen = new Set();
   for (const key of keys) {
     if (seen.has(key)) continue;
@@ -597,6 +622,7 @@ async function applyCircadianBatch(keys) {
         ch.pending = null;
       }
     }
+    kelvinByKey.set(key, target.kelvin);
     batchTargets.push({ key, kelvin: target.kelvin, brightness: target.brightness });
   }
   if (!batchTargets.length) return;
@@ -605,19 +631,16 @@ async function applyCircadianBatch(keys) {
     body: JSON.stringify({ targets: batchTargets }),
   });
   log('Apply circadian batch', auto);
-  const results = auto?.results;
-  if (results && typeof results === 'object') {
-    for (const item of batchTargets) {
-      const entry = results[item.key];
-      if (!entry || typeof entry !== 'object') continue;
-      if (entry.error) {
-        log('ERROR: Apply circadian to ' + fixtureName(item.key), { error: entry.error });
-        continue;
+  verifyAutoCctBatch(
+    batchTargets.map((item) => item.key),
+    auto,
+    'Apply circadian batch',
+    (key, entry) => {
+      if (!entry.skipped && entry.state) {
+        applyVerifiedLightState(key, entry.state, entry.strategy === 'hsi' ? kelvinByKey.get(key) : undefined);
       }
-      if (!entry.skipped && entry.state)
-        applyVerifiedLightState(item.key, entry.state, entry.strategy === 'hsi' ? item.kelvin : undefined);
     }
-  }
+  );
 }
 async function refreshOverrides() {
   if (!health?.lights?.length) return;
@@ -3237,14 +3260,14 @@ $('advanced-broadcast').onclick = () =>
     })
   );
 $('automatic-cct').onclick = () =>
-  act('Automatic CCT', () => {
+  act('Automatic CCT', async () => {
     const keys = targetKeys();
     if (!keys.length) return [];
     const kelvin = +$('kelvin').value,
       brightness = +$('automatic-brightness').value;
     if (health?.features?.automaticCctBatch) {
       const gmValue = +$('gm').value;
-      return api('/auto-cct', {
+      const auto = await api('/auto-cct', {
         method: 'POST',
         body: JSON.stringify({
           targets: keys.map((key) => ({
@@ -3255,6 +3278,7 @@ $('automatic-cct').onclick = () =>
           })),
         }),
       });
+      return verifyAutoCctBatch(keys, auto, 'Automatic CCT');
     }
     return mapBounded(keys, FLEET_ACTION_CONCURRENCY, (key) => {
       const light = lightByKey(key);

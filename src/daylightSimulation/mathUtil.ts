@@ -1,14 +1,39 @@
 export type CctLuxMap = Record<number, number>;
 
 type SortedMaxLuxPoints = readonly { cct: number; lux: number }[];
-const sortedMaxLuxCache = new WeakMap<object, SortedMaxLuxPoints>();
+interface CachedMaxLuxPoints {
+  keys: string[];
+  values: unknown[];
+  points: SortedMaxLuxPoints;
+}
+const sortedMaxLuxCache = new WeakMap<object, CachedMaxLuxPoints>();
 
 function getSortedMaxLuxPoints(map: CctLuxMap | Record<string, number>): SortedMaxLuxPoints {
   const cached = sortedMaxLuxCache.get(map);
-  if (cached !== undefined) return cached;
+  if (cached !== undefined) {
+    let matched = 0;
+    let valid = true;
+    for (const k in map) {
+      if (!Object.hasOwn(map, k)) continue;
+      if (
+        matched >= cached.keys.length ||
+        cached.keys[matched] !== k ||
+        cached.values[matched] !== (map as Record<string, unknown>)[k]
+      ) {
+        valid = false;
+        break;
+      }
+      matched++;
+    }
+    if (valid && matched === cached.keys.length) return cached.points;
+  }
 
+  const keys: string[] = [];
+  const values: unknown[] = [];
   const points: { cct: number; lux: number }[] = [];
   for (const [k, v] of Object.entries(map)) {
+    keys.push(k);
+    values.push(v);
     const cct = Number(k);
     const lux = Number(v);
     if (!Number.isNaN(cct) && !Number.isNaN(lux)) {
@@ -16,7 +41,7 @@ function getSortedMaxLuxPoints(map: CctLuxMap | Record<string, number>): SortedM
     }
   }
   points.sort((a, b) => a.cct - b.cct);
-  sortedMaxLuxCache.set(map, points);
+  sortedMaxLuxCache.set(map, { keys, values, points });
   return points;
 }
 
