@@ -532,7 +532,7 @@ export class MeshTransport {
       const index = ((lower[2] & 3) << 3) | (lower[3] >> 5);
       const count = (lower[3] & 31) + 1;
       if (count === 0 || index >= count) throw new Error('Inconsistent segmented transport');
-      const now = Date.now();
+      const now = performance.now();
       for (const [id, entry] of this.segments) {
         if (now - entry.started <= SEGMENT_TIMEOUT_MS) break;
         this.segments.delete(id);

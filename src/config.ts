@@ -188,6 +188,7 @@ interface ConfigStatStamp {
 interface CachedConfigEntry {
   stamp: ConfigStatStamp;
   frozen: Readonly<Config>;
+  jsonSafe: boolean;
   serialized?: string;
 }
 
@@ -349,34 +350,42 @@ function parseConfigFast(data: unknown): Config {
   return ConfigSchema.parse(data);
 }
 
-function deepFreeze<T>(value: T): T {
-  if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return value;
-  Object.freeze(value);
+function deepFreezeAndCheckJsonSafe(value: unknown): boolean {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && !Object.is(value, -0);
+  }
+  if (value === null || typeof value !== 'object') return true;
+  const alreadyFrozen = Object.isFrozen(value);
+  if (!alreadyFrozen) Object.freeze(value);
+  let jsonSafe = true;
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i++) {
-      deepFreeze(value[i]);
+      if (!deepFreezeAndCheckJsonSafe(value[i])) jsonSafe = false;
     }
   } else {
     const obj = value as Record<string, unknown>;
     for (const key in obj) {
       if (!Object.hasOwn(obj, key)) continue;
-      const child = obj[key];
-      if (child !== null && typeof child === 'object') {
-        deepFreeze(child);
-      }
+      if (!deepFreezeAndCheckJsonSafe(obj[key])) jsonSafe = false;
     }
   }
-  return value;
+  return jsonSafe;
 }
 
 function cloneConfig(entry: CachedConfigEntry): Config {
+  if (!entry.jsonSafe) {
+    return structuredClone(entry.frozen) as Config;
+  }
   if (entry.serialized === undefined) {
     entry.serialized = JSON.stringify(entry.frozen);
   }
   return JSON.parse(entry.serialized) as Config;
 }
 
-function cloneFrozenConfig(frozen: Readonly<Config>): Config {
+function cloneFrozenConfig(frozen: Readonly<Config>, jsonSafe: boolean): Config {
+  if (!jsonSafe) {
+    return structuredClone(frozen) as Config;
+  }
   return JSON.parse(JSON.stringify(frozen)) as Config;
 }
 
@@ -451,7 +460,7 @@ export function getConfigReadPath(): string | null {
   return null;
 }
 
-function loadConfigEntry(): { frozen: Readonly<Config>; entry?: CachedConfigEntry } | null {
+function loadConfigEntry(): { frozen: Readonly<Config>; jsonSafe: boolean; entry?: CachedConfigEntry } | null {
   const target = resolveConfigReadTarget();
   if (!target) return null;
   const { path, stamp } = target;
@@ -468,20 +477,22 @@ function loadConfigEntry(): { frozen: Readonly<Config>; entry?: CachedConfigEntr
     ) {
       configCache.delete(path);
       configCache.set(path, cached);
-      return { frozen: cached.frozen, entry: cached };
+      return { frozen: cached.frozen, jsonSafe: cached.jsonSafe, entry: cached };
     }
   }
 
   try {
     const data = JSON.parse(readFileSync(path, 'utf8')) as unknown;
-    const frozen = deepFreeze(parseConfigFast(data));
+    const validated = parseConfigFast(data);
+    const jsonSafe = deepFreezeAndCheckJsonSafe(validated);
+    const frozen = validated as Readonly<Config>;
     if (stamp && !racy) {
-      const entry: CachedConfigEntry = { stamp, frozen };
+      const entry: CachedConfigEntry = { stamp, frozen, jsonSafe };
       storeCachedConfig(path, entry);
-      return { frozen, entry };
+      return { frozen, jsonSafe, entry };
     }
     configCache.delete(path);
-    return { frozen };
+    return { frozen, jsonSafe };
   } catch (error) {
     configCache.delete(path);
     const detail = error instanceof Error ? error.message : String(error);
@@ -501,7 +512,7 @@ export function loadConfigReadOnly(): Readonly<Config> | null {
 export function loadConfig(): Config | null {
   const loaded = loadConfigEntry();
   if (!loaded) return null;
-  return loaded.entry ? cloneConfig(loaded.entry) : cloneFrozenConfig(loaded.frozen);
+  return loaded.entry ? cloneConfig(loaded.entry) : cloneFrozenConfig(loaded.frozen, loaded.jsonSafe);
 }
 
 export function saveConfig(config: Config): void {

@@ -1259,10 +1259,10 @@ mod retry_tests {
     fn make_segmented_fragment(
         crypto: &MeshCrypto,
         source: u16,
+        iv: u32,
         sequence: u32,
         zero: u32,
-        index: u8,
-        count: u8,
+        (index, count): (u8, u8),
         payload: &[u8],
     ) -> Vec<u8> {
         let mut lower = vec![0u8; 4 + payload.len()];
@@ -1279,7 +1279,7 @@ mod retry_tests {
                     control: false,
                     sequence,
                     source,
-                    iv: 0,
+                    iv,
                 },
                 false,
             )
@@ -1287,8 +1287,12 @@ mod retry_tests {
         proxy_fragments(0, &net, 64).into_iter().next().unwrap()
     }
 
-    fn test_transport() -> (tempfile::TempDir, MeshTransport) {
+    fn test_transport() -> (tempfile::TempDir, MeshTransport, u32) {
         let dir = tempfile::tempdir().unwrap();
+        let iv = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos();
         let net_key = "7dd7364cd842ad18c17c2b820c84c3d6";
         let app_key = "63964771734fbd76e3b40519d1d94a48";
         let crypto = MeshCrypto::new(net_key, app_key).unwrap();
@@ -1326,12 +1330,12 @@ mod retry_tests {
         {
             let mut st = transport.inner.state.lock().unwrap();
             st.input = Some(1);
-            st.iv = Some(0);
+            st.iv = Some(iv);
         }
         let _ = ProxyCharacteristics {
             supports_write_with_response: false,
         };
-        (dir, transport)
+        (dir, transport, iv)
     }
 
     #[test]
@@ -1345,8 +1349,8 @@ mod retry_tests {
 
     #[test]
     fn rejects_out_of_bounds_segment_before_inserting_into_map() {
-        let (_dir, transport) = test_transport();
-        let bad = make_segmented_fragment(transport.crypto(), 10, 5, 5, 3, 2, &[1u8; 12]);
+        let (_dir, transport, iv) = test_transport();
+        let bad = make_segmented_fragment(transport.crypto(), 10, iv, 5, 5, (3, 2), &[1u8; 12]);
         let err = transport.inner.try_notify(1, &bad).unwrap_err();
         assert!(err.to_string().contains("Inconsistent segmented transport"));
         assert_eq!(transport.inner.state.lock().unwrap().segments.len(), 0);
@@ -1354,9 +1358,10 @@ mod retry_tests {
 
     #[tokio::test]
     async fn caps_pending_segments_at_128_and_reassembles_newest_valid_message() {
-        let (_dir, transport) = test_transport();
+        let (_dir, transport, iv) = test_transport();
         for i in 1u32..=200 {
-            let frag = make_segmented_fragment(transport.crypto(), 10, i, i, 0, 2, &[i as u8; 12]);
+            let frag =
+                make_segmented_fragment(transport.crypto(), 10, iv, i, i, (0, 2), &[i as u8; 12]);
             transport.inner.try_notify(1, &frag).unwrap();
         }
         assert_eq!(
@@ -1369,25 +1374,25 @@ mod retry_tests {
         let plain: Vec<u8> = (0u8..11).map(|i| if i == 0 { 0x26 } else { i }).collect();
         let upper = transport
             .crypto()
-            .access(&plain, seq_auth, 10, 32766, 0)
+            .access(&plain, seq_auth, 10, 32766, iv)
             .unwrap();
         let encrypted = &upper[1..];
         let seg0 = make_segmented_fragment(
             transport.crypto(),
             10,
+            iv,
             seq_auth,
             seq_auth,
-            0,
-            2,
+            (0, 2),
             &encrypted[..12],
         );
         let seg1 = make_segmented_fragment(
             transport.crypto(),
             10,
+            iv,
             seq_auth + 1,
             seq_auth,
-            1,
-            2,
+            (1, 2),
             &encrypted[12..],
         );
 
@@ -1410,22 +1415,22 @@ mod retry_tests {
 
     #[test]
     fn expires_only_stale_prefix_entries_in_insertion_order() {
-        let (_dir, transport) = test_transport();
-        let f1 = make_segmented_fragment(transport.crypto(), 10, 1, 1, 0, 2, &[1u8; 12]);
-        let f2 = make_segmented_fragment(transport.crypto(), 10, 2, 2, 0, 2, &[2u8; 12]);
+        let (_dir, transport, iv) = test_transport();
+        let f1 = make_segmented_fragment(transport.crypto(), 10, iv, 1, 1, (0, 2), &[1u8; 12]);
+        let f2 = make_segmented_fragment(transport.crypto(), 10, iv, 2, 2, (0, 2), &[2u8; 12]);
         transport.inner.try_notify(1, &f1).unwrap();
         transport.inner.try_notify(1, &f2).unwrap();
         {
             let mut st = transport.inner.state.lock().unwrap();
             let expired_at = Instant::now() - SEGMENT_TIMEOUT - Duration::from_secs(1);
-            st.segments.get_mut(&(10, 0, 1, false)).unwrap().started = expired_at;
+            st.segments.get_mut(&(10, iv, 1, false)).unwrap().started = expired_at;
         }
-        let f3 = make_segmented_fragment(transport.crypto(), 10, 3, 3, 0, 2, &[3u8; 12]);
+        let f3 = make_segmented_fragment(transport.crypto(), 10, iv, 3, 3, (0, 2), &[3u8; 12]);
         transport.inner.try_notify(1, &f3).unwrap();
         let st = transport.inner.state.lock().unwrap();
         assert_eq!(st.segments.len(), 2);
-        assert!(!st.segments.contains_key(&(10, 0, 1, false)));
-        assert!(st.segments.contains_key(&(10, 0, 2, false)));
-        assert!(st.segments.contains_key(&(10, 0, 3, false)));
+        assert!(!st.segments.contains_key(&(10, iv, 1, false)));
+        assert!(st.segments.contains_key(&(10, iv, 2, false)));
+        assert!(st.segments.contains_key(&(10, iv, 3, false)));
     }
 }

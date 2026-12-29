@@ -158,7 +158,13 @@ describe('PR 17: config cache & zero-copy validator', () => {
       const d = mod.loadConfigReadOnly();
       if (d?.cctMin !== 2800) throw new Error('expected legacy fallback 2800 after delete, got ' + d?.cctMin);
     `;
-    const env: NodeJS.ProcessEnv = { ...process.env, HOME: fakeHome, XDG_CONFIG_HOME: path.join(fakeHome, '.config') };
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: fakeHome,
+      USERPROFILE: fakeHome,
+      APPDATA: path.join(fakeHome, 'AppData', 'Roaming'),
+      XDG_CONFIG_HOME: path.join(fakeHome, '.config'),
+    };
     delete env[CONFIG_DIR_ENV];
     execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {
       env,
@@ -247,6 +253,31 @@ describe('PR 17: config cache & zero-copy validator', () => {
     const nullProtoNorm = normalizeConfig(nullProtoInput);
     expect(nullProtoNorm).toEqual(nullProtoExpected);
     expect(Object.getPrototypeOf(nullProtoNorm)).toBe(Object.prototype);
+  });
+
+  it('losslessly clones passthrough non-finite numbers (e.g. 1e400 -> Infinity) in both cached and racy loadConfig()', () => {
+    const cfgPath = path.join(process.env[CONFIG_DIR_ENV] as string, 'config.json');
+    writeFileSync(cfgPath, '{"extension": 1e400, "negZero": -0, "nested": [-1e400]}');
+
+    // Uncached / racy-mtime read
+    const roRacy = loadConfigReadOnly() as Record<string, unknown>;
+    const mutRacy = loadConfig() as Record<string, unknown>;
+    expect(roRacy.extension).toBe(Number.POSITIVE_INFINITY);
+    expect(mutRacy.extension).toBe(Number.POSITIVE_INFINITY);
+    expect(Object.is(mutRacy.negZero, -0)).toBe(true);
+    expect((mutRacy.nested as number[])[0]).toBe(Number.NEGATIVE_INFINITY);
+
+    // Aged / cached read
+    setPastMtime(cfgPath);
+    const roCached = loadConfigReadOnly() as Record<string, unknown>;
+    const mutCached = loadConfig() as Record<string, unknown>;
+    expect(roCached.extension).toBe(Number.POSITIVE_INFINITY);
+    expect(mutCached.extension).toBe(Number.POSITIVE_INFINITY);
+    expect(Object.is(mutCached.negZero, -0)).toBe(true);
+    expect((mutCached.nested as number[])[0]).toBe(Number.NEGATIVE_INFINITY);
+    // Returned clone is still mutable and isolated from cached snapshot.
+    mutCached.extension = 42;
+    expect((loadConfigReadOnly() as Record<string, unknown>).extension).toBe(Number.POSITIVE_INFINITY);
   });
 });
 
