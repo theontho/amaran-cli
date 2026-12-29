@@ -72,6 +72,7 @@ interface Running {
   restore: boolean;
   changed: boolean;
   done: Promise<void>;
+  waiters: Set<() => void>;
   latest?: MediaSample;
   wake?: () => void;
 }
@@ -104,6 +105,35 @@ export class Programs {
   get(id: string): ProgramStatus {
     const job = this.jobs.get(id);
     if (!job) throw new Error(`Unknown program ${id}`);
+    return structuredClone(job.status);
+  }
+  waiterCount(id: string): number {
+    return this.jobs.get(id)?.waiters.size ?? 0;
+  }
+  async wait(id: string, waitMs: number, signal?: AbortSignal): Promise<ProgramStatus> {
+    const job = this.jobs.get(id);
+    if (!job) throw new Error(`Unknown program ${id}`);
+    const clamped = Number.isFinite(waitMs) ? Math.max(0, Math.min(60_000, Math.round(waitMs))) : 0;
+    if (clamped <= 0 || !['preparing', 'running', 'restoring'].includes(job.status.state) || signal?.aborted) {
+      return structuredClone(job.status);
+    }
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        job.waiters.delete(finish);
+        signal?.removeEventListener('abort', finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, clamped);
+      job.waiters.add(finish);
+      signal?.addEventListener('abort', finish, { once: true });
+      if (signal?.aborted || !['preparing', 'running', 'restoring'].includes(job.status.state)) {
+        finish();
+      }
+    });
     return structuredClone(job.status);
   }
   async start(value: unknown): Promise<ProgramStatus> {
@@ -168,6 +198,7 @@ export class Programs {
         restore: program.restore,
         changed: false,
         done: Promise.resolve(),
+        waiters: new Set(),
       };
       this.jobs.set(job.status.id, job);
       job.done = this.run(job);
@@ -396,6 +427,8 @@ export class Programs {
         }
       }
       if (job.status.state === 'failed') console.error(`Program ${job.status.id} failed: ${job.status.error}`);
+      for (const notify of [...job.waiters]) notify();
+      job.waiters.clear();
     }
   }
 }

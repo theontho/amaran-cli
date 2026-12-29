@@ -42,6 +42,100 @@ export async function streamProgramSamples(
   return status;
 }
 
+const ACTIVE_PROGRAM_STATES = new Set<ProgramStatus['state']>(['preparing', 'running', 'restoring']);
+const PROGRAM_WAIT_MS = 30_000;
+const LEGACY_POLL_FALLBACK_MS = 500;
+
+async function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return;
+  try {
+    await delay(ms, undefined, signal ? { signal } : undefined);
+  } catch (error) {
+    if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) return;
+    throw error;
+  }
+}
+
+function shouldFallbackFromWait(httpStatus: number | undefined, message: string): boolean {
+  if (httpStatus === 404) return true;
+  if (httpStatus === 400) {
+    return !message.startsWith('Unknown program ') || message.includes('?wait=');
+  }
+  return false;
+}
+
+/**
+ * Wait for a running program to reach a terminal state using event-driven
+ * `GET /programs/:id?wait=<ms>`, with automatic 500ms sleep fallback for legacy
+ * daemons that ignore or reject `?wait=` and immediate abort on SIGINT/SIGTERM.
+ */
+export async function waitForProgram(
+  ble: Pick<BleHttpController, 'getPrograms' | 'stopProgram'> & Partial<Pick<BleHttpController, 'waitProgram'>>,
+  initialStatus: ProgramStatus,
+  options: {
+    signal?: AbortSignal;
+    isInterrupted?: () => boolean;
+    waitMs?: number;
+    legacyPollMs?: number;
+  } = {}
+): Promise<ProgramStatus> {
+  const parseStatus = async (invoke: (cb: CommandCallback) => void) =>
+    StatusEnvelope.parse(await commandCallbackResult(invoke)).data;
+  const waitMs = options.waitMs ?? PROGRAM_WAIT_MS;
+  const legacyPollMs = options.legacyPollMs ?? LEGACY_POLL_FALLBACK_MS;
+  const fastReturnThresholdMs = Math.min(Math.floor(waitMs / 2), 1000);
+  const isInterrupted = () => Boolean(options.isInterrupted?.() || options.signal?.aborted);
+  let status = initialStatus;
+  let useWait = typeof ble.waitProgram === 'function';
+
+  while (ACTIVE_PROGRAM_STATES.has(status.state)) {
+    if (isInterrupted()) {
+      status = await parseStatus((cb) => ble.stopProgram(status.id, cb));
+      break;
+    }
+    if (useWait && ble.waitProgram) {
+      const waitFn = ble.waitProgram.bind(ble);
+      const startedAt = Date.now();
+      const outcome = await new Promise<
+        { ok: true; data: unknown } | { ok: false; message: string; httpStatus?: number }
+      >((resolve) => {
+        waitFn(status.id, waitMs, options.signal, (success, message, data) => {
+          if (success) {
+            resolve({ ok: true, data });
+          } else {
+            const httpStatus =
+              data && typeof data === 'object' && typeof (data as { httpStatus?: unknown }).httpStatus === 'number'
+                ? (data as { httpStatus: number }).httpStatus
+                : undefined;
+            resolve({ ok: false, message, httpStatus });
+          }
+        });
+      });
+      if (outcome.ok) {
+        status = StatusEnvelope.parse(outcome.data).data;
+        if (
+          ACTIVE_PROGRAM_STATES.has(status.state) &&
+          !isInterrupted() &&
+          Date.now() - startedAt < fastReturnThresholdMs
+        ) {
+          await abortableDelay(legacyPollMs, options.signal);
+        }
+        continue;
+      }
+      if (isInterrupted()) continue;
+      if (shouldFallbackFromWait(outcome.httpStatus, outcome.message)) {
+        useWait = false;
+      } else {
+        throw new Error(outcome.message);
+      }
+    }
+    await abortableDelay(legacyPollMs, options.signal);
+    if (isInterrupted()) continue;
+    status = await parseStatus((cb) => ble.getPrograms(status.id, cb));
+  }
+  return status;
+}
+
 async function run(deps: CommandDeps, options: CommandOptions, body: Record<string, unknown>) {
   const { MediaSourceSchema, mediaCommand, mediaSamples } = await import('../../ble/media.js');
   const source = body.source === undefined ? undefined : MediaSourceSchema.parse(body.source);
@@ -51,6 +145,7 @@ async function run(deps: CommandDeps, options: CommandOptions, body: Record<stri
   // Check the capture before starting the job: starting it replaces any program already running on the targets.
   if (localSource) mediaCommand(localSource);
   const capture = new AbortController();
+  const waitAbort = new AbortController();
   const controller = await deps.createController(options.url, options.clientId, options.debug, 'ble');
   const ble = requireBleController(controller);
   const parseStatus = async (invoke: (cb: CommandCallback) => void) =>
@@ -59,6 +154,7 @@ async function run(deps: CommandDeps, options: CommandOptions, body: Record<stri
   const interrupt = () => {
     interrupted = true;
     capture.abort(new Error('CLI capture interrupted'));
+    waitAbort.abort(new Error('CLI program wait interrupted'));
   };
   process.once('SIGINT', interrupt);
   process.once('SIGTERM', interrupt);
@@ -86,19 +182,16 @@ async function run(deps: CommandDeps, options: CommandOptions, body: Record<stri
         }
       }
     }
-    while (['preparing', 'running', 'restoring'].includes(status.state)) {
-      if (interrupted) {
-        status = await parseStatus((cb) => ble.stopProgram(status.id, cb));
-        break;
-      }
-      await delay(500);
-      status = await parseStatus((cb) => ble.getPrograms(status.id, cb));
-    }
+    status = await waitForProgram(ble, status, {
+      signal: waitAbort.signal,
+      isInterrupted: () => interrupted,
+    });
     console.log(JSON.stringify(status, null, 2));
     if (status.state === 'failed') throw new Error(status.error ?? 'Program failed');
     if (status.state === 'cancelled') process.exitCode = interrupted ? 130 : 1;
   } finally {
     capture.abort(new Error('CLI capture ended'));
+    waitAbort.abort(new Error('CLI program ended'));
     process.removeListener('SIGINT', interrupt);
     process.removeListener('SIGTERM', interrupt);
     await controller.disconnect();

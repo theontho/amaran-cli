@@ -13,6 +13,8 @@ const MQTT_MAX_CONCURRENT_COMMANDS = 6;
 const MQTT_MAX_PENDING_PER_LIGHT = 8;
 const MQTT_BATCH_WINDOW_MS = 18;
 const MQTT_MAX_BATCH_TARGETS = 64;
+const MQTT_SUBSCRIBE_BATCH_SIZE = 64;
+const MQTT_MAX_FRAME_BYTES = 16 * 1024 * 1024;
 const SELF_CHANGED_GRACE_MS = 250;
 
 class DaemonHttpError extends Error {
@@ -337,10 +339,16 @@ export function encodePublishPacket(topic: string, payload: string, retain = fal
   return framePacket(header, Buffer.concat([encodeUtf8(topic), Buffer.from(payload, 'utf8')]));
 }
 
-export function encodeSubscribePacket(packetId: number, topic: string): Buffer {
+export function encodeSubscribePacket(packetId: number, topicOrTopics: string | readonly string[]): Buffer {
+  const topics = typeof topicOrTopics === 'string' ? [topicOrTopics] : topicOrTopics;
+  if (topics.length === 0) throw new Error('MQTT SUBSCRIBE requires at least one topic');
   const idBuf = Buffer.alloc(2);
-  idBuf.writeUInt16BE(packetId, 0);
-  return framePacket(0x82, Buffer.concat([idBuf, encodeUtf8(topic), Buffer.from([0x00])]));
+  idBuf.writeUInt16BE(packetId & 0xffff, 0);
+  const parts: Buffer[] = [idBuf];
+  for (const topic of topics) {
+    parts.push(encodeUtf8(topic), Buffer.from([0x00]));
+  }
+  return framePacket(0x82, Buffer.concat(parts));
 }
 
 export interface DecodedMqttPacket {
@@ -367,6 +375,12 @@ export function decodeMqttPackets(buffer: Buffer): { packets: DecodedMqttPacket[
       }
       multiplier *= 128;
     }
+    if (!complete && pos >= offset + 5) {
+      throw new Error('Malformed MQTT remaining length');
+    }
+    if (complete && pos - offset + remaining > MQTT_MAX_FRAME_BYTES) {
+      throw new Error(`MQTT incoming frame exceeds maximum buffer size (${MQTT_MAX_FRAME_BYTES} bytes)`);
+    }
     if (!complete || pos + remaining > buffer.length) break;
     packets.push({
       type: header >> 4,
@@ -376,6 +390,135 @@ export function decodeMqttPackets(buffer: Buffer): { packets: DecodedMqttPacket[
     offset = pos + remaining;
   }
   return { packets, rest: buffer.subarray(offset) };
+}
+
+function detachSmallTail(rest: Buffer): Buffer {
+  return rest.buffer.byteLength > 16_384 && rest.buffer.byteLength > rest.length * 4 ? Buffer.from(rest) : rest;
+}
+
+/**
+ * O(M) incremental MQTT 3.1.1 TCP packet framer.
+ * Zero-copy fast path when no prior bytes are buffered; otherwise accumulates
+ * Buffer chunks and peeks the MQTT varint remaining-length across chunk
+ * boundaries so Buffer.concat runs once per complete packet instead of per chunk.
+ */
+export class MqttPacketFramer {
+  private chunks: Buffer[] = [];
+  private totalBytes = 0;
+
+  get bufferedBytes(): number {
+    return this.totalBytes;
+  }
+
+  private clear(): void {
+    this.chunks = [];
+    this.totalBytes = 0;
+  }
+
+  private setTail(rest: Buffer): void {
+    if (rest.length === 0) {
+      this.clear();
+      return;
+    }
+    const tail = detachSmallTail(rest);
+    this.chunks = [tail];
+    this.totalBytes = tail.length;
+    this.validateIncompleteTail();
+  }
+
+  push(chunk: Buffer): DecodedMqttPacket[] {
+    if (chunk.length === 0) return [];
+    if (this.totalBytes === 0) {
+      const { packets, rest } = decodeMqttPackets(chunk);
+      this.setTail(rest);
+      return packets;
+    }
+    this.chunks.push(chunk);
+    this.totalBytes += chunk.length;
+    if (!this.hasCompletePacket()) return [];
+    const combined = this.chunks.length === 1 ? this.chunks[0] : Buffer.concat(this.chunks, this.totalBytes);
+    let decoded: { packets: DecodedMqttPacket[]; rest: Buffer };
+    try {
+      decoded = decodeMqttPackets(combined);
+    } catch (error) {
+      this.clear();
+      throw error;
+    }
+    this.setTail(decoded.rest);
+    return decoded.packets;
+  }
+
+  private byteAt(index: number): number {
+    let rem = index;
+    for (let i = 0; i < this.chunks.length; i++) {
+      const chunk = this.chunks[i];
+      if (rem < chunk.length) return chunk[rem];
+      rem -= chunk.length;
+    }
+    return -1;
+  }
+
+  private validateIncompleteTail(): void {
+    if (this.totalBytes > MQTT_MAX_FRAME_BYTES) {
+      this.clear();
+      throw new Error(`MQTT incoming frame exceeds maximum buffer size (${MQTT_MAX_FRAME_BYTES} bytes)`);
+    }
+    if (this.totalBytes < 2) return;
+    let multiplier = 1;
+    let remaining = 0;
+    let pos = 1;
+    let complete = false;
+    while (pos < this.totalBytes && pos < 5) {
+      const byte = this.byteAt(pos++);
+      remaining += (byte & 0x7f) * multiplier;
+      if ((byte & 0x80) === 0) {
+        complete = true;
+        break;
+      }
+      multiplier *= 128;
+    }
+    if (!complete && pos >= 5) {
+      this.clear();
+      throw new Error('Malformed MQTT remaining length');
+    }
+    if (complete && pos + remaining > MQTT_MAX_FRAME_BYTES) {
+      this.clear();
+      throw new Error(`MQTT incoming frame exceeds maximum buffer size (${MQTT_MAX_FRAME_BYTES} bytes)`);
+    }
+  }
+
+  private hasCompletePacket(): boolean {
+    if (this.totalBytes < 2) return false;
+    let multiplier = 1;
+    let remaining = 0;
+    let pos = 1;
+    let complete = false;
+    while (pos < this.totalBytes && pos < 5) {
+      const byte = this.byteAt(pos++);
+      remaining += (byte & 0x7f) * multiplier;
+      if ((byte & 0x80) === 0) {
+        complete = true;
+        break;
+      }
+      multiplier *= 128;
+    }
+    if (!complete && pos >= 5) {
+      this.clear();
+      throw new Error('Malformed MQTT remaining length');
+    }
+    if (complete && pos + remaining > MQTT_MAX_FRAME_BYTES) {
+      this.clear();
+      throw new Error(`MQTT incoming frame exceeds maximum buffer size (${MQTT_MAX_FRAME_BYTES} bytes)`);
+    }
+    if (complete && pos + remaining <= this.totalBytes) {
+      return true;
+    }
+    if (this.totalBytes > MQTT_MAX_FRAME_BYTES) {
+      this.clear();
+      throw new Error(`MQTT incoming frame exceeds maximum buffer size (${MQTT_MAX_FRAME_BYTES} bytes)`);
+    }
+    return false;
+  }
 }
 
 export function parsePublishBody(flags: number, body: Buffer): { topic: string; payload: string } {
@@ -441,10 +584,21 @@ export async function runMqttBridge(opts: MqttBridgeOptions): Promise<void> {
       resolve();
     });
   });
+  socket.setNoDelay(true);
   let stopped = false;
   socket.on('error', (error: Error) => {
     if (!stopped) console.error(`MQTT broker socket error: ${error.message}`);
   });
+
+  const withCork = (fn: () => void) => {
+    if (stopped || socket.destroyed) return;
+    socket.cork();
+    try {
+      fn();
+    } finally {
+      if (!socket.destroyed) socket.uncork();
+    }
+  };
 
   socket.write(
     encodeConnectPacket({
@@ -458,19 +612,24 @@ export async function runMqttBridge(opts: MqttBridgeOptions): Promise<void> {
   );
 
   let nextPacketId = 1;
-  let rxBuf: Buffer = Buffer.alloc(0);
+  const rxFramer = new MqttPacketFramer();
   const lastPublished = new Map<string, string>();
   let hasSyncedOnce = false;
   let sseStarted = false;
   const sseAbort = new AbortController();
 
   const publishDiscoveryAndSubscribe = () => {
-    socket.write(encodePublishPacket(availabilityTopic, 'online', true));
-    for (const light of lights) {
-      const disc = buildDiscoveryConfig(light, prefix, discoveryPrefix);
-      socket.write(encodePublishPacket(disc.topic, JSON.stringify(disc.payload), true));
-      socket.write(encodeSubscribePacket(nextPacketId++, `${prefix}/${light.key}/set`));
-    }
+    withCork(() => {
+      socket.write(encodePublishPacket(availabilityTopic, 'online', true));
+      for (const light of lights) {
+        const disc = buildDiscoveryConfig(light, prefix, discoveryPrefix);
+        socket.write(encodePublishPacket(disc.topic, JSON.stringify(disc.payload), true));
+      }
+      for (let i = 0; i < lights.length; i += MQTT_SUBSCRIBE_BATCH_SIZE) {
+        const topics = lights.slice(i, i + MQTT_SUBSCRIBE_BATCH_SIZE).map((light) => `${prefix}/${light.key}/set`);
+        socket.write(encodeSubscribePacket(nextPacketId++, topics));
+      }
+    });
   };
 
   const lastCommandCompletedAt = new Map<string, number>();
@@ -528,16 +687,18 @@ export async function runMqttBridge(opts: MqttBridgeOptions): Promise<void> {
   ) => {
     if (!lighting || stopped || socket.destroyed) return;
     hasSyncedOnce = true;
-    for (const [key, state] of Object.entries(lighting)) {
-      if (!byKey.has(key)) continue;
-      const cmdAt = lastCommandCompletedAt.get(key);
-      if (cmdAt !== undefined && observedAfter < cmdAt) continue;
-      const payload = JSON.stringify(buildStatePayload(state));
-      if (lastPublished.get(key) !== payload) {
-        socket.write(encodePublishPacket(`${prefix}/${key}/state`, payload, true));
-        lastPublished.set(key, payload);
+    withCork(() => {
+      for (const [key, state] of Object.entries(lighting)) {
+        if (!byKey.has(key)) continue;
+        const cmdAt = lastCommandCompletedAt.get(key);
+        if (cmdAt !== undefined && observedAfter < cmdAt) continue;
+        const payload = JSON.stringify(buildStatePayload(state));
+        if (lastPublished.get(key) !== payload) {
+          socket.write(encodePublishPacket(`${prefix}/${key}/state`, payload, true));
+          lastPublished.set(key, payload);
+        }
       }
-    }
+    });
   };
 
   let syncInFlight: Promise<boolean> | undefined;
@@ -796,11 +957,13 @@ export async function runMqttBridge(opts: MqttBridgeOptions): Promise<void> {
           endLocalCommand(false);
           const doneAt = Date.now();
           if (result?.states && typeof result.states === 'object') {
-            for (const [k, state] of Object.entries(result.states)) {
-              if (byKey.has(k) && state && typeof state === 'object') {
-                publishVerifiedState(k, state, doneAt);
+            withCork(() => {
+              for (const [k, state] of Object.entries(result.states ?? {})) {
+                if (byKey.has(k) && state && typeof state === 'object') {
+                  publishVerifiedState(k, state, doneAt);
+                }
               }
-            }
+            });
           }
         } catch (error) {
           const msg = (error as Error).message;
@@ -873,9 +1036,14 @@ export async function runMqttBridge(opts: MqttBridgeOptions): Promise<void> {
   };
 
   socket.on('data', (chunk: Buffer) => {
-    rxBuf = Buffer.concat([rxBuf, chunk]);
-    const { packets, rest } = decodeMqttPackets(rxBuf);
-    rxBuf = rest;
+    let packets: DecodedMqttPacket[];
+    try {
+      packets = rxFramer.push(chunk);
+    } catch (error) {
+      console.error(`MQTT protocol framing error: ${(error as Error).message}`);
+      socket.destroy();
+      return;
+    }
     for (const pkt of packets) {
       if (pkt.type === 2) {
         // CONNACK

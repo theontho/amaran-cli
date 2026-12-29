@@ -2641,3 +2641,116 @@ async fn manual_dedup_checks_unknown_after_same_model_and_preserves_first_failin
         "White Second does not support HSI"
     );
 }
+
+#[tokio::test]
+async fn programs_wait_query_wakes_on_completion_disconnect_and_shutdown() {
+    let api = api_with(config(), ServerOptions::default());
+    let started = api
+        .post(
+            "/programs",
+            json!({
+                "kind": "timeline",
+                "targets": ["back"],
+                "duration": 5,
+                "restore": false,
+                "steps": [{ "at": 4.5, "action": "brightness", "args": { "value": 20 } }]
+            }),
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::ACCEPTED);
+    let id = started.json()["result"]["id"].as_str().unwrap().to_owned();
+
+    // Invalid wait parameter returns 400
+    let bad = api.get(&format!("/programs/{id}?wait=abc")).await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+
+    // Waiting wakes immediately when job is stopped
+    let router = api.server.router();
+    let wait_id = id.clone();
+    let wait_task = tokio::spawn(async move {
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri(format!("/programs/{wait_id}?wait=30000"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = tower::ServiceExt::oneshot(router, req).await.unwrap();
+        let status = resp.status();
+        let bytes = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        (status, json)
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    let stop_at = std::time::Instant::now();
+    let stopped = api
+        .call("DELETE", &format!("/programs/{id}"), None, &[])
+        .await;
+    assert_eq!(stopped.status, StatusCode::OK);
+    let (wait_status, wait_json) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), wait_task)
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(stop_at.elapsed() < std::time::Duration::from_millis(200));
+    assert_eq!(wait_status, StatusCode::OK);
+    assert_eq!(wait_json["result"]["state"], "cancelled");
+
+    // Client disconnect (dropping request future) and server shutdown wake ?wait= immediately
+    let started2 = api
+        .post(
+            "/programs",
+            json!({
+                "kind": "timeline",
+                "targets": ["back"],
+                "duration": 10,
+                "restore": false,
+                "steps": [{ "at": 9.5, "action": "brightness", "args": { "value": 10 } }]
+            }),
+        )
+        .await;
+    let id2 = started2.json()["result"]["id"].as_str().unwrap().to_owned();
+
+    // Drop a waiting request early (simulates client disconnect)
+    {
+        let router_drop = api.server.router();
+        let drop_id = id2.clone();
+        let handle = tokio::spawn(async move {
+            let req = axum::http::Request::builder()
+                .method("GET")
+                .uri(format!("/programs/{drop_id}?wait=30000"))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let _ = tower::ServiceExt::oneshot(router_drop, req).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        handle.abort();
+        let _ = handle.await;
+    }
+
+    // Server shutdown (stop_monitoring -> events_stop) wakes in-flight ?wait= immediately
+    let router_shutdown = api.server.router();
+    let shutdown_id = id2.clone();
+    let shutdown_task = tokio::spawn(async move {
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri(format!("/programs/{shutdown_id}?wait=30000"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = tower::ServiceExt::oneshot(router_shutdown, req)
+            .await
+            .unwrap();
+        resp.status()
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    let close_at = std::time::Instant::now();
+    api.server.stop_monitoring();
+    let shutdown_status = tokio::time::timeout(std::time::Duration::from_secs(2), shutdown_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(close_at.elapsed() < std::time::Duration::from_millis(200));
+    assert_eq!(shutdown_status, StatusCode::OK);
+    api.server.stop_programs().await;
+}

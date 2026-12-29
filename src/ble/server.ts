@@ -320,6 +320,7 @@ export function createBleServer(
   };
   const programs = new Programs(controller, fanTargets);
   let streamsClosed = false;
+  const serverShutdown = new AbortController();
   const readyListeners = new Set<() => void>();
   const notifyReadyListeners = () => {
     for (const listener of [...readyListeners]) listener();
@@ -382,6 +383,7 @@ export function createBleServer(
   };
   const closeStreams = () => {
     streamsClosed = true;
+    serverShutdown.abort(new Error('Server shutting down'));
     notifyReadyListeners();
     for (const [client, keepalive] of [...sseClients]) {
       clearInterval(keepalive);
@@ -1095,12 +1097,39 @@ export function createBleServer(
       }
       const program = /^\/programs\/([^/]+)$/.exec(route);
       if (program) {
+        const id = decodeURIComponent(program[1]);
         if (request.method === 'GET') {
-          reply(200, { ok: true, result: programs.get(decodeURIComponent(program[1])) });
+          const waitParam = parsedUrl.searchParams.get('wait');
+          if (waitParam !== null) {
+            const parsedWait = /^\d+$/.test(waitParam) ? Number(waitParam) : Number.NaN;
+            if (!Number.isFinite(parsedWait) || parsedWait < 0)
+              throw new Error('wait must be a non-negative integer in milliseconds');
+            const waitMs = Math.min(parsedWait, 60_000);
+            if (waitMs > 0) {
+              request.setTimeout(0);
+              response.setTimeout(0);
+            }
+            const waitController = new AbortController();
+            const abortWait = () => waitController.abort();
+            if (cancellation.signal.aborted || serverShutdown.signal.aborted) {
+              waitController.abort();
+            } else {
+              cancellation.signal.addEventListener('abort', abortWait, { once: true });
+              serverShutdown.signal.addEventListener('abort', abortWait, { once: true });
+            }
+            try {
+              reply(200, { ok: true, result: await programs.wait(id, waitMs, waitController.signal) });
+            } finally {
+              cancellation.signal.removeEventListener('abort', abortWait);
+              serverShutdown.signal.removeEventListener('abort', abortWait);
+            }
+            return;
+          }
+          reply(200, { ok: true, result: programs.get(id) });
           return;
         }
         if (request.method === 'DELETE') {
-          reply(200, { ok: true, result: await programs.stop(decodeURIComponent(program[1])) });
+          reply(200, { ok: true, result: await programs.stop(id) });
           invalidateLiveStatus();
           return;
         }

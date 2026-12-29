@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use rumqttc::{AsyncClient, Event, Incoming, LastWill, MqttOptions, QoS, Transport};
+use rumqttc::{
+    AsyncClient, Event, Incoming, LastWill, MqttOptions, QoS, SubscribeFilter, Transport,
+};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, Semaphore, watch};
 use tokio::time::Instant;
@@ -25,7 +27,15 @@ const MQTT_MAX_CONCURRENT_COMMANDS: usize = 6;
 const MQTT_MAX_PENDING_PER_LIGHT: usize = 8;
 const MQTT_BATCH_WINDOW: Duration = Duration::from_millis(18);
 const MQTT_MAX_BATCH_TARGETS: usize = 64;
+const MQTT_SUBSCRIBE_BATCH_SIZE: usize = 64;
+const MQTT_INFLIGHT_LIMIT: u16 = 256;
+const MQTT_RECONNECT_BASE: Duration = Duration::from_millis(100);
+const MQTT_RECONNECT_MAX: Duration = Duration::from_secs(3);
 const SELF_CHANGED_GRACE: Duration = Duration::from_millis(250);
+
+fn next_reconnect_delay(current: Duration) -> Duration {
+    (current * 2).min(MQTT_RECONNECT_MAX)
+}
 
 /// Parsed Server-Sent Event frame from `/events`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,18 +66,21 @@ impl SseParser {
         }
         self.raw.extend_from_slice(chunk);
         let mut events = Vec::new();
-        while let Some(nl) = self.raw.iter().position(|&b| b == b'\n') {
-            let mut line_bytes = self.raw.drain(..=nl).collect::<Vec<u8>>();
-            if line_bytes.len() > SSE_MAX_LINE_BYTES {
+        let mut offset = 0usize;
+        while let Some(rel_nl) = self.raw[offset..].iter().position(|&b| b == b'\n') {
+            let line_len_with_nl = rel_nl + 1;
+            let line_end = offset + rel_nl;
+            let mut slice = &self.raw[offset..line_end];
+            offset = line_end + 1;
+            if line_len_with_nl > SSE_MAX_LINE_BYTES {
                 self.event_name.clear();
                 self.data_lines.clear();
                 continue;
             }
-            line_bytes.pop(); // trailing '\n'
-            if line_bytes.last() == Some(&b'\r') {
-                line_bytes.pop();
+            if slice.last() == Some(&b'\r') {
+                slice = &slice[..slice.len() - 1];
             }
-            let line = String::from_utf8_lossy(&line_bytes);
+            let line = String::from_utf8_lossy(slice);
             if line.is_empty() {
                 if !self.data_lines.is_empty() {
                     let event = if self.event_name.is_empty() {
@@ -94,6 +107,11 @@ impl SseParser {
             } else if field == "data" && self.data_lines.len() < SSE_MAX_DATA_LINES {
                 self.data_lines.push(value.to_owned());
             }
+        }
+        if offset == self.raw.len() {
+            self.raw.clear();
+        } else if offset > 0 {
+            self.raw.drain(..offset);
         }
         if self.raw.len() > SSE_MAX_LINE_BYTES {
             self.raw.clear();
@@ -763,6 +781,7 @@ where
 
     let mut mqtt_opts = MqttOptions::new(&opts.client_id, &endpoint.host, endpoint.port);
     mqtt_opts.set_keep_alive(Duration::from_secs(30));
+    mqtt_opts.set_inflight(MQTT_INFLIGHT_LIMIT);
     mqtt_opts.set_last_will(LastWill::new(
         &availability_topic,
         "offline",
@@ -816,6 +835,7 @@ where
     ));
 
     let mut announced_connect = false;
+    let mut reconnect_backoff = MQTT_RECONNECT_BASE;
     tokio::pin!(shutdown);
 
     struct DoneGuard(watch::Sender<bool>);
@@ -1083,6 +1103,7 @@ where
                         }
                     }
                     Ok(Event::Incoming(Incoming::ConnAck(_))) => {
+                        reconnect_backoff = MQTT_RECONNECT_BASE;
                         if !announced_connect {
                             announced_connect = true;
                             println!(
@@ -1115,22 +1136,36 @@ where
                                         disc_payload.to_string(),
                                     )
                                     .await;
-                                let _ = client
-                                    .subscribe(format!("{prefix}/{}/set", light.key), QoS::AtLeastOnce)
-                                    .await;
+                            }
+                            for chunk in lights.chunks(MQTT_SUBSCRIBE_BATCH_SIZE) {
+                                let filters: Vec<SubscribeFilter> = chunk
+                                    .iter()
+                                    .map(|light| {
+                                        SubscribeFilter::new(
+                                            format!("{prefix}/{}/set", light.key),
+                                            QoS::AtLeastOnce,
+                                        )
+                                    })
+                                    .collect();
+                                let _ = client.subscribe_many(filters).await;
                             }
                         });
                     }
                     Ok(_) => {}
                     Err(err) => {
-                        eprintln!("MQTT connection error: {err}; retrying...");
+                        let delay = reconnect_backoff;
+                        reconnect_backoff = next_reconnect_delay(reconnect_backoff);
+                        eprintln!(
+                            "MQTT connection error: {err}; retrying in {}ms...",
+                            delay.as_millis()
+                        );
                         let mut stop = shutdown_rx.clone();
                         tokio::select! {
                             () = &mut shutdown => {
                                 let _ = shutdown_tx.send(true);
                                 break;
                             }
-                            _ = sleep_or_shutdown(Duration::from_secs(3), &mut stop) => {}
+                            _ = sleep_or_shutdown(delay, &mut stop) => {}
                         }
                     }
                 }
@@ -2383,6 +2418,186 @@ mod tests {
 
         let _ = stop_tx.send(());
         bridge.await.unwrap().unwrap();
+        daemon_task.abort();
+    }
+
+    #[test]
+    fn sse_parser_cursor_enforces_oversized_line_guard_and_resumes_cleanly() {
+        let mut parser = SseParser::new();
+        // Oversized chunk without newline is dropped immediately
+        let huge_no_nl = vec![b'a'; SSE_MAX_LINE_BYTES + 16];
+        assert!(parser.feed_bytes(&huge_no_nl).is_empty());
+        // Valid event right after oversized drop parses cleanly
+        assert_eq!(
+            parser.feed_bytes(b"event: status\ndata: {\"ok\":true}\n\n"),
+            vec![SseEvent {
+                event: "status".into(),
+                data: "{\"ok\":true}".into(),
+            }]
+        );
+        // Oversized line WITH newline inside a mixed chunk drops only the oversized event
+        let mut mixed = Vec::with_capacity(SSE_MAX_LINE_BYTES + 128);
+        mixed.extend_from_slice(b"event: bad\ndata: ");
+        mixed.resize(SSE_MAX_LINE_BYTES + 32, b'x');
+        mixed.extend_from_slice(b"\n\nevent: changed\ndata: {\"topic\":\"status\"}\n\n");
+        assert_eq!(
+            parser.feed_bytes(&mixed),
+            vec![SseEvent {
+                event: "changed".into(),
+                data: "{\"topic\":\"status\"}".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn mqtt_reconnect_backoff_doubles_and_caps_at_3000ms() {
+        let mut d = MQTT_RECONNECT_BASE;
+        let mut seq = Vec::new();
+        for _ in 0..8 {
+            seq.push(d.as_millis());
+            d = next_reconnect_delay(d);
+        }
+        assert_eq!(seq, vec![100, 200, 400, 800, 1600, 3000, 3000, 3000]);
+    }
+
+    #[tokio::test]
+    async fn mqtt_bridge_batches_subscribe_many_at_64_and_reconnects_quickly_after_drop() {
+        // 1. N=70 lights -> exactly 2 SUBSCRIBE packets (64 + 6 = 70 topics)
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let broker_port = listener.local_addr().unwrap().port();
+        let sub_packet_sizes = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+        let sizes_bg = sub_packet_sizes.clone();
+        let (conn_tx, mut conn_rx) = mpsc::unbounded_channel::<usize>();
+        let drop_first = Arc::new(Notify::new());
+        let drop_bg = drop_first.clone();
+
+        let broker_task = tokio::spawn(async move {
+            let mut conn_num = 0usize;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                conn_num += 1;
+                let idx = conn_num;
+                let sizes = sizes_bg.clone();
+                let conn_tx = conn_tx.clone();
+                let drop_bg = drop_bg.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 8192];
+                    loop {
+                        tokio::select! {
+                            () = drop_bg.notified(), if idx == 1 => {
+                                drop(stream);
+                                return;
+                            }
+                            read = stream.read(&mut tmp) => {
+                                let Ok(n) = read else { return };
+                                if n == 0 { return; }
+                                buf.extend_from_slice(&tmp[..n]);
+                                while buf.len() >= 2 {
+                                    let hdr = buf[0];
+                                    let mut mult = 1usize;
+                                    let mut rem = 0usize;
+                                    let mut pos = 1usize;
+                                    let mut ok = false;
+                                    while pos < buf.len() && pos < 5 {
+                                        let b = buf[pos];
+                                        pos += 1;
+                                        rem += ((b & 0x7f) as usize) * mult;
+                                        if (b & 0x80) == 0 { ok = true; break; }
+                                        mult *= 128;
+                                    }
+                                    if !ok || pos + rem > buf.len() { break; }
+                                    let body = buf[pos..pos + rem].to_vec();
+                                    buf.drain(..pos + rem);
+                                    let ptype = hdr >> 4;
+                                    if ptype == 1 {
+                                        let _ = stream.write_all(&[0x20, 0x02, 0x00, 0x00]).await;
+                                        let _ = conn_tx.send(idx);
+                                    } else if ptype == 3 {
+                                        let qos = ((hdr & 0x0f) >> 1) & 0x03;
+                                        let tlen = u16::from_be_bytes([body[0], body[1]]) as usize;
+                                        if qos == 1 && 2 + tlen + 2 <= body.len() {
+                                            let pid = [body[2 + tlen], body[3 + tlen]];
+                                            let _ = stream.write_all(&[0x40, 0x02, pid[0], pid[1]]).await;
+                                        }
+                                    } else if ptype == 8 {
+                                        let pid = [body[0], body[1]];
+                                        let mut p = 2;
+                                        let mut count = 0usize;
+                                        while p + 2 <= body.len() {
+                                            let tl = u16::from_be_bytes([body[p], body[p + 1]]) as usize;
+                                            p += 2 + tl + 1;
+                                            count += 1;
+                                        }
+                                        if idx == 1 {
+                                            sizes.lock().unwrap().push(count);
+                                        }
+                                        let mut ack = vec![0x90];
+                                        ack.extend_from_slice(&encode_rem_len(2 + count));
+                                        ack.extend_from_slice(&pid);
+                                        ack.extend(std::iter::repeat_n(0x01u8, count));
+                                        let _ = stream.write_all(&ack).await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let state = MockDaemonState::new(70, true);
+        let (daemon_port, daemon_task) = spawn_mock_daemon(state).await;
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let bridge = tokio::spawn(run_mqtt_bridge_until(
+            MqttBridgeOptions {
+                broker: format!("127.0.0.1:{broker_port}"),
+                username: None,
+                password: None,
+                client_id: "test-sub-reconn".into(),
+                topic_prefix: "amaran".into(),
+                discovery_prefix: "homeassistant".into(),
+                poll_seconds: 60,
+                ble_url: format!("http://127.0.0.1:{daemon_port}"),
+                ble_api_key: None,
+            },
+            async move {
+                let _ = stop_rx.await;
+            },
+        ));
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), conn_rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            1
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sub_packet_sizes.lock().unwrap().iter().sum::<usize>() < 70 {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(*sub_packet_sizes.lock().unwrap(), vec![64, 6]);
+
+        // 2. Drop broker connection -> exponential backoff reconnects in ~100ms (well under 1s, not 3s!)
+        let dropped_at = Instant::now();
+        drop_first.notify_waiters();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), conn_rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            2
+        );
+        assert!(
+            dropped_at.elapsed() < Duration::from_millis(800),
+            "expected fast ~100ms reconnect, got {:?}",
+            dropped_at.elapsed()
+        );
+
+        let _ = stop_tx.send(());
+        bridge.await.unwrap().unwrap();
+        broker_task.abort();
         daemon_task.abort();
     }
 }

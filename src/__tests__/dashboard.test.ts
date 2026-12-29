@@ -2558,4 +2558,590 @@ describe('dashboard rendering optimizations', () => {
     expect(bodyHtml).toContain('→50%');
     expect(vm.getElement('sun-times-grid').innerHTML).toContain(expectedClock);
   });
+
+  it('skips full-fleet refreshStatus on read-only/metadata/settings/fan buttons, parallelizes boot & power settle, and guards live capture intervals', async () => {
+    const createRichVm = (initialTab: 'lights' | 'circadian' = 'lights') => {
+      const elements = new Map<string, Record<string, unknown>>();
+      const getElement = (id: string) => {
+        let el = elements.get(id);
+        if (!el) {
+          el = {
+            id,
+            value: '',
+            checked: false,
+            min: '0',
+            max: '100',
+            step: '1',
+            disabled: false,
+            hidden: false,
+            textContent: '',
+            innerHTML: '',
+            className: '',
+            dataset: {},
+            children: [],
+            options: [],
+            style: { setProperty: () => undefined, background: '' },
+            classList: { add: () => undefined, remove: () => undefined },
+            setAttribute: () => undefined,
+            getAttribute: () => null,
+            removeAttribute: () => undefined,
+            hasAttribute: () => false,
+            append: (...ns: unknown[]) => {
+              for (const n of ns) {
+                if (n && typeof n === 'object') (n as Record<string, unknown>).parentNode = el;
+                (el?.children as unknown[]).push(n);
+              }
+            },
+            get firstElementChild() {
+              return (el?.children as unknown[])[0] ?? null;
+            },
+            replaceChildren: (...ns: unknown[]) => {
+              if (el) el.children = [...ns];
+            },
+            addEventListener: () => undefined,
+            querySelector: () => null,
+            querySelectorAll: () => [],
+            getContext: () => ({
+              drawImage: () => undefined,
+              getImageData: () => ({ data: new Uint8ClampedArray(64 * 36 * 4).fill(128) }),
+            }),
+            play: async () => undefined,
+          };
+          if (id === 'brightness') el.value = '50';
+          else if (id === 'kelvin' || id === 'kelvin-range') el.value = '4000';
+          else if (id === 'cct-brightness') el.value = '50';
+          else if (id === 'gm') el.value = '0';
+          else if (id === 'hue' || id === 'hue-range') el.value = '120';
+          else if (id === 'saturation') el.value = '100';
+          else if (id === 'hsi-brightness') el.value = '50';
+          else if (id === 'collection') el.value = 'scenes';
+          else if (id === 'saved-key') el.value = 'warm';
+          else if (id === 'group-id') el.value = 'group:1';
+          else if (id === 'group-name') el.value = 'Key';
+          else if (id === 'group-member') el.value = 'ray';
+          else if (id === 'hold-minutes') el.value = '30';
+          else if (id === 'fan-mode') {
+            el.options = [
+              { value: 'smart', textContent: 'smart' },
+              { value: 'silent', textContent: 'silent' },
+            ];
+            el.value = 'silent';
+          } else if (id === 'effect') {
+            el.options = [{ value: 'fire', textContent: 'fire' }];
+            el.value = 'fire';
+          } else if (id === 'effect-tint') el.value = 'white';
+          else if (id === 'setting-title') el.value = 'Studio';
+          else if (id === 'setting-font') el.value = 'system';
+          else if (id === 'setting-refresh') el.value = '10';
+          else if (id === 'setting-transition') el.value = '2';
+          else if (id === 'setting-order') el.value = 'ray,desk';
+          else if (id === 'setting-labels') el.value = '{}';
+          else if (id === 'database-path') el.value = '/tmp/db.sqlite';
+          else if (id === 'media-seconds') el.value = '10';
+          else if (id === 'media-max') el.value = '80';
+          elements.set(id, el);
+        }
+        return el;
+      };
+
+      const powerBtn = {
+        dataset: { power: 'off' },
+        onclick: undefined as undefined | (() => Promise<void>),
+      };
+      const tabs = ['lights', 'circadian', 'create', 'system'].map((t) => ({
+        id: '',
+        dataset: { tab: t },
+        tabIndex: 0,
+        setAttribute: () => undefined,
+        focus: () => undefined,
+        onclick: undefined as undefined | (() => void),
+        onkeydown: undefined as undefined | (() => void),
+      }));
+      const panels = ['always', 'lights', 'circadian', 'create', 'system'].map((p) => ({
+        id: '',
+        dataset: { panel: p },
+        hidden: false,
+        setAttribute: () => undefined,
+      }));
+      const docRoot = { dataset: { view: initialTab, font: 'system' } };
+      const routes: Array<{ route: string; method: string }> = [];
+      let inFlightBoot = 0;
+      let peakParallelBoot = 0;
+      const bootGates: Array<() => void> = [];
+      const sampleGates: Array<() => void> = [];
+      const intervals: Array<() => Promise<void> | void> = [];
+
+      const lights = sampleHealth().lights;
+      const statusPayload = sampleStatus();
+      const circadianPayload = sampleCircadian();
+
+      const fetch = vi.fn(async (route: string, init?: { method?: string; body?: string }) => {
+        const base = route.split('?')[0];
+        const method = init?.method ?? 'GET';
+        routes.push({ route: base, method });
+
+        if (base === '/dashboard/settings' || base === '/dashboard/status-cache' || base === '/health') {
+          if (
+            method === 'GET' &&
+            bootGates.length < 3 &&
+            routes.filter((r) => r.route === '/dashboard/auth').length === 1
+          ) {
+            inFlightBoot++;
+            peakParallelBoot = Math.max(peakParallelBoot, inFlightBoot);
+            await new Promise<void>((resolve) => {
+              bootGates.push(resolve);
+              if (bootGates.length === 3) {
+                for (const release of bootGates) release();
+              }
+            });
+            inFlightBoot--;
+          }
+        }
+        if (base.endsWith('/sample')) {
+          await new Promise<void>((resolve) => sampleGates.push(resolve));
+          return { ok: true, json: async () => ({ ok: true, result: { accepted: true } }) };
+        }
+        if (base === '/dashboard/auth') {
+          return { ok: true, json: async () => ({ ok: true, result: { authRequired: false } }) };
+        }
+        if (base === '/dashboard/settings') {
+          const posted = method === 'POST' && init?.body ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+          return {
+            ok: true,
+            json: async () => ({
+              ok: true,
+              result: {
+                title: 'Studio',
+                font: 'system',
+                refreshSeconds: 10,
+                defaultTransitionSeconds: 2,
+                fixtureOrder: ['ray', 'desk'],
+                fixtureLabels: {},
+                ...posted,
+              },
+            }),
+          };
+        }
+        if (base === '/health') {
+          return {
+            ok: true,
+            json: async () => ({
+              ok: true,
+              connected: true,
+              connection: { state: 'connected' },
+              features: { automaticCctBatch: true, presetBatchRecall: true },
+              lights,
+              groups: [],
+            }),
+          };
+        }
+        if (base === '/dashboard/status-cache' || base === '/dashboard/status') {
+          return { ok: true, json: async () => ({ ok: true, verified: true, result: structuredClone(statusPayload) }) };
+        }
+        if (base === '/dashboard/circadian') {
+          return { ok: true, json: async () => ({ ok: true, result: structuredClone(circadianPayload) }) };
+        }
+        if (base === '/fans') {
+          const modeName = method === 'POST' ? 'silent' : 'low';
+          const speed = method === 'POST' ? 600 : 900;
+          return {
+            ok: true,
+            json: async () => ({
+              ok: true,
+              verified: true,
+              result: {
+                states: {
+                  ray: { mode: 7, modeName, speed, temperature: 36, supported: { smart: true, silent: true } },
+                  desk: { mode: 7, modeName, speed, temperature: 39, supported: { smart: true, silent: true } },
+                },
+              },
+            }),
+          };
+        }
+        if (base === '/overrides') {
+          return { ok: true, json: async () => ({ ok: true, result: { ray: 0, desk: 0 } }) };
+        }
+        if (base === '/programs' && method === 'POST') {
+          return { ok: true, json: async () => ({ ok: true, result: { id: 'job-1', state: 'running' } }) };
+        }
+        if (base === '/auto-cct') {
+          return {
+            ok: true,
+            json: async () => ({
+              ok: true,
+              verified: true,
+              result: {
+                results: {
+                  ray: { skipped: false, strategy: 'cct', state: statusPayload.lighting.ray },
+                  desk: { skipped: false, strategy: 'cct', state: statusPayload.lighting.desk },
+                },
+              },
+            }),
+          };
+        }
+        return { ok: true, json: async () => ({ ok: true, verified: true, result: { ok: true } }) };
+      });
+
+      const storage = new Map<string, string>([['amaran-tab', initialTab]]);
+      const locationObj = { hash: `#${initialTab}` };
+      const makeStub = (tag: string, attrs: Record<string, string> = {}) => {
+        const attrMap = new Map(Object.entries(attrs));
+        let html = '';
+        const node: Record<string, unknown> = {
+          tag,
+          type: '',
+          value: attrs.value ?? '',
+          checked: false,
+          min: attrs.min ?? '0',
+          max: attrs.max ?? '100',
+          step: attrs.step ?? '1',
+          disabled: false,
+          hidden: false,
+          textContent: '',
+          className: attrs.class ?? '',
+          dataset: {},
+          children: [] as Record<string, unknown>[],
+          style: { setProperty: () => undefined, background: '' },
+          setAttribute: (k: string, v: string) => attrMap.set(k, String(v)),
+          getAttribute: (k: string) => attrMap.get(k) ?? null,
+          removeAttribute: (k: string) => attrMap.delete(k),
+          hasAttribute: (k: string) => attrMap.has(k),
+          append: (...ns: Record<string, unknown>[]) => {
+            for (const n of ns) {
+              n.parentNode = node;
+              (node.children as Record<string, unknown>[]).push(n);
+            }
+          },
+          get firstElementChild() {
+            return (node.children as Record<string, unknown>[])[0] ?? null;
+          },
+          remove: () => {
+            const parent = node.parentNode as { children?: unknown[] } | undefined;
+            if (parent?.children) {
+              const idx = parent.children.indexOf(node);
+              if (idx !== -1) parent.children.splice(idx, 1);
+            }
+            node.parentNode = undefined;
+          },
+          addEventListener: () => undefined,
+          querySelector(sel: string) {
+            return (node.querySelectorAll as (s: string) => Record<string, unknown>[])(sel)[0] ?? null;
+          },
+          querySelectorAll(sel: string) {
+            const out: Record<string, unknown>[] = [];
+            const parts = sel.split(',').map((s) => s.trim());
+            const visit = (parent: Record<string, unknown>) => {
+              for (const child of (parent.children as Record<string, unknown>[]) ?? []) {
+                for (const part of parts) {
+                  if (part.startsWith('[') && part.endsWith(']')) {
+                    if ((child.hasAttribute as (k: string) => boolean)(part.slice(1, -1))) {
+                      out.push(child);
+                      break;
+                    }
+                  } else if (part.startsWith('.')) {
+                    if (
+                      String(child.className ?? '')
+                        .split(/\s+/)
+                        .includes(part.slice(1))
+                    ) {
+                      out.push(child);
+                      break;
+                    }
+                  } else if (child.tag === part) {
+                    out.push(child);
+                    break;
+                  }
+                }
+                visit(child);
+              }
+            };
+            visit(node);
+            return out;
+          },
+        };
+        Object.defineProperty(node, 'innerHTML', {
+          get: () => html,
+          set: (val: string) => {
+            html = String(val);
+            if (tag === 'article' && html.includes('data-card-brightness')) {
+              const controls = makeStub('div', { class: 'card-controls' });
+              (controls.append as (...ns: Record<string, unknown>[]) => void)(
+                makeStub('input', { 'data-card-brightness': '', min: '0', max: '100', step: '1', value: '0' }),
+                makeStub('output', { 'data-card-brightness-output': '' }),
+                makeStub('input', { 'data-card-lux-target': '', min: '0', max: '1', step: '1', value: '0' }),
+                makeStub('output', { 'data-card-lux-output': '' }),
+                makeStub('input', { 'data-card-kelvin': '', min: '2500', max: '7500', step: '100', value: '3200' }),
+                makeStub('output', { 'data-card-kelvin-output': '' })
+              );
+              const cw = makeStub('label', { 'data-card-circadian-wrap': '' });
+              (cw.append as (...ns: Record<string, unknown>[]) => void)(
+                makeStub('input', { 'data-card-circadian-follow': '' }),
+                makeStub('span', { 'data-card-circadian-label': '' })
+              );
+              const metrics = makeStub('p', { 'data-card-metrics': '' });
+              (metrics.append as (...ns: Record<string, unknown>[]) => void)(
+                makeStub('strong', { 'data-card-lux': '' }),
+                makeStub('span', { 'data-card-fan': '' })
+              );
+              const away = makeStub('div', { 'data-card-away': '' });
+              (away.append as (...ns: Record<string, unknown>[]) => void)(
+                makeStub('button', { 'data-card-reconnect': '' }),
+                makeStub('button', { 'data-card-force-reconnect': '' })
+              );
+              const footer = makeStub('div', { 'data-card-footer': '' });
+              (footer.append as (...ns: Record<string, unknown>[]) => void)(
+                makeStub('button', { 'data-card-disconnect': '' })
+              );
+              node.children = [
+                makeStub('span', { 'data-card-swatch': '' }),
+                makeStub('h3', { 'data-card-name': '' }),
+                makeStub('p', { 'data-card-meta': '' }),
+                makeStub('button', { 'data-card-power': '' }),
+                makeStub('p', { 'data-card-summary': '' }),
+                metrics,
+                cw,
+                controls,
+                away,
+                footer,
+              ];
+            }
+          },
+        });
+        return node;
+      };
+      const context = createContext({
+        document: {
+          title: '',
+          documentElement: docRoot,
+          body: {},
+          activeElement: null,
+          hidden: false,
+          getElementById: getElement,
+          createElement: (tag: string) => makeStub(tag),
+          querySelectorAll: (sel: string) => {
+            if (sel === '[data-power]') return [powerBtn];
+            if (sel === '[data-tab]') return tabs;
+            if (sel === '[data-panel]') return panels;
+            return [];
+          },
+          addEventListener: () => undefined,
+        },
+        window: { addEventListener: () => undefined },
+        location: locationObj,
+        history: {
+          replaceState: (_s: unknown, _t: string, u: string) => {
+            locationObj.hash = u;
+          },
+        },
+        localStorage: {
+          getItem: (k: string) => storage.get(k) ?? null,
+          setItem: (k: string, v: string) => storage.set(k, String(v)),
+        },
+        navigator: {
+          mediaDevices: {
+            getUserMedia: async () => ({ getTracks: () => [{ stop: () => undefined }] }),
+          },
+        },
+        AudioContext: class {
+          createMediaStreamSource() {
+            return { connect: () => undefined };
+          }
+          createAnalyser() {
+            return {
+              fftSize: 64,
+              getFloatTimeDomainData: (arr: Float32Array) => arr.fill(0.25),
+            };
+          }
+          async close() {
+            return undefined;
+          }
+        },
+        Float32Array,
+        fetch,
+        AbortSignal,
+        URLSearchParams,
+        Date,
+        Intl,
+        setTimeout,
+        clearTimeout,
+        setInterval: (fn: () => Promise<void> | void) => {
+          intervals.push(fn);
+          return intervals.length;
+        },
+        clearInterval: () => undefined,
+        console: { log: () => undefined, error: () => undefined, warn: () => undefined },
+      });
+
+      new Script(dashboardJs).runInContext(context);
+      const run = <T = unknown>(code: string): T => new Script(code).runInContext(context) as T;
+      return {
+        getElement,
+        powerBtn,
+        routes,
+        sampleGates,
+        intervals,
+        getPeakParallelBoot: () => peakParallelBoot,
+        run,
+      };
+    };
+
+    // 1. Parallel boot on 'lights' tab: settings + status-cache + health run concurrently,
+    //    /overrides runs once (not twice), and /dashboard/circadian runs in background for always-visible card settings.
+    const lightsVm = createRichVm('lights');
+    await vi.waitFor(() => expect(lightsVm.run('typeof settings')).toBe('object'));
+    await vi.waitFor(() => expect(lightsVm.routes.some((r) => r.route === '/overrides')).toBe(true));
+    await vi.waitFor(() => expect(lightsVm.routes.some((r) => r.route === '/dashboard/circadian')).toBe(true));
+    expect(lightsVm.getPeakParallelBoot()).toBe(3);
+    expect(lightsVm.routes.filter((r) => r.route === '/overrides')).toHaveLength(1);
+    expect(lightsVm.routes.filter((r) => r.route === '/dashboard/circadian')).toHaveLength(1);
+
+    // 2. Selective act() refresh: all 26 read-only/metadata/settings/override/fan buttons do 0 /dashboard/status polls!
+    const noRefreshButtons = [
+      'saved-list',
+      'saved-show',
+      'saved-save',
+      'saved-update',
+      'saved-delete',
+      'group-list',
+      'group-create',
+      'group-rename',
+      'group-add',
+      'group-remove',
+      'group-delete',
+      'group-native-enable',
+      'group-native-sync',
+      'group-native-disable',
+      'jobs-list',
+      'override-status',
+      'hold',
+      'product-info',
+      'mesh-inspect',
+      'mesh-discover',
+      'desktop-preview',
+      'desktop-apply',
+      'mesh-import-keys',
+      'save-settings',
+      'fan-info',
+      'set-fan',
+    ];
+    for (const id of noRefreshButtons) {
+      lightsVm.routes.length = 0;
+      await (lightsVm.getElement(id).onclick as () => Promise<void>)();
+      expect(
+        lightsVm.routes.filter((r) => r.route === '/dashboard/status'),
+        `button #${id} must not poll /dashboard/status`
+      ).toHaveLength(0);
+    }
+
+    // #fan-info and #set-fan updated status.fans directly without /dashboard/status!
+    expect(lightsVm.run<string>('status.fans.ray.modeName')).toBe('silent');
+    expect(lightsVm.run<number>('status.fans.ray.speed')).toBe(600);
+    lightsVm.routes.length = 0;
+    await (lightsVm.getElement('fan-info').onclick as () => Promise<void>)();
+    expect(lightsVm.run<string>('status.fans.ray.modeName')).toBe('low');
+    expect(lightsVm.run<number>('status.fans.ray.speed')).toBe(900);
+    expect(lightsVm.routes.filter((r) => r.route === '/dashboard/status')).toHaveLength(0);
+
+    // An older in-flight /dashboard/status poll started BEFORE #set-fan / applyFanStates must NOT clobber newer fan state!
+    lightsVm.run(`
+      const staleStartLightRev = { ...lightRevision };
+      const staleStartFanRev = { ...fanRevision };
+      applyFanStates({
+        ray: { mode: 7, modeName: 'silent', speed: 650, temperature: 35, supported: { smart: true, silent: true } },
+      });
+      const stalePolled = {
+        ...status,
+        fans: {
+          ...status.fans,
+          ray: { mode: 1, modeName: 'smart', speed: 1500, temperature: 44, supported: { smart: true, silent: true } },
+        },
+      };
+      status = mergePolledStatus(stalePolled, staleStartLightRev, staleStartFanRev);
+    `);
+    expect(lightsVm.run<string>('status.fans.ray.modeName')).toBe('silent');
+    expect(lightsVm.run<number>('status.fans.ray.speed')).toBe(650);
+
+    // #save-settings updates fixtureLabels on #fixture-cards immediately with zero /dashboard/status polls!
+    lightsVm.routes.length = 0;
+    lightsVm.getElement('setting-labels').value = JSON.stringify({ ray: 'Key Light' });
+    await (lightsVm.getElement('save-settings').onclick as () => Promise<void>)();
+    expect(lightsVm.routes.filter((r) => r.route === '/dashboard/status')).toHaveLength(0);
+    const firstCard = (lightsVm.getElement('fixture-cards').children as Array<Record<string, unknown>>)[0];
+    const cardName = (firstCard.querySelector as (sel: string) => Record<string, unknown> | null)('[data-card-name]');
+    expect(cardName?.textContent).toBe('Key Light');
+
+    // Lighting-mutating buttons STILL refresh /dashboard/status!
+    for (const id of ['set-brightness', 'set-cct', 'saved-recall']) {
+      lightsVm.routes.length = 0;
+      await (lightsVm.getElement(id).onclick as () => Promise<void>)();
+      expect(
+        lightsVm.routes.filter((r) => r.route === '/dashboard/status'),
+        `lighting button #${id} must refresh /dashboard/status`
+      ).toHaveLength(1);
+    }
+
+    // 3. Stale circadian state (circadianFetchDirty = true) refreshes /dashboard/circadian before #resume!
+    lightsVm.run('circadianFetchDirty = true;');
+    lightsVm.routes.length = 0;
+    await (lightsVm.getElement('resume').onclick as () => Promise<void>)();
+    expect(lightsVm.routes.some((r) => r.route === '/dashboard/circadian')).toBe(true);
+    expect(lightsVm.routes.some((r) => r.route === '/auto-cct')).toBe(true);
+
+    // 4. [data-power] settles slider writes concurrently across targets and waits for all before posting power!
+    lightsVm.run(`
+      globalThis.__settleStarts = [];
+      globalThis.__settleGates = {};
+      settleSliderWrites = (key) => {
+        globalThis.__settleStarts.push(key);
+        return new Promise((resolve) => {
+          globalThis.__settleGates[key] = resolve;
+        });
+      };
+    `);
+    lightsVm.routes.length = 0;
+    const powerDone = lightsVm.powerBtn.onclick?.();
+    await Promise.resolve();
+    expect(lightsVm.run<string[]>('globalThis.__settleStarts')).toEqual(['ray', 'desk']);
+    expect(lightsVm.routes.some((r) => r.route === '/batch')).toBe(false);
+    lightsVm.run('globalThis.__settleGates.ray();');
+    await Promise.resolve();
+    expect(lightsVm.routes.some((r) => r.route === '/batch')).toBe(false);
+    lightsVm.run('globalThis.__settleGates.desk();');
+    await powerDone;
+    expect(lightsVm.routes.some((r) => r.route === '/batch')).toBe(true);
+
+    // 5. startCamera() and startMicrophone() drop overlapping interval ticks while a POST is in flight!
+    lightsVm.intervals.length = 0;
+    lightsVm.sampleGates.length = 0;
+    await lightsVm.run<Promise<void>>('startCamera()');
+    const camTick = lightsVm.intervals.at(-1);
+    expect(camTick).toBeDefined();
+    const firstCam = camTick?.();
+    await Promise.resolve();
+    // Fire two overlapping ticks while the first POST is still pending
+    await camTick?.();
+    await camTick?.();
+    expect(lightsVm.sampleGates).toHaveLength(1);
+    lightsVm.sampleGates.shift()?.();
+    await firstCam;
+    // Once finished, next tick sends again
+    const secondCam = camTick?.();
+    await Promise.resolve();
+    expect(lightsVm.sampleGates).toHaveLength(1);
+    lightsVm.sampleGates.shift()?.();
+    await secondCam;
+
+    lightsVm.intervals.length = 0;
+    lightsVm.sampleGates.length = 0;
+    await lightsVm.run<Promise<void>>('startMicrophone()');
+    const micTick = lightsVm.intervals.at(-1);
+    expect(micTick).toBeDefined();
+    const firstMic = micTick?.();
+    await Promise.resolve();
+    await micTick?.();
+    await micTick?.();
+    expect(lightsVm.sampleGates).toHaveLength(1);
+    lightsVm.sampleGates.shift()?.();
+    await firstMic;
+  });
 });

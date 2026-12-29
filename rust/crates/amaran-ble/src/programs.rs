@@ -165,6 +165,53 @@ impl Programs {
         Ok(self.job(id)?.status())
     }
 
+    pub async fn wait(
+        &self,
+        id: &str,
+        wait_ms: u64,
+        cancel: Option<&Signal>,
+        mut stop: Option<watch::Receiver<bool>>,
+    ) -> Result<ProgramStatus> {
+        let job = self.job(id)?;
+        let wait_ms = wait_ms.min(60_000);
+        if wait_ms == 0
+            || !job.status().state.active()
+            || cancel.is_some_and(Signal::is_aborted)
+            || stop.as_ref().is_some_and(|rx| *rx.borrow())
+        {
+            return Ok(job.status());
+        }
+        let mut done = job.done.clone();
+        let sleep = tokio::time::sleep(Duration::from_millis(wait_ms));
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                biased;
+                _ = done.wait_for(|finished| *finished) => break,
+                () = async {
+                    if let Some(signal) = cancel {
+                        signal.cancelled().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => break,
+                changed = async {
+                    if let Some(rx) = stop.as_mut() {
+                        rx.changed().await
+                    } else {
+                        std::future::pending().await
+                    }
+                } => {
+                    if changed.is_err() || stop.as_ref().is_some_and(|rx| *rx.borrow()) {
+                        break;
+                    }
+                }
+                () = &mut sleep => break,
+            }
+        }
+        Ok(job.status())
+    }
+
     pub async fn start(&self, value: &Value) -> Result<ProgramStatus> {
         if self.registry.lock().unwrap().closed {
             return Err(BleError::msg("Program manager is stopping"));

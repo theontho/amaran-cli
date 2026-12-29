@@ -53,6 +53,7 @@ const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; conn
 const GZIP_MIN_BYTES: usize = 1024;
 const DASHBOARD_READBACK_TIMEOUT_MS: u64 = 2000;
 const MAX_HEALTH_WAIT_MS: u64 = 60_000;
+const MAX_PROGRAM_WAIT_MS: u64 = 60_000;
 /// Maximum age of a live status snapshot served when a `/dashboard/status` poll
 /// hits the 2 s HTTP wait while the BLE queue is busy (e.g. during a circadian tick).
 const DASHBOARD_FRESH_STATUS_MS: u64 = 15_000;
@@ -1704,7 +1705,7 @@ async fn dispatch(
             return ok_status(StatusCode::ACCEPTED, status);
         }
     }
-    if let Some(parts) = captures(route, "/programs/") {
+    if let Some(parts) = captures(route_path, "/programs/") {
         if let ([id, "sample"], true) = (parts.as_slice(), post)
             && !id.is_empty()
         {
@@ -1718,7 +1719,20 @@ async fn dispatch(
             && !id.is_empty()
         {
             if get {
-                return ok(state.programs.get(&decode_component(id)?)?);
+                let id = decode_component(id)?;
+                let params = parse_query_params(route_query)?;
+                if let Some(raw_wait) = params.get("wait") {
+                    let parsed: u64 = raw_wait.parse().map_err(|_| {
+                        BleError::msg("wait must be a non-negative integer in milliseconds")
+                    })?;
+                    let wait_ms = parsed.min(MAX_PROGRAM_WAIT_MS);
+                    let stop = state.events_stop.subscribe();
+                    return ok(state
+                        .programs
+                        .wait(&id, wait_ms, Some(signal), Some(stop))
+                        .await?);
+                }
+                return ok(state.programs.get(&id)?);
             }
             if delete {
                 return ok(state.programs.stop(&decode_component(id)?).await?);
