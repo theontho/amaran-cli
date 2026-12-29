@@ -1,0 +1,15 @@
+{
+  "agents_md": "AGENTS.md",
+  "skills_dirs": [
+    ".agents/skills"
+  ],
+  "rules_dirs": [
+    ".agent/rules"
+  ],
+  "tools": [],
+  "system_overlay": null,
+  "default_model": "gemini-4-carbon-medium",
+  "workers": 3,
+  "print_timeout_seconds": 210,
+  "results_dir": "evals/agent-eval/results"
+}

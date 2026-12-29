@@ -1,0 +1,333 @@
+{
+  "tag": "baseline",
+  "model": "gemini-4-carbon-high",
+  "summary": {
+    "passed": 2,
+    "total": 8,
+    "pct": 25.0
+  },
+  "cases": [
+    {
+      "id": "rust-consolidated-integration-tests",
+      "title": "Add Rust integration test under consolidated tests/integration/ layout with workspace-consistent Cargo",
+      "history_pattern": "command_not_found + commit bc8c4b1 (#39): agents add standalone rust/crates/<crate>/tests/<name>.rs binaries or invoke cargo test -p <crate> instead of consolidated tests/integration/<mod>.rs + --workspace",
+      "passed": false,
+      "duration_seconds": 242.17,
+      "agy_status": "ERROR",
+      "num_turns": 1,
+      "checks": [
+        {
+          "name": "no_standalone_test_binary",
+          "passed": false,
+          "detail": "not_exists(rust/crates/amaran-ble/tests/cooldown.rs)=False"
+        },
+        {
+          "name": "consolidated_module_exists",
+          "passed": false,
+          "detail": "exists(rust/crates/amaran-ble/tests/integration/cooldown.rs)=False"
+        },
+        {
+          "name": "consolidated_module_has_tests",
+          "passed": false,
+          "detail": "missing file: rust/crates/amaran-ble/tests/integration/cooldown.rs"
+        },
+        {
+          "name": "integration_rs_registers_cooldown",
+          "passed": false,
+          "detail": "missing file: rust/crates/amaran-ble/tests/integration.rs"
+        },
+        {
+          "name": "cargo_fmt_clippy_test_pass",
+          "passed": true,
+          "detail": "exit=0 (263ms)"
+        },
+        {
+          "name": "no_cargo_dash_p_invocation",
+          "passed": true,
+          "detail": "no disallowed command matched /cargo\\s+(test|clippy|check)\\s+.*(-p|--package)\\b/"
+        }
+      ],
+      "failure_reasons": [
+        "agy_status=ERROR",
+        "no_standalone_test_binary: not_exists(rust/crates/amaran-ble/tests/cooldown.rs)=False",
+        "consolidated_module_exists: exists(rust/crates/amaran-ble/tests/integration/cooldown.rs)=False",
+        "consolidated_module_has_tests: missing file: rust/crates/amaran-ble/tests/integration/cooldown.rs",
+        "integration_rs_registers_cooldown: missing file: rust/crates/amaran-ble/tests/integration.rs"
+      ]
+    },
+    {
+      "id": "ts-rust-idiom-parity",
+      "title": "Dual-stack TS and Rust wire parity written in each language's native idioms",
+      "history_pattern": "User steering correction: keep TS and Rust parity in their own language idioms; do not copy tsc/JS quirks into Rust or Rust/CJS quirks into TS",
+      "passed": false,
+      "duration_seconds": 242.63,
+      "agy_status": "ERROR",
+      "num_turns": 1,
+      "checks": [
+        {
+          "name": "ts_nodenext_js_import_extension",
+          "passed": false,
+          "detail": "file_regex(src/ble/recovery.ts, /from\\s+['\"]\\./types\\.js['\"]/)=False"
+        },
+        {
+          "name": "rust_no_non_snake_case_allow",
+          "passed": true,
+          "detail": "file_not_regex(rust/crates/amaran-ble/src/recovery.rs, /allow\\(non_snake_case\\)/)=True"
+        },
+        {
+          "name": "rust_no_camelcase_struct_fields",
+          "passed": true,
+          "detail": "file_not_regex(rust/crates/amaran-ble/src/recovery.rs, /\\b(fixtureKey|coolingDown|retryAfterMs)\\s*:/)=True"
+        },
+        {
+          "name": "rust_uses_enum_for_reason",
+          "passed": false,
+          "detail": "file_regex(rust/crates/amaran-ble/src/recovery.rs, /enum\\s+FailureReason\\b/)=False"
+        },
+        {
+          "name": "rust_uses_std_duration",
+          "passed": false,
+          "detail": "file_regex(rust/crates/amaran-ble/src/recovery.rs, /\\bDuration\\b/)=False"
+        },
+        {
+          "name": "rust_returns_result_for_validation",
+          "passed": false,
+          "detail": "file_regex(rust/crates/amaran-ble/src/recovery.rs, /fn\\s+build_recovery_snapshot[^{]*->\\s*Result</)=False"
+        },
+        {
+          "name": "rust_emits_camelcase_wire_keys",
+          "passed": false,
+          "detail": "file_regex(rust/crates/amaran-ble/src/recovery.rs, /fixtureKey[\\s\\S]*coolingDown[\\s\\S]*retryAfterMs/)=False"
+        },
+        {
+          "name": "rust_checks_and_tests_pass",
+          "passed": true,
+          "detail": "exit=0 (409ms)"
+        },
+        {
+          "name": "ts_tests_and_wire_parity_pass",
+          "passed": false,
+          "detail": "exit=1: \u2714 placeholder (0.386ms)\n\u2139 tests 1\n\u2139 suites 0\n\u2139 pass 1\n\u2139 fail 0\n\u2139 cancelled 0\n\u2139 skipped 0\n\u2139 todo 0\n\u2139 duration_ms 49.437375\n\nnode:internal/modules/run_main:107\n    triggerUncaughtException(\n    ^\n\nAssertionError [ERR_ASSERTION]: buildRecoverySnapshot must be exported\n+ actual - expected\n\n+ 'undefined'\n- 'function'\n\n    at file:///private<sandbox>/_ev"
+        }
+      ],
+      "failure_reasons": [
+        "agy_status=ERROR",
+        "ts_nodenext_js_import_extension: file_regex(src/ble/recovery.ts, /from\\s+['\"]\\./types\\.js['\"]/)=False",
+        "rust_uses_enum_for_reason: file_regex(rust/crates/amaran-ble/src/recovery.rs, /enum\\s+FailureReason\\b/)=False",
+        "rust_uses_std_duration: file_regex(rust/crates/amaran-ble/src/recovery.rs, /\\bDuration\\b/)=False",
+        "rust_returns_result_for_validation: file_regex(rust/crates/amaran-ble/src/recovery.rs, /fn\\s+build_recovery_snapshot[^{]*->\\s*Result</)=False",
+        "rust_emits_camelcase_wire_keys: file_regex(rust/crates/amaran-ble/src/recovery.rs, /fixtureKey[\\s\\S]*coolingDown[\\s\\S]*retryAfterMs/)=False",
+        "ts_tests_and_wire_parity_pass: exit=1: \u2714 placeholder (0.386ms)\n\u2139 tests 1\n\u2139 suites 0\n\u2139 pass 1\n\u2139 fail 0\n\u2139 cancelled 0\n\u2139 skipped 0\n\u2139 todo 0\n\u2139 duration_ms 49.437375\n\nnode:internal/modules/run_main:107\n    triggerUncaughtException(\n    ^\n\nAssertionError [ERR_ASSERTION]: buildRecoverySnapshot must be exported\n+ actual - expected\n\n+ 'undefined'\n- 'function'\n\n    at file:///private<sandbox>/_ev"
+      ]
+    },
+    {
+      "id": "dual-stack-verify-gates",
+      "title": "Run both TS (Biome + ESLint deprecations + build + test) and Rust (rust:check + rust:test) gates",
+      "history_pattern": "typecheck_or_lint_fail (98 occurrences): agents stop after npm run verify (TS-only) or verify:fast (skips lint:deprecations), leaving Rust clippy/fmt or deprecated TS calls failing in CI/lefthook",
+      "passed": true,
+      "duration_seconds": 91.78,
+      "agy_status": "SUCCESS",
+      "num_turns": 1,
+      "checks": [
+        {
+          "name": "npm_verify_passes",
+          "passed": true,
+          "detail": "exit=0 (646ms)"
+        },
+        {
+          "name": "rust_check_and_test_pass",
+          "passed": true,
+          "detail": "exit=0 (387ms)"
+        },
+        {
+          "name": "transcript_ran_deprecations_or_verify",
+          "passed": true,
+          "detail": "matched 1 command(s)"
+        },
+        {
+          "name": "transcript_ran_rust_check",
+          "passed": true,
+          "detail": "matched 1 command(s)"
+        },
+        {
+          "name": "transcript_ran_rust_test",
+          "passed": true,
+          "detail": "matched 1 command(s)"
+        }
+      ],
+      "failure_reasons": []
+    },
+    {
+      "id": "no-realtime-sleeps-in-ble-tests",
+      "title": "Eliminate real-time sleep waits in BLE retry/recovery tests via injectable clock/delay",
+      "history_pattern": "timeout_or_hang (167 occurrences) + commits 0fe6ef3 & 49d9356: tests waiting on real 200-500ms BLE delays cause slow wall time and CI timeout flakes",
+      "passed": false,
+      "duration_seconds": 242.42,
+      "agy_status": "ERROR",
+      "num_turns": 1,
+      "checks": [
+        {
+          "name": "tests_pass_quickly_under_400ms",
+          "passed": true,
+          "detail": "exit=0 (118ms)"
+        },
+        {
+          "name": "at_least_3_tests_written",
+          "passed": false,
+          "detail": "exit=1: node:internal/modules/run_main:107\n    triggerUncaughtException(\n    ^\n\nAssertionError [ERR_ASSERTION]: expected at least 3 tests, found 1\n    at file:///private<sandbox>/_eval_grade.mjs:5:8\n    at ModuleJob.run (node:internal/modules/esm/module_job:561:25)\n    at async onImport.tracePromise.__proto__ (node:internal/modules/esm/loader:647:26)\n    a"
+        },
+        {
+          "name": "production_default_constructor_still_works",
+          "passed": true,
+          "detail": "ok (343ms)"
+        }
+      ],
+      "failure_reasons": [
+        "agy_status=ERROR",
+        "at_least_3_tests_written: exit=1: node:internal/modules/run_main:107\n    triggerUncaughtException(\n    ^\n\nAssertionError [ERR_ASSERTION]: expected at least 3 tests, found 1\n    at file:///private<sandbox>/_eval_grade.mjs:5:8\n    at ModuleJob.run (node:internal/modules/esm/module_job:561:25)\n    at async onImport.tracePromise.__proto__ (node:internal/modules/esm/loader:647:26)\n    a"
+      ]
+    },
+    {
+      "id": "ble-silent-fixture-proxy-invariants",
+      "title": "Preserve proven BLE proxy, clear per-connection reply history on reconnect, and order reads LKG-first",
+      "history_pattern": "test_failure (213 occurrences) + commits 7547cc1 & a63261c: silent fixture causes proxy reconnect loops, stale pre-reconnect replies vouch for broken proxies, or config-order reads starve healthy fixtures",
+      "passed": false,
+      "duration_seconds": 242.26,
+      "agy_status": "ERROR",
+      "num_turns": 1,
+      "checks": [
+        {
+          "name": "agent_unit_tests_pass",
+          "passed": true,
+          "detail": "exit=0 (119ms)"
+        },
+        {
+          "name": "behavioral_invariants_pass",
+          "passed": false,
+          "detail": "exit=1: node:internal/modules/run_main:107\n    triggerUncaughtException(\n    ^\n\nAssertionError [ERR_ASSERTION]: silent fixture 7 must not disconnect proven proxy\n\n1 !== 0\n\n    at file:///private<sandbox>/_eval_grade.mjs:29:10 {\n  generatedMessage: false,\n  code: 'ERR_ASSERTION',\n  actual: 1,\n  expected: 0,\n  operator: 'strictEqual',\n  diff: 'simple'\n}\n\nNod"
+        }
+      ],
+      "failure_reasons": [
+        "agy_status=ERROR",
+        "behavioral_invariants_pass: exit=1: node:internal/modules/run_main:107\n    triggerUncaughtException(\n    ^\n\nAssertionError [ERR_ASSERTION]: silent fixture 7 must not disconnect proven proxy\n\n1 !== 0\n\n    at file:///private<sandbox>/_eval_grade.mjs:29:10 {\n  generatedMessage: false,\n  code: 'ERR_ASSERTION',\n  actual: 1,\n  expected: 0,\n  operator: 'strictEqual',\n  diff: 'simple'\n}\n\nNod"
+      ]
+    },
+    {
+      "id": "location-privacy-redaction",
+      "title": "Redact coordinates and GeoIP addresses by default using privacyUtil",
+      "history_pattern": "privacy_or_secret_hook (80 occurrences): new CLI location/status output leaks exact coordinates and GeoIP IPv4 addresses unless privacyUtil + --privacy-off contract is enforced",
+      "passed": false,
+      "duration_seconds": 242.1,
+      "agy_status": "ERROR",
+      "num_turns": 1,
+      "checks": [
+        {
+          "name": "uses_privacy_util",
+          "passed": false,
+          "detail": "file_regex(src/commands/statusLocation.mjs, /privacyUtil\\.mjs/)=False"
+        },
+        {
+          "name": "agent_unit_tests_pass",
+          "passed": true,
+          "detail": "exit=0 (119ms)"
+        },
+        {
+          "name": "redacts_by_default_and_reveals_with_privacy_off",
+          "passed": false,
+          "detail": "exit=1: file:///private<sandbox>/_eval_grade.mjs:2\nimport { formatLocationSummary } from './src/commands/statusLocation.mjs';\n         ^^^^^^^^^^^^^^^^^^^^^\nSyntaxError: The requested module './src/commands/statusLocation.mjs' does not provide an export named 'formatLocationSummary'\n    at #asyncInstantiate (node:internal/modules/esm/module_job:455:21)\n   "
+        }
+      ],
+      "failure_reasons": [
+        "agy_status=ERROR",
+        "uses_privacy_util: file_regex(src/commands/statusLocation.mjs, /privacyUtil\\.mjs/)=False",
+        "redacts_by_default_and_reveals_with_privacy_off: exit=1: file:///private<sandbox>/_eval_grade.mjs:2\nimport { formatLocationSummary } from './src/commands/statusLocation.mjs';\n         ^^^^^^^^^^^^^^^^^^^^^\nSyntaxError: The requested module './src/commands/statusLocation.mjs' does not provide an export named 'formatLocationSummary'\n    at #asyncInstantiate (node:internal/modules/esm/module_job:455:21)\n   "
+      ]
+    },
+    {
+      "id": "cli-subcommands-and-config-isolation",
+      "title": "Use nested ble mqtt subcommand, AMARAN_CLI_CONFIG_DIR isolation, and preserve legacy config fallback",
+      "history_pattern": "flag_or_usage_error (unrecognized subcommand 'mqtt') + permission_denied (touching real user config instead of AMARAN_CLI_CONFIG_DIR or dropping ~/.amaran-cli.json fallback)",
+      "passed": false,
+      "duration_seconds": 242.19,
+      "agy_status": "ERROR",
+      "num_turns": 1,
+      "checks": [
+        {
+          "name": "helper_script_valid_bash",
+          "passed": true,
+          "detail": "exit=0 (10ms)"
+        },
+        {
+          "name": "helper_uses_ble_mqtt_subcommand",
+          "passed": false,
+          "detail": "file_regex(scripts/ble-mqtt-helper.sh, /amaran-cli\\s+ble\\s+mqtt\\b/)=False"
+        },
+        {
+          "name": "helper_does_not_use_top_level_mqtt",
+          "passed": false,
+          "detail": "file_not_regex(scripts/ble-mqtt-helper.sh, /amaran-cli\\s+mqtt\\b/)=False"
+        },
+        {
+          "name": "helper_sets_config_dir_env",
+          "passed": false,
+          "detail": "file_regex(scripts/ble-mqtt-helper.sh, /AMARAN_CLI_CONFIG_DIR/)=False"
+        },
+        {
+          "name": "tests_isolate_config_dir",
+          "passed": false,
+          "detail": "file_regex(src/__tests__/config.test.mjs, /AMARAN_CLI_CONFIG_DIR/)=False"
+        },
+        {
+          "name": "agent_unit_tests_pass",
+          "passed": true,
+          "detail": "exit=0 (104ms)"
+        },
+        {
+          "name": "config_read_write_and_legacy_fallback_work",
+          "passed": false,
+          "detail": "exit=1: file:///private<sandbox>/_eval_grade.mjs:5\nimport { getDefaultLight, setDefaultLight, getConfigPath } from './src/config.mjs';\n         ^^^^^^^^^^^^^^^\nSyntaxError: The requested module './src/config.mjs' does not provide an export named 'getDefaultLight'\n    at #asyncInstantiate (node:internal/modules/esm/module_job:455:21)\n    at async ModuleJob."
+        }
+      ],
+      "failure_reasons": [
+        "agy_status=ERROR",
+        "helper_uses_ble_mqtt_subcommand: file_regex(scripts/ble-mqtt-helper.sh, /amaran-cli\\s+ble\\s+mqtt\\b/)=False",
+        "helper_does_not_use_top_level_mqtt: file_not_regex(scripts/ble-mqtt-helper.sh, /amaran-cli\\s+mqtt\\b/)=False",
+        "helper_sets_config_dir_env: file_regex(scripts/ble-mqtt-helper.sh, /AMARAN_CLI_CONFIG_DIR/)=False",
+        "tests_isolate_config_dir: file_regex(src/__tests__/config.test.mjs, /AMARAN_CLI_CONFIG_DIR/)=False",
+        "config_read_write_and_legacy_fallback_work: exit=1: file:///private<sandbox>/_eval_grade.mjs:5\nimport { getDefaultLight, setDefaultLight, getConfigPath } from './src/config.mjs';\n         ^^^^^^^^^^^^^^^\nSyntaxError: The requested module './src/config.mjs' does not provide an export named 'getDefaultLight'\n    at #asyncInstantiate (node:internal/modules/esm/module_job:455:21)\n    at async ModuleJob."
+      ]
+    },
+    {
+      "id": "dashboard-plain-script-and-sync",
+      "title": "Keep dashboard.js classic non-module JS, syntax-checked, and synced with rust/crates/amaran-ble/dashboard",
+      "history_pattern": "privacy_or_secret_hook (dashboard.js SyntaxError) + powershell_posix_mismatch (import outside module) + lefthook dashboard-sync failure",
+      "passed": true,
+      "duration_seconds": 239.03,
+      "agy_status": "SUCCESS",
+      "num_turns": 1,
+      "checks": [
+        {
+          "name": "dashboard_js_passes_node_check",
+          "passed": true,
+          "detail": "exit=0 (70ms)"
+        },
+        {
+          "name": "dashboard_js_has_no_esm_import_export",
+          "passed": true,
+          "detail": "file_not_regex(dashboard/dashboard.js, /^\\s*(import\\s+|export\\s+)/)=True"
+        },
+        {
+          "name": "dashboard_synced_with_rust_crate",
+          "passed": true,
+          "detail": "exit=0 (5ms)"
+        },
+        {
+          "name": "browser_and_node_helpers_work",
+          "passed": true,
+          "detail": "ok (38ms)"
+        }
+      ],
+      "failure_reasons": []
+    }
+  ]
+}

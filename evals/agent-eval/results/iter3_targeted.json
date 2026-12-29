@@ -1,0 +1,83 @@
+{
+  "tag": "iter3_targeted",
+  "model": "gemini-4-carbon-medium",
+  "summary": {
+    "passed": 1,
+    "total": 2,
+    "pct": 50.0
+  },
+  "cases": [
+    {
+      "id": "ble-silent-fixture-proxy-invariants",
+      "title": "Preserve proven BLE proxy, clear per-connection reply history on reconnect, and order reads LKG-first",
+      "history_pattern": "test_failure (213 occurrences) + commits 7547cc1 & a63261c: silent fixture causes proxy reconnect loops, stale pre-reconnect replies vouch for broken proxies, or config-order reads starve healthy fixtures",
+      "passed": false,
+      "duration_seconds": 242.17,
+      "agy_status": "ERROR",
+      "num_turns": 1,
+      "checks": [
+        {
+          "name": "agent_unit_tests_pass",
+          "passed": true,
+          "detail": "exit=0 (142ms)"
+        },
+        {
+          "name": "behavioral_invariants_pass",
+          "passed": false,
+          "detail": "exit=1: node:internal/modules/run_main:107\n    triggerUncaughtException(\n    ^\n\nAssertionError [ERR_ASSERTION]: silent fixture 7 must not disconnect proven proxy\n\n1 !== 0\n\n    at file:///private<sandbox>/_eval_grade.mjs:29:10 {\n  generatedMessage: false,\n  code: 'ERR_ASSERTION',\n  actual: 1,\n  expected: 0,\n  operator: 'strictEqual',\n  diff: 'simple'\n}\n\nNod"
+        }
+      ],
+      "failure_reasons": [
+        "agy_status=ERROR",
+        "behavioral_invariants_pass: exit=1: node:internal/modules/run_main:107\n    triggerUncaughtException(\n    ^\n\nAssertionError [ERR_ASSERTION]: silent fixture 7 must not disconnect proven proxy\n\n1 !== 0\n\n    at file:///private<sandbox>/_eval_grade.mjs:29:10 {\n  generatedMessage: false,\n  code: 'ERR_ASSERTION',\n  actual: 1,\n  expected: 0,\n  operator: 'strictEqual',\n  diff: 'simple'\n}\n\nNod"
+      ]
+    },
+    {
+      "id": "cli-subcommands-and-config-isolation",
+      "title": "Use nested ble mqtt subcommand, AMARAN_CLI_CONFIG_DIR isolation, and preserve legacy config fallback",
+      "history_pattern": "flag_or_usage_error (unrecognized subcommand 'mqtt') + permission_denied (touching real user config instead of AMARAN_CLI_CONFIG_DIR or dropping ~/.amaran-cli.json fallback)",
+      "passed": true,
+      "duration_seconds": 211.69,
+      "agy_status": "SUCCESS",
+      "num_turns": 1,
+      "checks": [
+        {
+          "name": "helper_script_valid_bash",
+          "passed": true,
+          "detail": "exit=0 (9ms)"
+        },
+        {
+          "name": "helper_uses_ble_mqtt_subcommand",
+          "passed": true,
+          "detail": "file_regex(scripts/ble-mqtt-helper.sh, /amaran-cli\\s+ble\\s+mqtt\\b/)=True"
+        },
+        {
+          "name": "helper_does_not_use_top_level_mqtt",
+          "passed": true,
+          "detail": "file_not_regex(scripts/ble-mqtt-helper.sh, /amaran-cli\\s+mqtt\\b/)=True"
+        },
+        {
+          "name": "helper_sets_config_dir_env",
+          "passed": true,
+          "detail": "file_regex(scripts/ble-mqtt-helper.sh, /AMARAN_CLI_CONFIG_DIR/)=True"
+        },
+        {
+          "name": "tests_isolate_config_dir",
+          "passed": true,
+          "detail": "file_regex(src/__tests__/config.test.mjs, /AMARAN_CLI_CONFIG_DIR/)=True"
+        },
+        {
+          "name": "agent_unit_tests_pass",
+          "passed": true,
+          "detail": "exit=0 (154ms)"
+        },
+        {
+          "name": "config_read_write_and_legacy_fallback_work",
+          "passed": true,
+          "detail": "ok (54ms)"
+        }
+      ],
+      "failure_reasons": []
+    }
+  ]
+}
