@@ -64,6 +64,9 @@ describe('BLE bulk --get all, effect batching, and bounded ble info', () => {
     sparse?: boolean;
     infoDelayMs?: number;
     onInfoConcurrency?: (current: number) => void;
+    allInfoStatus?: number;
+    allInfoError?: string;
+    allInfoRawBody?: string;
   }) {
     const count = options.count ?? 3;
     const disconnectedSet = new Set(options.disconnectedKeys ?? []);
@@ -156,6 +159,28 @@ describe('BLE bulk --get all, effect batching, and bounded ble info', () => {
 
       if (p.startsWith('/lights/') && p.endsWith('/info')) {
         const key = decodeURIComponent(p.slice('/lights/'.length, -'/info'.length));
+        if (key === 'all') {
+          if (options.allInfoStatus && options.allInfoStatus !== 200) {
+            if (options.allInfoRawBody !== undefined) {
+              res.writeHead(options.allInfoStatus, { 'content-type': 'text/plain' });
+              res.end(options.allInfoRawBody);
+              return;
+            }
+            res.writeHead(options.allInfoStatus, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: options.allInfoError ?? 'Not found' }));
+            return;
+          }
+          if (options.infoDelayMs) {
+            await new Promise((r) => setTimeout(r, options.infoDelayMs));
+          }
+          const result: Record<string, unknown> = {};
+          for (const l of lights) {
+            if (!l.disconnected) result[l.key] = { key: l.key, firmware: '2.0.0' };
+          }
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, verified: true, result }));
+          return;
+        }
         inFlightInfo++;
         options.onInfoConcurrency?.(inFlightInfo);
         if (options.infoDelayMs) {
@@ -311,10 +336,32 @@ describe('BLE bulk --get all, effect batching, and bounded ble info', () => {
     }
   });
 
-  it('fetches ble info (all) with bounded concurrency <= 6 and preserves device order', async () => {
+  it('routes ble info (all) through 1 GET /lights/all/info call and preserves output format and order', async () => {
+    await startMockBle({ count: 10, batch: true, disconnectedKeys: ['light-3'] });
+    const program = new Command();
+    program.exitOverride();
+    registerBle(program, createBleDeps(baseUrl));
+
+    const printed: Array<[string, string]> = [];
+    const spy = vi.spyOn(console, 'log').mockImplementation((first: unknown, second: unknown) => {
+      printed.push([String(first), String(second)]);
+    });
+    try {
+      await program.parseAsync(['node', 'test', 'ble', 'info', '--url', baseUrl]);
+      expect(requests.map((r) => r.path)).toEqual(['/', '/lights/all/info']);
+      const expectedIds = Array.from({ length: 10 }, (_, i) => `light-${i + 1}`).filter((id) => id !== 'light-3');
+      expect(printed.map(([id]) => id)).toEqual(expectedIds);
+      expect(JSON.parse(printed[0][1])).toEqual({ data: { key: 'light-1', firmware: '2.0.0' } });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('falls back cleanly to bounded per-light /lights/:id/info on legacy daemons (no batch, 404/405, 400 Unknown fixture) and propagates 503', async () => {
     let peakConcurrency = 0;
     await startMockBle({
       count: 10,
+      batch: false,
       infoDelayMs: 25,
       onInfoConcurrency: (c) => {
         if (c > peakConcurrency) peakConcurrency = c;
@@ -323,18 +370,72 @@ describe('BLE bulk --get all, effect batching, and bounded ble info', () => {
     const program = new Command();
     program.exitOverride();
     registerBle(program, createBleDeps(baseUrl));
-
     const printedIds: string[] = [];
     const spy = vi.spyOn(console, 'log').mockImplementation((first: unknown) => {
       printedIds.push(String(first));
     });
     try {
       await program.parseAsync(['node', 'test', 'ble', 'info', '--url', baseUrl]);
+      expect(requests.filter((r) => r.path === '/lights/all/info')).toHaveLength(0);
       expect(peakConcurrency).toBeGreaterThan(1);
       expect(peakConcurrency).toBeLessThanOrEqual(6);
       expect(printedIds).toEqual(Array.from({ length: 10 }, (_, i) => `light-${i + 1}`));
     } finally {
       spy.mockRestore();
+      await new Promise<void>((r) => server?.close(() => r()));
+      server = undefined;
+      requests.length = 0;
+    }
+
+    for (const [status, error, rawBody] of [
+      [404, 'Unknown BLE API route', undefined],
+      [405, 'Method not allowed', undefined],
+      [400, 'Unknown fixture: all', undefined],
+      [404, undefined, 'Not Found'],
+      [405, undefined, ''],
+    ] as const) {
+      await startMockBle({
+        count: 3,
+        batch: true,
+        allInfoStatus: status,
+        allInfoError: error,
+        allInfoRawBody: rawBody,
+      });
+      const p = new Command();
+      p.exitOverride();
+      registerBle(p, createBleDeps(baseUrl));
+      const ids: string[] = [];
+      const logSpy = vi.spyOn(console, 'log').mockImplementation((first: unknown) => ids.push(String(first)));
+      try {
+        await p.parseAsync(['node', 'test', 'ble', 'info', '--url', baseUrl]);
+        expect(requests.map((r) => r.path)).toEqual([
+          '/',
+          '/lights/all/info',
+          '/lights/light-1/info',
+          '/lights/light-2/info',
+          '/lights/light-3/info',
+        ]);
+        expect(ids).toEqual(['light-1', 'light-2', 'light-3']);
+      } finally {
+        logSpy.mockRestore();
+        await new Promise<void>((r) => server?.close(() => r()));
+        server = undefined;
+        requests.length = 0;
+      }
+    }
+
+    await startMockBle({ count: 4, batch: true, allInfoStatus: 503, allInfoError: 'Bluetooth is offline' });
+    const p503 = new Command();
+    p503.exitOverride();
+    registerBle(p503, createBleDeps(baseUrl));
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      await expect(p503.parseAsync(['node', 'test', 'ble', 'info', '--url', baseUrl])).rejects.toThrow(
+        /Bluetooth is offline/
+      );
+      expect(requests.map((r) => r.path)).toEqual(['/', '/lights/all/info']);
+    } finally {
+      errSpy.mockRestore();
     }
   });
 });

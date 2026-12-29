@@ -403,6 +403,45 @@ export default class BleHttpController {
   public getProductInfo(nodeId: string, callback?: CommandCallback) {
     return this.libraryRequest(`/lights/${encodeURIComponent(nodeId)}/info`, 'GET', undefined, callback);
   }
+  public async getAllProductInfo(deviceIds: string[]): Promise<Record<string, unknown> | null> {
+    if (!deviceIds.length || !this.features.productInfo || !this.features.batch) {
+      return null;
+    }
+    let response: BleCommandResponse;
+    try {
+      response = await this.request<BleCommandResponse>('/lights/all/info', { method: 'GET' });
+    } catch (error) {
+      if (
+        error instanceof BleHttpStatusError &&
+        (error.status === 404 ||
+          error.status === 405 ||
+          (error.status === 400 && error.message.includes('Unknown fixture')))
+      ) {
+        return null;
+      }
+      throw error;
+    }
+    if (response.ok !== true) {
+      if (response.error?.includes('Unknown fixture')) return null;
+      throw new Error(response.error || 'BLE library operation failed');
+    }
+    const result = response.result;
+    if (!result || typeof result !== 'object' || Array.isArray(result)) {
+      return null;
+    }
+    const record = result as Record<string, unknown>;
+    for (const id of deviceIds) {
+      if (
+        !Object.hasOwn(record, id) ||
+        record[id] === null ||
+        typeof record[id] !== 'object' ||
+        Array.isArray(record[id])
+      ) {
+        return null;
+      }
+    }
+    return record;
+  }
   public async disconnectLight(nodeId: string, callback?: CommandCallback): Promise<void> {
     if (!this.features.deviceDisconnect) {
       this.unsupported(callback);
@@ -1469,12 +1508,14 @@ export default class BleHttpController {
 
   private parseResponseBody<T>(raw: string, status: number, url: string): T & { error?: string } {
     if (!raw) {
-      throw new Error(`Empty JSON response from BLE backend (${status}) at ${url}`);
+      const message = `Empty JSON response from BLE backend (${status}) at ${url}`;
+      throw status < 200 || status >= 300 ? new BleHttpStatusError(message, status) : new Error(message);
     }
     try {
       return JSON.parse(raw) as T & { error?: string };
     } catch (error) {
-      throw new Error(`Invalid JSON response from BLE backend (${status}) at ${url}: ${(error as Error).message}`);
+      const message = `Invalid JSON response from BLE backend (${status}) at ${url}: ${(error as Error).message}`;
+      throw status < 200 || status >= 300 ? new BleHttpStatusError(message, status) : new Error(message);
     }
   }
 

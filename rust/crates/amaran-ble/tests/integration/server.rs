@@ -2754,3 +2754,31 @@ async fn programs_wait_query_wakes_on_completion_disconnect_and_shutdown() {
     assert_eq!(shutdown_status, StatusCode::OK);
     api.server.stop_programs().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn explicit_dashboard_status_and_auto_cct_wake_backoff_while_background_monitor_does_not() {
+    let api = api();
+    *api.link.status.lock().unwrap() = Some(ConnectionStatus {
+        state: ConnectionState::Offline,
+        next_retry_at: now_ms() + 20_000,
+        last_error: Some("No powered mesh proxy".into()),
+        reset_required: false,
+    });
+    api.server.start_monitoring();
+    tokio::time::advance(Duration::from_millis(100)).await;
+    tokio::task::yield_now().await;
+    // Background monitor must NOT call wake() while offline in backoff.
+    assert_eq!(api.link.wakes.load(Ordering::SeqCst), 0);
+    api.server.stop_monitoring();
+
+    // Explicit GET /dashboard/status wakes backoff.
+    let _ = api.get("/dashboard/status").await;
+    assert!(api.link.wakes.load(Ordering::SeqCst) >= 1);
+
+    // Explicit POST /lights/desk/auto-cct wakes backoff.
+    let before = api.link.wakes.load(Ordering::SeqCst);
+    let _ = api
+        .post("/lights/desk/auto-cct", json!({ "kelvin": 4000 }))
+        .await;
+    assert!(api.link.wakes.load(Ordering::SeqCst) > before);
+}

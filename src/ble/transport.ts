@@ -14,6 +14,7 @@ import type { MeshConfig, MeshLight, SequenceStore } from './storage.js';
 import { decodeFan, decodeState, type FanState, type FixtureState, readFanPacket, readStatePacket } from './telink.js';
 
 const SCAN_MS = 5000;
+const WAKE_COOLDOWN_MS = 2000;
 const SCAN_SETTLE_MS = 300;
 const BEACON_COLD_MS = 8000;
 const BEACON_CACHED_IV_MS = 1000;
@@ -107,6 +108,7 @@ export class MeshTransport {
   private nativeFailures = 0;
   private candidateOffset = 0;
   private nextRetryAt = 0;
+  private lastScanAt?: number;
   private lastError?: string;
   private resetRequired = false;
   private cachedLightsRef?: MeshLight[];
@@ -147,6 +149,14 @@ export class MeshTransport {
       lastError: this.lastError,
       resetRequired: this.resetRequired,
     };
+  }
+
+  wake(): void {
+    if (this.ready || this.connecting || this.resetRequired) return;
+    const now = performance.now();
+    if (this.lastScanAt === undefined || now - this.lastScanAt >= WAKE_COOLDOWN_MS) {
+      this.nextRetryAt = 0;
+    }
   }
 
   private wait<T>(event: string, accept: (value: T) => boolean, milliseconds: number): Promise<T> {
@@ -190,12 +200,14 @@ export class MeshTransport {
     this.connectionAbort = abort;
     const attempt = this.connectOnce(abort.signal).then(
       () => {
+        this.lastScanAt = performance.now();
         this.failures = 0;
         this.nativeFailures = 0;
         this.nextRetryAt = 0;
         this.lastError = undefined;
       },
       (error: unknown) => {
+        this.lastScanAt = performance.now();
         if (
           error instanceof DeadlineError &&
           ['BLE connect', 'BLE service discovery', 'Bluetooth scan start', 'Bluetooth scan stop'].includes(error.label)

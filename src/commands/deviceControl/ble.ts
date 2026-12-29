@@ -279,6 +279,15 @@ export default function registerBle(program: Command, deps: CommandDeps): void {
           const devices = controller
             .getDevices()
             .filter((item) => item.device_type === 'ble-light' && item.disconnected !== true);
+          if (!devices.length) return;
+          const ids = devices.map((device) => device.node_id as string);
+          const bulk = await ble.getAllProductInfo(ids);
+          if (bulk) {
+            for (const id of ids) {
+              console.log(id, JSON.stringify({ data: bulk[id] }, null, 2));
+            }
+            return;
+          }
           const infos = await mapWithConcurrency(devices, 6, (device) =>
             commandCallbackResult((cb) => ble.getProductInfo(device.node_id as string, cb))
           );

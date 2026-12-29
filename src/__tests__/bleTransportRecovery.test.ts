@@ -294,4 +294,50 @@ describe('mesh transport outage recovery', () => {
     expect(droppedFirstFilter).toBe(true);
     await link.disconnect();
   });
+
+  it('wakes offline backoff after the 2s cooldown, throttles rapid wakes, and never bypasses resetRequired', async () => {
+    // 1. Hit MAX 30s backoff via missing advertisements.
+    vi.mocked(noble.startScanningAsync).mockImplementation(async () => undefined);
+    for (let i = 0; i < 4; i++) {
+      await vi.advanceTimersByTimeAsync(Math.max(0, link.connectionStatus.nextRetryAt - Date.now()));
+      const attempt = expect(link.connect()).rejects.toThrow('No powered mesh proxy');
+      await vi.advanceTimersByTimeAsync(5000);
+      await attempt;
+    }
+    expect(link.connectionStatus.nextRetryAt - Date.now()).toBeGreaterThanOrEqual(29_000);
+
+    // 2. Rapid wake within 2000ms cooldown does NOT clear backoff or spam scans.
+    const scansBefore = vi.mocked(noble.startScanningAsync).mock.calls.length;
+    await vi.advanceTimersByTimeAsync(500);
+    link.wake();
+    expect(link.connectionStatus.nextRetryAt).toBeGreaterThan(Date.now());
+    await expect(link.connect()).rejects.toThrow('No powered mesh proxy');
+    expect(vi.mocked(noble.startScanningAsync).mock.calls.length).toBe(scansBefore);
+
+    // 3. After >= 2000ms cooldown, wake() clears nextRetryAt and connects immediately when proxy returns.
+    await vi.advanceTimersByTimeAsync(1600);
+    const { peripheral } = proxy();
+    void peripheral;
+    link.wake();
+    expect(link.connectionStatus.nextRetryAt).toBe(0);
+    const recovered = link.connect();
+    await vi.advanceTimersByTimeAsync(500);
+    await recovered;
+    expect(link.ready).toBe(true);
+    await link.disconnect();
+
+    // 4. wake() never clears backoff when resetRequired is set.
+    const hung = proxy();
+    hung.peripheral.disconnectAsync.mockImplementation(() => new Promise<void>(() => undefined));
+    const connected2 = link.connect();
+    await vi.advanceTimersByTimeAsync(500);
+    await connected2;
+    const disc = link.disconnect();
+    await vi.advanceTimersByTimeAsync(3000);
+    await disc;
+    expect(link.connectionStatus.resetRequired).toBe(true);
+    await vi.advanceTimersByTimeAsync(10_000);
+    link.wake();
+    await expect(link.connect()).rejects.toThrow('BLE disconnect timed out');
+  });
 });

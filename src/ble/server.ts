@@ -550,13 +550,14 @@ export function createBleServer(
   const invalidateLiveStatus = () => {
     lastLiveStatusAt = 0;
   };
-  const refreshStatus = () => {
+  const refreshStatus = (background = false) => {
+    if (!background) controller.link.wake?.();
     if (statusRefresh) return statusRefresh;
     const signal = AbortSignal.timeout(15_000);
     const keys = controller.connectedLightKeys();
     const refresh = (async () => {
       const { lighting, fans } = keys.length
-        ? await controller.dashboardSnapshot(keys, signal)
+        ? await controller.dashboardSnapshot(keys, signal, { background })
         : { lighting: {}, fans: {} };
       const simulatedCct = Object.fromEntries(
         controller.config.lights.map((light) => {
@@ -1018,6 +1019,7 @@ export function createBleServer(
       }
       if (route === '/dashboard/circadian/tick' && request.method === 'POST') {
         if (!options.circadianTick) throw new Error('Circadian tick is unavailable');
+        controller.link.wake?.();
         invalidateCircadianCache();
         let updated: CircadianDashboardStatus;
         let genAfter = 0;
@@ -1038,7 +1040,7 @@ export function createBleServer(
         noteDashboardRead();
         try {
           const result = await deadline(
-            refreshStatus(),
+            refreshStatus(false),
             options.dashboardReadbackTimeoutMs ?? 2000,
             'Dashboard readback'
           );
@@ -1242,11 +1244,9 @@ export function createBleServer(
       }
       const automatic = /^\/lights\/([^/]+)\/auto-cct$/.exec(route);
       if (automatic && request.method === 'POST') {
-        const result = await controller.automaticCct(
-          decodeURIComponent(automatic[1]),
-          await bodyOf(request),
-          cancellation.signal
-        );
+        const body = await bodyOf(request);
+        controller.link.wake?.();
+        const result = await controller.automaticCct(decodeURIComponent(automatic[1]), body, cancellation.signal);
         if (!result.skipped) invalidateLiveStatus();
         reply(200, { ok: true, verified: !result.skipped, result });
         return;
@@ -1498,7 +1498,7 @@ export function createBleServer(
     clearTimeout(monitorTimer);
     monitorTimer = undefined;
     try {
-      await refreshStatus();
+      await refreshStatus(true);
     } catch (error) {
       console.error(`BLE background readback unavailable: ${(error as Error).message}`);
     } finally {

@@ -884,3 +884,123 @@ async fn ble_http_plain_http_skips_system_tls_roots_and_https_stays_intact() {
     assert!(https_lower.devices().is_empty());
     assert!(https_upper.devices().is_empty());
 }
+
+#[test]
+fn ble_info_all_uses_batch_endpoint_and_falls_back_on_legacy_daemons() {
+    use std::sync::{Arc, Mutex};
+
+    // 1. Modern daemon (features.productInfo && features.batch) -> 1 GET /lights/all/info call!
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_c = seen.clone();
+    let daemon = FakeDaemon::start(move |req| {
+        seen_c.lock().unwrap().push(req.url.clone());
+        match req.url.as_str() {
+            "/" => Response::json(json!({
+                "ok": true,
+                "daemon": true,
+                "protocolVersion": 2,
+                "connected": true,
+                "features": { "productInfo": true, "batch": true },
+                "lights": [
+                    { "key": "l1", "name": "L1" },
+                    { "key": "l2", "name": "L2", "disconnected": true },
+                    { "key": "l3", "name": "L3" }
+                ],
+                "groups": []
+            })),
+            "/lights/all/info" => Response::json(json!({
+                "ok": true,
+                "verified": true,
+                "result": {
+                    "l1": { "key": "l1", "firmware": "2.0" },
+                    "l3": { "key": "l3", "firmware": "2.0" }
+                }
+            })),
+            _ => Response::status(404, r#"{"ok":false,"error":"not found"}"#),
+        }
+    });
+    let run = Cli::new().run(&["ble", "info", "-u", &daemon.url]);
+    assert_eq!(run.status, 0, "{}", run.output());
+    assert_eq!(*seen.lock().unwrap(), vec!["/", "/lights/all/info"]);
+    let headers: Vec<&str> = run
+        .stdout
+        .lines()
+        .filter(|line| !line.starts_with(' ') && line.ends_with(" {"))
+        .collect();
+    assert_eq!(headers, vec!["l1 {", "l3 {"]);
+    assert!(run.stdout.contains("\"firmware\": \"2.0\""));
+
+    // 2. Legacy daemon returning 400 "Unknown fixture: all" or 404/405 falls back cleanly to per-light /lights/:id/info.
+    for (status, err_msg) in [
+        (404u16, "Unknown BLE API route"),
+        (405u16, "Method not allowed"),
+        (400u16, "Unknown fixture: all"),
+    ] {
+        let seen_fb = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_fb_c = seen_fb.clone();
+        let legacy = FakeDaemon::start(move |req| {
+            seen_fb_c.lock().unwrap().push(req.url.clone());
+            match req.url.as_str() {
+                "/" => Response::json(json!({
+                    "ok": true,
+                    "daemon": true,
+                    "protocolVersion": 2,
+                    "connected": true,
+                    "features": { "productInfo": true, "batch": true },
+                    "lights": [
+                        { "key": "l1", "name": "L1" },
+                        { "key": "l2", "name": "L2" }
+                    ],
+                    "groups": []
+                })),
+                "/lights/all/info" => {
+                    Response::status(status, &format!(r#"{{"ok":false,"error":"{err_msg}"}}"#))
+                }
+                url if url.starts_with("/lights/") && url.ends_with("/info") => {
+                    let key = &url["/lights/".len()..url.len() - "/info".len()];
+                    Response::json(json!({ "ok": true, "result": { "key": key } }))
+                }
+                _ => Response::status(404, r#"{"ok":false,"error":"not found"}"#),
+            }
+        });
+        let run = Cli::new().run(&["ble", "info", "-u", &legacy.url]);
+        assert_eq!(run.status, 0, "status={status} {}", run.output());
+        assert_eq!(
+            *seen_fb.lock().unwrap(),
+            vec![
+                "/",
+                "/lights/all/info",
+                "/lights/l1/info",
+                "/lights/l2/info"
+            ]
+        );
+    }
+
+    // 3. Real 503 BLE unavailable propagates immediately without per-light fallback spam.
+    let seen_503 = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_503_c = seen_503.clone();
+    let offline = FakeDaemon::start(move |req| {
+        seen_503_c.lock().unwrap().push(req.url.clone());
+        match req.url.as_str() {
+            "/" => Response::json(json!({
+                "ok": true,
+                "daemon": true,
+                "protocolVersion": 2,
+                "connected": false,
+                "features": { "productInfo": true, "batch": true },
+                "lights": [
+                    { "key": "l1", "name": "L1" },
+                    { "key": "l2", "name": "L2" }
+                ],
+                "groups": []
+            })),
+            "/lights/all/info" => {
+                Response::status(503, r#"{"ok":false,"error":"Bluetooth is offline"}"#)
+            }
+            _ => Response::status(404, r#"{"ok":false,"error":"not found"}"#),
+        }
+    });
+    let run = Cli::new().run(&["ble", "info", "-u", &offline.url]);
+    assert_ne!(run.status, 0);
+    assert_eq!(*seen_503.lock().unwrap(), vec!["/", "/lights/all/info"]);
+}

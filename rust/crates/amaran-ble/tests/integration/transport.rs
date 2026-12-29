@@ -544,3 +544,41 @@ async fn fast_connect_early_settle_cached_iv_reconnect_and_monotonic_concurrent_
     );
     assert_eq!(rig.link.iv_index(), Some(0));
 }
+
+#[tokio::test(start_paused = true)]
+async fn wake_clears_offline_backoff_after_cooldown_and_respects_reset_required() {
+    let rig = Rig::new(transport_config());
+    // Hit 30s backoff via missing advertisements.
+    for _ in 0..4 {
+        let wait = amaran_ble::transport::retry_remaining(rig.link.status().next_retry_at);
+        if wait > 0 {
+            tokio::time::advance(Duration::from_millis(wait as u64)).await;
+        }
+        assert_err(rig.link.connect().await, "No powered mesh proxy");
+    }
+    assert!(amaran_ble::transport::retry_remaining(rig.link.status().next_retry_at) >= 29_000);
+
+    // Rapid wake within 2000ms cooldown does NOT clear backoff or spam scans.
+    let scans_before = rig.ble.scans.load(Ordering::SeqCst);
+    tokio::time::advance(Duration::from_millis(500)).await;
+    rig.link.wake();
+    assert!(amaran_ble::transport::retry_remaining(rig.link.status().next_retry_at) > 0);
+    assert_err(rig.link.connect().await, "No powered mesh proxy");
+    assert_eq!(rig.ble.scans.load(Ordering::SeqCst), scans_before);
+
+    // After >= 2000ms cooldown, wake() clears next_retry_at and reconnects immediately when proxy returns.
+    tokio::time::advance(Duration::from_millis(1600)).await;
+    let proxy = rig.proxy("proxy");
+    rig.link.wake();
+    assert_eq!(rig.link.status().next_retry_at, 0);
+    rig.link.connect().await.unwrap();
+    assert!(rig.link.ready());
+
+    // wake() never clears backoff when reset_required is set.
+    *proxy.disconnect_behavior.lock().unwrap() = Behavior::Hang;
+    rig.link.disconnect().await;
+    assert!(rig.link.status().reset_required);
+    tokio::time::advance(Duration::from_secs(10)).await;
+    rig.link.wake();
+    assert_err(rig.link.connect().await, "BLE disconnect timed out");
+}

@@ -2997,7 +2997,7 @@ async fn automatic_cct_batch_commits_pending_auto_off_on_early_abort_and_unavail
     let mut cfg = config();
     cfg.lights = vec![
         light("l1", "White 1", 6, amaran_mesh::LightModel::Amaran200xS),
-        light("l2", "White 2", 10, amaran_mesh::LightModel::Amaran200xS),
+        light("l2", "Color 2", 10, amaran_mesh::LightModel::Amaran150c),
     ];
 
     for use_abort in [true, false] {
@@ -3040,6 +3040,363 @@ async fn automatic_cct_batch_commits_pending_auto_off_on_early_abort_and_unavail
             .automatic_cct_batch(targets, signal)
             .await
             .expect_err("expected abort or unavailable error");
+        if use_abort {
+            assert!(matches!(err, BleError::Aborted { .. }), "got {err:?}");
+        } else {
+            assert!(err.is_unavailable(), "got {err:?}");
+        }
+
+        let raw: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("library.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(raw["automaticOff"]["l1"], json!(true));
+        let reloaded = LocalLibrary::open(dir.path()).unwrap();
+        assert!(reloaded.get_automatic_off("l1"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pr19_wires_wake_for_explicit_actions_only_and_batches_transition_fans_and_white_off() {
+    use amaran_ble::controller::AutomaticTarget;
+    use amaran_mesh::telink::FixtureFan;
+    use amaran_mesh::{FanMode, FixtureState, LightModel};
+
+    // 1. Explicit controller operations call link.wake(); background callers do NOT.
+    let link = FakeLink::new(&config());
+    let control = controller(&link, None);
+    let set_offline = || {
+        *link.status.lock().unwrap() = Some(ConnectionStatus {
+            state: ConnectionState::Offline,
+            next_retry_at: now_ms() + 30_000,
+            last_error: Some("No powered mesh proxy".into()),
+            reset_required: false,
+        });
+    };
+
+    set_offline();
+    let _ = control
+        .automatic_cct_scheduled_batch(vec![("desk".into(), args(json!({"kelvin": 4000})))], None)
+        .await;
+    assert_eq!(link.wakes.load(Ordering::SeqCst), 0);
+
+    set_offline();
+    let _ = control.dashboard_snapshot_background(None, None).await;
+    assert_eq!(link.wakes.load(Ordering::SeqCst), 0);
+
+    set_offline();
+    let _ = control.execute("desk", "on", Args::new(), None).await;
+    assert_eq!(link.wakes.load(Ordering::SeqCst), 1);
+
+    set_offline();
+    let _ = control
+        .batch(
+            keys(&["desk"]),
+            "brightness",
+            args(json!({"value": 25})),
+            false,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(link.wakes.load(Ordering::SeqCst), 2);
+
+    set_offline();
+    let _ = control.fans(keys(&["desk"]), None, None, None).await;
+    assert_eq!(link.wakes.load(Ordering::SeqCst), 3);
+
+    set_offline();
+    let _ = control.product_info("desk").await;
+    assert_eq!(link.wakes.load(Ordering::SeqCst), 4);
+
+    set_offline();
+    let _ = control.product_info_batch(keys(&["desk"]), None).await;
+    assert_eq!(link.wakes.load(Ordering::SeqCst), 5);
+
+    set_offline();
+    let _ = control.snapshot(Some(keys(&["desk"])), false, None).await;
+    assert_eq!(link.wakes.load(Ordering::SeqCst), 6);
+
+    set_offline();
+    let _ = control.dashboard_snapshot(None, None).await;
+    assert_eq!(link.wakes.load(Ordering::SeqCst), 7);
+
+    set_offline();
+    let _ = control
+        .automatic_cct_batch(
+            vec![AutomaticTarget {
+                key: "desk".into(),
+                kelvin: 4000.0,
+                brightness: None,
+                gm: None,
+            }],
+            None,
+        )
+        .await;
+    assert_eq!(link.wakes.load(Ordering::SeqCst), 8);
+
+    // 2. transition_now batches stopped-fan tails via apply_fans_batch (1 shared 300ms settle + 2N fan reads).
+    let mut cfg4 = config();
+    cfg4.lights = (1..=4)
+        .map(|i| {
+            light(
+                &format!("w{i}"),
+                &format!("White {i}"),
+                (6 + (i - 1) * 4) as u16,
+                LightModel::Amaran200x,
+            )
+        })
+        .collect();
+    let link4 = FakeLink::new(&cfg4);
+    for l in &cfg4.lights {
+        awake(&link4, l.address);
+        link4.fixtures.update_fan(l.address, |f| {
+            f.supported.off = true;
+            f.supported.manual = true;
+            f.mode = 1;
+            f.speed = 1200;
+        });
+    }
+    let ctrl4 = VerifiedController::new(shared_config(cfg4.clone()), link4.clone(), None);
+    let mut scene = indexmap::IndexMap::new();
+    for l in &cfg4.lights {
+        scene.insert(
+            l.key.clone(),
+            FixtureState {
+                sleep: true,
+                intensity: 0,
+                mode: amaran_mesh::Mode::Cct,
+                cct: Some(5000),
+                fan: Some(FixtureFan {
+                    mode: FanMode::Off,
+                    rpm: None,
+                }),
+                ..FixtureState::default()
+            },
+        );
+    }
+    let t_fan = tokio::time::Instant::now();
+    let trans = ctrl4.transition_scene(scene, 0.5, None).await.unwrap();
+    let fan_elapsed = t_fan.elapsed();
+    // 500ms transition + 200ms verify + 200ms power off + 1x 300ms stopped-fan settle = 1200ms (vs 2100ms sequential)
+    assert!(
+        fan_elapsed < Duration::from_millis(1600),
+        "batched stopped-fan transition took {fan_elapsed:?}"
+    );
+    assert_eq!(link4.fan_reads.load(Ordering::SeqCst), 8);
+    for l in &cfg4.lights {
+        assert!(trans.states[&l.key].sleep);
+        assert_eq!(link4.fixtures.fan(l.address).mode, 3);
+    }
+
+    // Safety: stopped fan on emitting target still rejected without sending fan-off packets.
+    let mut bad_scene = indexmap::IndexMap::new();
+    bad_scene.insert(
+        "w1".into(),
+        FixtureState {
+            sleep: false,
+            intensity: 300,
+            mode: amaran_mesh::Mode::Cct,
+            cct: Some(5000),
+            fan: Some(FixtureFan {
+                mode: FanMode::Off,
+                rpm: None,
+            }),
+            ..FixtureState::default()
+        },
+    );
+    let sends_before = link4.sends.lock().unwrap().len();
+    fails(
+        ctrl4.transition_scene(bad_scene, 0.5, None).await,
+        "Stopped fan cannot accompany an emitting scene",
+    );
+    assert_eq!(link4.sends.lock().unwrap().len(), sends_before);
+
+    // 3. White-only dusk park+off batching in automatic_cct_scheduled_batch & automatic_cct_batch
+    //    shares 1x 200ms settle for park + 1x 200ms settle for off (400ms total instead of 2*N*200ms = 1600ms!).
+    for scheduled in [true, false] {
+        let link_w = FakeLink::new(&cfg4);
+        for l in &cfg4.lights {
+            awake(&link_w, l.address);
+            let mut s = link_w.fixtures.state(l.address);
+            s.cct = Some(5600);
+            s.intensity = 500;
+            link_w.fixtures.set_state(l.address, &s);
+        }
+        let dir = temp_dir();
+        let lib = Arc::new(LocalLibrary::open(dir.path()).unwrap());
+        let ctrl_w = VerifiedController::new(
+            shared_config(cfg4.clone()),
+            link_w.clone(),
+            Some(lib.clone()),
+        );
+        let t_wo = tokio::time::Instant::now();
+        if scheduled {
+            let reqs: Vec<_> = cfg4
+                .lights
+                .iter()
+                .map(|l| {
+                    (
+                        l.key.clone(),
+                        args(json!({"kelvin": 2000, "brightness": 20})),
+                    )
+                })
+                .collect();
+            let out = ctrl_w
+                .automatic_cct_scheduled_batch(reqs, None)
+                .await
+                .unwrap();
+            for l in &cfg4.lights {
+                let res = out[&l.key].as_ref().unwrap();
+                assert!(!res.skipped);
+            }
+        } else {
+            let reqs: Vec<_> = cfg4
+                .lights
+                .iter()
+                .map(|l| AutomaticTarget {
+                    key: l.key.clone(),
+                    kelvin: 2000.0,
+                    brightness: Some(20.0),
+                    gm: None,
+                })
+                .collect();
+            let out = ctrl_w.automatic_cct_batch(reqs, None).await.unwrap();
+            assert_eq!(out.len(), 4);
+        }
+        let wo_elapsed = t_wo.elapsed();
+        assert!(
+            wo_elapsed < Duration::from_millis(700),
+            "batched white-only dusk (scheduled={scheduled}) should share 2x 200ms sleeps, took {wo_elapsed:?}"
+        );
+        for l in &cfg4.lights {
+            let st = link_w.fixtures.state(l.address);
+            assert_eq!(st.cct, Some(2700));
+            assert!(st.sleep);
+            assert!(lib.get_automatic_off(&l.key));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn automatic_cct_batch_persists_fast_verified_off_when_sibling_read_fails_with_unavailable_or_abort()
+ {
+    use std::sync::atomic::AtomicUsize;
+
+    use amaran_ble::controller::AutomaticTarget;
+    use amaran_ble::link::Accept;
+    use amaran_mesh::FanState;
+    use amaran_mesh::product::ProductInfo;
+
+    struct FaultOnSecondOffVerifyLink {
+        inner: Arc<FakeLink>,
+        fail_address: u16,
+        reads_on_fail: AtomicUsize,
+        abort_signal: Option<Signal>,
+    }
+
+    #[async_trait::async_trait]
+    impl MeshLink for FaultOnSecondOffVerifyLink {
+        fn ready(&self) -> bool {
+            self.inner.ready()
+        }
+        fn subscribe_ready(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+            self.inner.subscribe_ready()
+        }
+        fn connection_status(&self) -> Option<ConnectionStatus> {
+            self.inner.connection_status()
+        }
+        async fn connect(&self) -> amaran_ble::Result<()> {
+            self.inner.connect().await
+        }
+        async fn disconnect(&self) {
+            self.inner.disconnect().await
+        }
+        async fn send(&self, address: u16, payload: &[u8]) -> amaran_ble::Result<()> {
+            self.inner.send(address, payload).await
+        }
+        async fn read_state(&self, address: u16) -> amaran_ble::Result<FixtureState> {
+            if address == self.fail_address {
+                let count = self.reads_on_fail.fetch_add(1, Ordering::SeqCst) + 1;
+                if count == 2 {
+                    if let Some(sig) = &self.abort_signal {
+                        sig.abort();
+                        return Err(sig.reason());
+                    }
+                    return Err(BleError::unavailable(
+                        "BLE link lost during off fastVerify",
+                        1000,
+                    ));
+                }
+            }
+            self.inner.read_state(address).await
+        }
+        async fn read_fan(&self, address: u16) -> amaran_ble::Result<FanState> {
+            self.inner.read_fan(address).await
+        }
+        async fn read_product_info(&self, address: u16) -> amaran_ble::Result<ProductInfo> {
+            self.inner.read_product_info(address).await
+        }
+        fn supports_configuration(&self) -> bool {
+            self.inner.supports_configuration()
+        }
+        async fn configuration(
+            &self,
+            address: u16,
+            request: &[u8],
+            accept: Accept,
+        ) -> amaran_ble::Result<Vec<u8>> {
+            self.inner.configuration(address, request, accept).await
+        }
+    }
+
+    let mut cfg = config();
+    cfg.lights = vec![
+        light("l1", "White 1", 6, amaran_mesh::LightModel::Amaran200xS),
+        light("l2", "White 2", 10, amaran_mesh::LightModel::Amaran200xS),
+    ];
+
+    for use_abort in [false, true] {
+        let dir = temp_dir();
+        let inner = FakeLink::new(&cfg);
+        for addr in [6u16, 10u16] {
+            awake(&inner, addr);
+            let mut s = inner.fixtures.state(addr);
+            s.cct = Some(2700); // already parked at cct_min so batch goes straight to off_prepared
+            s.intensity = 500;
+            inner.fixtures.set_state(addr, &s);
+        }
+        let signal = use_abort.then(Signal::new);
+        let link = Arc::new(FaultOnSecondOffVerifyLink {
+            inner: inner.clone(),
+            fail_address: 10,
+            reads_on_fail: AtomicUsize::new(0),
+            abort_signal: signal.clone(),
+        });
+        let library = Arc::new(LocalLibrary::open(dir.path()).unwrap());
+        let control = VerifiedController::new(
+            shared_config(cfg.clone()),
+            link as Arc<dyn MeshLink>,
+            Some(library),
+        );
+        let targets = vec![
+            AutomaticTarget {
+                key: "l1".into(),
+                kelvin: 2000.0,
+                brightness: Some(50.0),
+                gm: None,
+            },
+            AutomaticTarget {
+                key: "l2".into(),
+                kelvin: 2000.0,
+                brightness: Some(50.0),
+                gm: None,
+            },
+        ];
+        let err = control
+            .automatic_cct_batch(targets, signal)
+            .await
+            .expect_err("expected abort or unavailable error during off fastVerify");
         if use_abort {
             assert!(matches!(err, BleError::Aborted { .. }), "got {err:?}");
         } else {
