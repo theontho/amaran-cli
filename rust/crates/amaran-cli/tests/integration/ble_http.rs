@@ -965,14 +965,17 @@ fn ble_info_all_uses_batch_endpoint_and_falls_back_on_legacy_daemons() {
         });
         let run = Cli::new().run(&["ble", "info", "-u", &legacy.url]);
         assert_eq!(run.status, 0, "status={status} {}", run.output());
-        assert_eq!(
-            *seen_fb.lock().unwrap(),
-            vec![
-                "/",
-                "/lights/all/info",
-                "/lights/l1/info",
-                "/lights/l2/info"
-            ]
+        let seen = seen_fb.lock().unwrap().clone();
+        assert_eq!(&seen[..2], &["/", "/lights/all/info"]);
+        let mut fallback_reqs = seen[2..].to_vec();
+        fallback_reqs.sort();
+        assert_eq!(fallback_reqs, vec!["/lights/l1/info", "/lights/l2/info"]);
+        let l1_pos = run.stdout.find("l1").unwrap_or(usize::MAX);
+        let l2_pos = run.stdout.find("l2").unwrap_or(0);
+        assert!(
+            l1_pos < l2_pos,
+            "expected deterministic CLI output order l1 before l2: {}",
+            run.stdout
         );
     }
 
