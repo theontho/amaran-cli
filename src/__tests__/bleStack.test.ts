@@ -12,7 +12,7 @@ import { capabilities, type MeshLink, VerifiedController, validateAction } from 
 import { cmac, MeshCrypto } from '../ble/crypto.js';
 import { DashboardStore } from '../ble/dashboard.js';
 import { EFFECTS, effectPacket } from '../ble/effects.js';
-import { LocalLibrary } from '../ble/library.js';
+import { LocalLibrary, type SteadyHistory } from '../ble/library.js';
 import { packet } from '../ble/packets.js';
 import { bodyOf, createBleServer } from '../ble/server.js';
 import { decodeProductInfo } from '../ble/settings.js';
@@ -2786,11 +2786,11 @@ describe('PR 12 batched auto-cct, scene fan batching, and pipelined productInfoB
   });
 
   it('commits pending automaticOff and steady updates to library.json on early abort or BleUnavailableError', async () => {
-    const twoWhiteConfig: MeshConfig = {
+    const mixedConfig: MeshConfig = {
       ...config,
       lights: [
         { key: 'l1', name: 'White 1', address: 6, mac: '', model: '200x-s' },
-        { key: 'l2', name: 'White 2', address: 10, mac: '', model: '200x-s' },
+        { key: 'l2', name: 'Color 2', address: 10, mac: '', model: '150c' },
       ],
     };
 
@@ -2799,7 +2799,7 @@ describe('PR 12 batched auto-cct, scene fan batching, and pipelined productInfoB
       dirs.push(dir);
       const lib = new LocalLibrary(dir);
       const link = fakeLink();
-      for (const light of twoWhiteConfig.lights) {
+      for (const light of mixedConfig.lights) {
         const state = link.states.get(light.address);
         if (state) {
           state.sleep = false;
@@ -2821,7 +2821,7 @@ describe('PR 12 batched auto-cct, scene fan batching, and pipelined productInfoB
         await origSend(address, payload);
       });
 
-      const ctrl = fastController(twoWhiteConfig, link, lib);
+      const ctrl = fastController(mixedConfig, link, lib);
       const call = ctrl.automaticCctBatch(
         [
           { key: 'l1', kelvin: 2000, brightness: 50 },
@@ -3657,6 +3657,525 @@ describe('PR 12 batched auto-cct, scene fan batching, and pipelined productInfoB
     } finally {
       await new Promise<void>((r) => targetServer.close(() => r()));
       await new Promise<void>((r) => proxyServer.close(() => r()));
+    }
+  });
+});
+
+describe('PR 19: wake dual-stack, transitionNow stopped-fan batching, and white-only dusk batching', () => {
+  it('wires link.wake() for explicit user actions and GET /dashboard/status while preserving backoff for background callers', async () => {
+    const link = fakeLink();
+    let wakes = 0;
+    let nextRetryAt = Date.now() + 30_000;
+    let wakeClearsBackoff = true;
+    const wakeableLink: MeshLink = Object.assign(link, {
+      wake() {
+        wakes++;
+        if (wakeClearsBackoff) nextRetryAt = 0;
+      },
+      readProductInfo: vi.fn(async () => ({
+        driverSoftware: 1,
+        driverHardware: 1,
+        controllerSoftware: 1,
+        controllerHardware: 1,
+        protocolVersion: 1,
+        cctMin: 2700,
+        cctMax: 6500,
+        effects: { manual: true, music: false, picker: false, program: false, touchbar: false },
+      })),
+    });
+    Object.defineProperty(wakeableLink, 'connectionStatus', {
+      configurable: true,
+      get() {
+        return {
+          state: link.ready ? ('connected' as const) : ('offline' as const),
+          nextRetryAt,
+          lastError: link.ready ? undefined : 'No powered mesh proxy',
+          resetRequired: false,
+        };
+      },
+    });
+    const setOffline = () => {
+      link.ready = false;
+      nextRetryAt = Date.now() + 30_000;
+    };
+    link.connect.mockImplementation(async () => {
+      if (Date.now() < nextRetryAt) throw new BleUnavailableError('No powered mesh proxy', nextRetryAt - Date.now());
+      link.ready = true;
+      nextRetryAt = 0;
+    });
+
+    const controller = fastController(config, wakeableLink);
+
+    // Background callers MUST NOT wake offline backoff.
+    setOffline();
+    await expect(controller.automaticCctScheduledBatch([{ key: 'desk', body: { kelvin: 4000 } }])).rejects.toThrow(
+      BleUnavailableError
+    );
+    expect(wakes).toBe(0);
+
+    setOffline();
+    await expect(controller.dashboardSnapshot(['desk'], undefined, { background: true })).rejects.toThrow(
+      BleUnavailableError
+    );
+    expect(wakes).toBe(0);
+
+    // Explicit controller operations wake backoff and succeed immediately.
+    setOffline();
+    await expect(controller.execute('desk', 'on', {})).resolves.toMatchObject({ sleep: false });
+    expect(wakes).toBe(1);
+
+    setOffline();
+    await expect(controller.batch(['desk'], 'brightness', { value: 25 })).resolves.toMatchObject({
+      delivery: 'batched-unicast',
+    });
+    expect(wakes).toBe(2);
+
+    setOffline();
+    await expect(controller.productInfo('desk')).resolves.toBeDefined();
+    expect(wakes).toBe(3);
+
+    setOffline();
+    await expect(controller.productInfoBatch(['desk', 'back'])).resolves.toHaveProperty('desk');
+    expect(wakes).toBe(4);
+
+    setOffline();
+    await expect(controller.fans(['desk'])).resolves.toHaveProperty('desk');
+    expect(wakes).toBe(5);
+
+    setOffline();
+    await expect(controller.snapshot(['desk'], false)).resolves.toHaveProperty('desk');
+    expect(wakes).toBe(6);
+
+    setOffline();
+    await expect(controller.automaticCctBatch([{ key: 'desk', kelvin: 4000 }])).resolves.toHaveProperty('desk');
+    expect(wakes).toBe(7);
+
+    // HTTP server: explicit GET /dashboard/status wakes, while background monitor does NOT.
+    wakeClearsBackoff = true;
+    const server = createBleServer(controller, new LocalLibrary(), { monitor: false });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const port = (server.address() as { port: number }).port;
+    try {
+      setOffline();
+      const before = wakes;
+      const resp = await fetch(`http://127.0.0.1:${port}/dashboard/status`);
+      expect(resp.status).toBe(200);
+      expect(wakes).toBeGreaterThan(before);
+    } finally {
+      await server.stopPrograms();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it('batches transitionNow stopped-fan tails into one 300ms settle sleep while enforcing thermal and LED safety', async () => {
+    const fourConfig: MeshConfig = {
+      ...config,
+      lights: [
+        { key: 'l1', name: 'L1', address: 6, mac: '', model: '200x' },
+        { key: 'l2', name: 'L2', address: 10, mac: '', model: '200x' },
+        { key: 'l3', name: 'L3', address: 14, mac: '', model: '200x' },
+        { key: 'l4', name: 'L4', address: 18, mac: '', model: '200x' },
+      ],
+    };
+    const link = fakeLink();
+    for (const light of fourConfig.lights) {
+      link.states.set(light.address, {
+        sleep: false,
+        intensity: 400,
+        mode: 'cct',
+        cct: 5000,
+        observedAt: new Date().toISOString(),
+      });
+      link.fans.set(light.address, {
+        mode: FAN_MODES.smart,
+        speed: 1200,
+        temperature: 34,
+        highTemperature: false,
+        supported: {
+          silent: true,
+          low: true,
+          medium: true,
+          high: true,
+          off: true,
+          max: true,
+          smart: true,
+          manual: true,
+        },
+      });
+    }
+    const delays: number[] = [];
+    const controller = new VerifiedController(fourConfig, link, undefined, {
+      delayMs: async (ms) => {
+        delays.push(ms);
+      },
+    });
+    const targets: Record<string, FixtureState> = {};
+    for (const light of fourConfig.lights) {
+      targets[light.key] = {
+        sleep: true,
+        intensity: 0,
+        mode: 'cct',
+        cct: 5000,
+        fan: { mode: 'off' },
+        observedAt: new Date().toISOString(),
+      };
+    }
+
+    const res = await controller.transitionScene(targets, 0.5);
+    expect(delays.filter((ms) => ms === 300)).toHaveLength(1);
+    expect(link.readFan).toHaveBeenCalledTimes(12); // 4 initial + 4 fresh post-fade pre-stop + 4 batched verify
+    for (const light of fourConfig.lights) {
+      expect(res.states[light.key].sleep).toBe(true);
+      expect(res.states[light.key].fan).toEqual({ mode: 'off' });
+      expect(link.fans.get(light.address)?.mode).toBe(FAN_MODES.off);
+    }
+
+    // Safety: rejecting stopped fan on an emitting scene never sends a fan-off packet.
+    const sendsBefore = link.send.mock.calls.length;
+    await expect(
+      controller.transitionScene(
+        {
+          l1: {
+            sleep: false,
+            intensity: 300,
+            mode: 'cct',
+            cct: 5000,
+            fan: { mode: 'off' },
+            observedAt: new Date().toISOString(),
+          },
+        },
+        0.5
+      )
+    ).rejects.toThrow(/Stopped fan cannot accompany an emitting scene/);
+    expect(link.send.mock.calls.length).toBe(sendsBefore);
+  });
+
+  it('batches white-only dusk park+off in automaticCctScheduledBatch & automaticCctBatch with 1 fsync and isolates faults', async () => {
+    const fourWhiteConfig: MeshConfig = {
+      ...config,
+      lights: [
+        { key: 'w1', name: 'White 1', address: 6, mac: '', model: '200x' },
+        { key: 'w2', name: 'White 2', address: 10, mac: '', model: '200x' },
+        { key: 'w3', name: 'White 3', address: 14, mac: '', model: '200x' },
+        { key: 'w4', name: 'White 4', address: 18, mac: '', model: '200x' },
+      ],
+    };
+
+    for (const mode of ['scheduled', 'batch'] as const) {
+      const link = fakeLink();
+      for (const light of fourWhiteConfig.lights) {
+        link.states.set(light.address, {
+          sleep: false,
+          intensity: 500,
+          mode: 'cct',
+          cct: 5600,
+          observedAt: new Date().toISOString(),
+        });
+      }
+      let runtimeWrites = 0;
+      const autoOff = new Set<string>();
+      const steady = new Map<string, FixtureState>();
+      const history: SteadyHistory = {
+        getSteady: (k) => steady.get(k),
+        saveSteady: (k, s) => {
+          runtimeWrites++;
+          steady.set(k, s);
+        },
+        getAutomaticOff: (k) => autoOff.has(k),
+        setAutomaticOff: (k, v) => {
+          runtimeWrites++;
+          if (v) autoOff.add(k);
+          else autoOff.delete(k);
+        },
+        updateRuntime: (patch) => {
+          runtimeWrites++;
+          if (patch.steady) for (const [k, v] of Object.entries(patch.steady)) steady.set(k, v);
+          if (patch.automaticOff) {
+            for (const [k, v] of Object.entries(patch.automaticOff)) {
+              if (v) autoOff.add(k);
+              else autoOff.delete(k);
+            }
+          }
+        },
+      };
+      const delays: number[] = [];
+      const controller = new VerifiedController(fourWhiteConfig, link, history, {
+        delayMs: async (ms) => {
+          delays.push(ms);
+        },
+      });
+
+      if (mode === 'scheduled') {
+        const out = await controller.automaticCctScheduledBatch(
+          fourWhiteConfig.lights.map((l) => ({ key: l.key, body: { kelvin: 2000, brightness: 20 } }))
+        );
+        for (const l of fourWhiteConfig.lights) {
+          expect(out[l.key]).toMatchObject({ ok: true, result: { skipped: false, strategy: 'off' } });
+          expect(link.states.get(l.address)?.cct).toBe(2700);
+          expect(link.states.get(l.address)?.sleep).toBe(true);
+          expect(autoOff.has(l.key)).toBe(true);
+        }
+      } else {
+        const out = await controller.automaticCctBatch(
+          fourWhiteConfig.lights.map((l) => ({ key: l.key, kelvin: 2000, brightness: 20 }))
+        );
+        for (const l of fourWhiteConfig.lights) {
+          expect(out[l.key]).toMatchObject({ skipped: false, strategy: 'off' });
+          expect(link.states.get(l.address)?.cct).toBe(2700);
+          expect(link.states.get(l.address)?.sleep).toBe(true);
+          expect(autoOff.has(l.key)).toBe(true);
+        }
+      }
+      // 1 shared 200ms settle for park + 1 shared 200ms settle for off (not 2*N = 8!).
+      expect(delays.filter((ms) => ms === 200)).toHaveLength(2);
+      // Single batched runtime commit (1 fsync instead of 3*N = 12!).
+      expect(runtimeWrites).toBe(1);
+    }
+
+    // Fault isolation: if w2 fails park write, w2 STILL powers off + sets automaticOff, reports error for w2,
+    // while w1/w3/w4 all succeed cleanly.
+    const faultLink = fakeLink();
+    for (const light of fourWhiteConfig.lights) {
+      faultLink.states.set(light.address, {
+        sleep: false,
+        intensity: 500,
+        mode: 'cct',
+        cct: 5600,
+        observedAt: new Date().toISOString(),
+      });
+    }
+    const origSend = faultLink.send.getMockImplementation();
+    if (!origSend) throw new Error('missing send');
+    faultLink.send.mockImplementation(async (address: number, payload: Buffer) => {
+      // Fail CCT park (0x82) for w2 (address 10), allow power-off (0x8c)
+      if (address === 10 && payload[9] === 0x82) {
+        throw new Error('simulated park write failure');
+      }
+      await origSend(address, payload);
+    });
+    const autoOffFault = new Set<string>();
+    const faultHistory: SteadyHistory = {
+      getSteady: () => undefined,
+      saveSteady: () => undefined,
+      getAutomaticOff: (k) => autoOffFault.has(k),
+      setAutomaticOff: (k, v) => {
+        if (v) autoOffFault.add(k);
+        else autoOffFault.delete(k);
+      },
+      updateRuntime: (patch) => {
+        if (patch.automaticOff) {
+          for (const [k, v] of Object.entries(patch.automaticOff)) {
+            if (v) autoOffFault.add(k);
+            else autoOffFault.delete(k);
+          }
+        }
+      },
+    };
+    const faultCtrl = new VerifiedController(fourWhiteConfig, faultLink, faultHistory, {
+      delayMs: async () => undefined,
+    });
+    const faultOut = await faultCtrl.automaticCctBatch(
+      fourWhiteConfig.lights.map((l) => ({ key: l.key, kelvin: 2000, brightness: 20 }))
+    );
+    expect(faultOut.w1).toMatchObject({ skipped: false, strategy: 'off' });
+    expect(faultOut.w3).toMatchObject({ skipped: false, strategy: 'off' });
+    expect(faultOut.w4).toMatchObject({ skipped: false, strategy: 'off' });
+    expect('error' in faultOut.w2).toBe(true);
+    expect(faultLink.states.get(10)?.sleep).toBe(true);
+    expect(autoOffFault.has('w2')).toBe(true);
+  });
+
+  it('persists automaticOff for white-only lights verified in parallel fastVerify when a sibling fails with BleUnavailableError or abort', async () => {
+    const twoWhiteConfig: MeshConfig = {
+      ...config,
+      lights: [
+        { key: 'l1', name: 'White 1', address: 6, mac: '', model: '200x-s' },
+        { key: 'l2', name: 'White 2', address: 10, mac: '', model: '200x-s' },
+      ],
+    };
+
+    for (const mode of ['unavailable', 'abort'] as const) {
+      const dir = mkdtempSync(path.join(tmpdir(), `amaran-fastverify-off-${mode}-`));
+      dirs.push(dir);
+      const lib = new LocalLibrary(dir);
+      const link = fakeLink();
+      for (const light of twoWhiteConfig.lights) {
+        const state = link.states.get(light.address);
+        if (state) {
+          state.sleep = false;
+          state.cct = 2700; // already parked at cct_min so batch goes straight to offPrepared
+          state.intensity = 500;
+        }
+      }
+      const abort = new AbortController();
+      const origReadState = link.readState.getMockImplementation();
+      if (!origReadState) throw new Error('Missing readState');
+      let l2Reads = 0;
+      link.readState.mockImplementation(async (address: number) => {
+        if (address === 10) {
+          l2Reads++;
+          if (l2Reads === 2) {
+            // 1st read is Phase 1 pre-read; 2nd read is offPrepared fastVerify
+            if (mode === 'abort') {
+              // Let l1 fastVerify settle first before aborting on l2
+              await Promise.resolve();
+              abort.abort(new Error('aborted during off fastVerify'));
+              throw abort.signal.reason;
+            }
+            throw new BleUnavailableError('BLE link lost during off fastVerify', 1000);
+          }
+        }
+        return origReadState(address);
+      });
+
+      const ctrl = fastController(twoWhiteConfig, link, lib);
+      const call = ctrl.automaticCctBatch(
+        [
+          { key: 'l1', kelvin: 2000, brightness: 50 },
+          { key: 'l2', kelvin: 2000, brightness: 50 },
+        ],
+        abort.signal
+      );
+      if (mode === 'abort') {
+        await expect(call).rejects.toThrow('aborted during off fastVerify');
+      } else {
+        await expect(call).rejects.toBeInstanceOf(BleUnavailableError);
+      }
+
+      const persisted = JSON.parse(readFileSync(path.join(dir, 'library.json'), 'utf8')) as {
+        automaticOff?: Record<string, boolean>;
+      };
+      expect(persisted.automaticOff?.l1).toBe(true);
+      const reloaded = new LocalLibrary(dir);
+      expect(reloaded.getAutomaticOff('l1')).toBe(true);
+    }
+  });
+
+  it('refreshes fan telemetry after transitionNow fade and blocks stopped cooling if thermal protection activates mid-fade', async () => {
+    const twoConfig: MeshConfig = {
+      ...config,
+      lights: [
+        { key: 'l1', name: 'L1', address: 6, mac: '', model: '200x' },
+        { key: 'l2', name: 'L2', address: 10, mac: '', model: '200x' },
+      ],
+    };
+    const link = fakeLink();
+    for (const light of twoConfig.lights) {
+      link.states.set(light.address, {
+        sleep: false,
+        intensity: 400,
+        mode: 'cct',
+        cct: 5000,
+        observedAt: new Date().toISOString(),
+      });
+      link.fans.set(light.address, {
+        mode: FAN_MODES.smart,
+        speed: 1200,
+        temperature: 34,
+        highTemperature: false,
+        supported: {
+          silent: true,
+          low: true,
+          medium: true,
+          high: true,
+          off: true,
+          max: true,
+          smart: true,
+          manual: true,
+        },
+      });
+    }
+    const origSend = link.send.getMockImplementation();
+    if (!origSend) throw new Error('Missing send');
+    const fanStopSends: number[] = [];
+    link.send.mockImplementation(async (address: number, payload: Buffer) => {
+      if (payload[9] === 0x89) fanStopSends.push(address);
+      await origSend(address, payload);
+      // Simulate thermal protection tripping on l2 during the lighting fade!
+      if (address === 10 && payload[9] === 0x82) {
+        const fan = link.fans.get(10);
+        if (fan) fan.highTemperature = true;
+      }
+    });
+
+    const controller = fastController(twoConfig, link);
+    const targets: Record<string, FixtureState> = {};
+    for (const light of twoConfig.lights) {
+      targets[light.key] = {
+        sleep: true,
+        intensity: 0,
+        mode: 'cct',
+        cct: 5000,
+        fan: { mode: 'off' },
+        observedAt: new Date().toISOString(),
+      };
+    }
+
+    await expect(controller.transitionScene(targets, 0.5)).rejects.toThrow(/Thermal protection is active/);
+    expect(fanStopSends).toEqual([]);
+  });
+
+  it('reconciles partially sent off commands on mid-send cancellation and BleUnavailableError without marking unsent lights', async () => {
+    const twoWhiteConfig: MeshConfig = {
+      ...config,
+      lights: [
+        { key: 'l1', name: 'White 1', address: 6, mac: '', model: '200x-s' },
+        { key: 'l2', name: 'White 2', address: 10, mac: '', model: '200x-s' },
+      ],
+    };
+
+    for (const mode of ['abort', 'unavailable'] as const) {
+      const dir = mkdtempSync(path.join(tmpdir(), `amaran-midsend-off-${mode}-`));
+      dirs.push(dir);
+      const lib = new LocalLibrary(dir);
+      const link = fakeLink();
+      for (const light of twoWhiteConfig.lights) {
+        const state = link.states.get(light.address);
+        if (state) {
+          state.sleep = false;
+          state.cct = 2700; // already parked so batch enters offPrepared directly
+          state.intensity = 500;
+        }
+      }
+      const abort = new AbortController();
+      const origSend = link.send.getMockImplementation();
+      if (!origSend) throw new Error('Missing send');
+      link.send.mockImplementation(async (address: number, payload: Buffer) => {
+        if (address === 10 && payload[9] === 0x8c) {
+          if (mode === 'abort') {
+            abort.abort(new Error('cancelled mid-send on l2'));
+            throw abort.signal.reason;
+          }
+          link.ready = false;
+          throw new BleUnavailableError('BLE link dropped mid-send on l2', 1000);
+        }
+        await origSend(address, payload);
+      });
+
+      const ctrl = fastController(twoWhiteConfig, link, lib);
+      const call = ctrl.automaticCctBatch(
+        [
+          { key: 'l1', kelvin: 2000, brightness: 50 },
+          { key: 'l2', kelvin: 2000, brightness: 50 },
+        ],
+        abort.signal
+      );
+      if (mode === 'abort') {
+        await expect(call).rejects.toThrow('cancelled mid-send on l2');
+      } else {
+        await expect(call).rejects.toBeInstanceOf(BleUnavailableError);
+      }
+
+      const persisted = JSON.parse(readFileSync(path.join(dir, 'library.json'), 'utf8')) as {
+        automaticOff?: Record<string, boolean>;
+        steady?: Record<string, FixtureState>;
+      };
+      expect(persisted.automaticOff?.l1).toBe(true);
+      expect(persisted.automaticOff?.l2).toBeUndefined();
+      expect(persisted.steady?.l1?.cct).toBe(2700);
+      const reloaded = new LocalLibrary(dir);
+      expect(reloaded.getAutomaticOff('l1')).toBe(true);
+      expect(reloaded.getAutomaticOff('l2')).toBe(false);
     }
   });
 });

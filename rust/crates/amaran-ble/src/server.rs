@@ -429,7 +429,7 @@ impl BleServer {
                     || !state.controller.link().ready()
                     || state.has_active_dashboard();
                 if should_poll {
-                    if let Err(error) = refresh_status(&state).await {
+                    if let Err(error) = refresh_status(&state, false).await {
                         eprintln!("BLE background readback unavailable: {error}");
                     }
                     state.ready_notify.notify_waiters();
@@ -489,14 +489,17 @@ impl BleServer {
     }
 }
 
-fn refresh_status(state: &Arc<AppState>) -> SharedStatus {
+fn refresh_status(state: &Arc<AppState>, wake: bool) -> SharedStatus {
+    if wake {
+        state.controller.link().wake();
+    }
     let mut slot = state.status_refresh.lock().unwrap();
     if let Some(refresh) = slot.as_ref() {
         return refresh.clone();
     }
     let owner = state.clone();
     let task = tokio::spawn(async move {
-        let result = refresh_once(&owner).await;
+        let result = refresh_once(&owner, wake).await;
         *owner.status_refresh.lock().unwrap() = None;
         result
     });
@@ -510,7 +513,7 @@ fn refresh_status(state: &Arc<AppState>) -> SharedStatus {
     refresh
 }
 
-async fn refresh_once(state: &AppState) -> Result<DashboardStatus> {
+async fn refresh_once(state: &AppState, wake: bool) -> Result<DashboardStatus> {
     let generation = state.live_refresh.lock().unwrap().generation;
     let observed_at = tokio::time::Instant::now();
     let signal = Signal::timeout(15_000);
@@ -518,9 +521,13 @@ async fn refresh_once(state: &AppState) -> Result<DashboardStatus> {
     let keys = controller.connected_light_keys();
     let (lighting, fans) = if keys.is_empty() {
         (IndexMap::new(), IndexMap::new())
-    } else {
+    } else if wake {
         controller
             .dashboard_snapshot(Some(keys), Some(signal))
+            .await?
+    } else {
+        controller
+            .dashboard_snapshot_background(Some(keys), Some(signal))
             .await?
     };
     let config = controller.config();
@@ -1652,13 +1659,14 @@ async fn dispatch(
             .as_ref()
             .filter(|circadian| circadian.supports_tick())
             .ok_or_else(|| BleError::msg("Circadian tick is unavailable"))?;
+        controller.link().wake();
         let updated = circadian.tick().await?;
         state.broadcast_changed("circadian");
         return ok(updated);
     }
     if route == "/dashboard/status" && get {
         state.note_dashboard_read();
-        let refresh = refresh_status(state);
+        let refresh = refresh_status(state, true);
         match deadline(refresh, DASHBOARD_READBACK_TIMEOUT_MS, "Dashboard readback").await {
             Ok(result) => return verified(result),
             Err(error) => {
@@ -1965,6 +1973,7 @@ async fn dispatch(
             && !key.is_empty()
         {
             let value = body.object(4096).await?;
+            controller.link().wake();
             let result = controller
                 .automatic_cct(&decode_component(key)?, value, Some(signal.clone()))
                 .await?;

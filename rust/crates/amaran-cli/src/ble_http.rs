@@ -1451,6 +1451,39 @@ impl BleHttp {
         self.library_request(&format!("/lights/{}/info", enc(node_id)), Method::GET, None)
             .await
     }
+    pub async fn get_all_product_info(
+        &self,
+        device_ids: &[String],
+    ) -> Result<Option<Map<String, Value>>, String> {
+        if device_ids.is_empty() || !self.has("productInfo") || !self.has("batch") {
+            return Ok(None);
+        }
+        let response = match self
+            .request_with_status("/lights/all/info", Method::GET, None, REQUEST_TIMEOUT_MS)
+            .await
+        {
+            Ok((_, data)) => data,
+            Err((Some(404 | 405), _)) => return Ok(None),
+            Err((Some(400), msg)) if msg.contains("Unknown fixture") => return Ok(None),
+            Err((_, msg)) => return Err(msg),
+        };
+        if !ok_true(&response) {
+            let msg = error_or(&response, "BLE library operation failed");
+            if msg.contains("Unknown fixture") {
+                return Ok(None);
+            }
+            return Err(msg);
+        }
+        let Some(Value::Object(map)) = field(&response, "result") else {
+            return Ok(None);
+        };
+        for id in device_ids {
+            if !map.get(id).is_some_and(Value::is_object) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(map.clone()))
+    }
     pub async fn inspect_mesh(&self) -> CmdResult {
         self.library_request("/mesh/inspect", Method::GET, None)
             .await

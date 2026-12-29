@@ -790,7 +790,7 @@ impl VerifiedController {
             });
         }
         let task_signal = signal.clone();
-        self.serialize(signal, move |this| async move {
+        self.serialize_explicit(signal, move |this| async move {
             let state = this
                 .read_state(light.address, task_signal.as_ref())
                 .await
@@ -1147,6 +1147,18 @@ impl VerifiedController {
 
     // ----- queue -----
 
+    async fn serialize_explicit<T, F, Fut>(&self, signal: Option<Signal>, work: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(VerifiedController) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T>> + Send + 'static,
+    {
+        if !self.inner.stopping.load(Ordering::SeqCst) {
+            self.inner.link.wake();
+        }
+        self.serialize(signal, work).await
+    }
+
     async fn serialize<T, F, Fut>(&self, signal: Option<Signal>, work: F) -> Result<T>
     where
         T: Send + 'static,
@@ -1440,15 +1452,35 @@ impl VerifiedController {
         }
     }
 
-    /// Best-effort readback for the live dashboard: reads reachable fixtures
-    /// first in bounded pipelined chunks (yielding the BLE queue between chunks
-    /// so user commands preempt promptly), skips silent fixtures that are
-    /// cooling down once at least one fixture answered, and succeeds as long as
-    /// at least one fixture responds.
+    /// Best-effort readback for an explicit dashboard status request: wakes
+    /// offline backoff when eligible, reads reachable fixtures first in bounded
+    /// pipelined chunks (yielding the BLE queue between chunks so user commands
+    /// preempt promptly), skips silent fixtures that are cooling down once at
+    /// least one fixture answered, and succeeds as long as at least one fixture
+    /// responds.
     pub async fn dashboard_snapshot(
         &self,
         keys: Option<Vec<String>>,
         signal: Option<Signal>,
+    ) -> Result<(States<FixtureState>, States<FanState>)> {
+        self.dashboard_snapshot_inner(keys, signal, true).await
+    }
+
+    /// Background-monitor variant of [`Self::dashboard_snapshot`] that preserves
+    /// exponential offline backoff without waking the link.
+    pub async fn dashboard_snapshot_background(
+        &self,
+        keys: Option<Vec<String>>,
+        signal: Option<Signal>,
+    ) -> Result<(States<FixtureState>, States<FanState>)> {
+        self.dashboard_snapshot_inner(keys, signal, false).await
+    }
+
+    async fn dashboard_snapshot_inner(
+        &self,
+        keys: Option<Vec<String>>,
+        signal: Option<Signal>,
+        wake: bool,
     ) -> Result<(States<FixtureState>, States<FanState>)> {
         enum ChunkOutcome {
             Ok(Box<(MeshLight, FixtureState, Option<FanState>)>),
@@ -1462,6 +1494,9 @@ impl VerifiedController {
             return Err(BleError::msg("Snapshot requires unique, nonempty targets"));
         }
         let lights = self.connected_lights(&keys)?;
+        if wake && !self.inner.stopping.load(Ordering::SeqCst) {
+            self.inner.link.wake();
+        }
         let mut lighting = States::new();
         let mut fans = States::new();
         let mut last_error: Option<BleError> = None;
@@ -2232,7 +2267,7 @@ impl VerifiedController {
         validate_action(&light, action, &body)?;
         let action = action.to_owned();
         let task_signal = signal.clone();
-        self.serialize(signal, move |this| async move {
+        self.serialize_explicit(signal, move |this| async move {
             let signal = task_signal.as_ref();
             let previous = this.read_state(light.address, signal).await?;
             let plain = |state| {
@@ -2393,7 +2428,7 @@ impl VerifiedController {
         let persist_steady = options.persist_steady || action == "effect";
         let action = action.to_owned();
         let task_signal = signal.clone();
-        self.serialize(signal, move |this| async move {
+        self.serialize_explicit(signal, move |this| async move {
             let signal = task_signal.as_ref();
             let dummy_previous = FixtureState {
                 sleep: false,
@@ -2627,7 +2662,7 @@ impl VerifiedController {
         }
         let lights = self.connected_lights(&keys)?;
         let task_signal = signal.clone();
-        self.serialize(signal, move |this| async move {
+        self.serialize_explicit(signal, move |this| async move {
             let signal = task_signal.as_ref();
             this.ensure_link_ready().await?;
             let ordered = this.by_reach(&lights);
@@ -2682,7 +2717,7 @@ impl VerifiedController {
         }
         let lights = self.connected_lights(&keys)?;
         let task_signal = signal.clone();
-        self.serialize(signal, move |this| async move {
+        self.serialize_explicit(signal, move |this| async move {
             let signal = task_signal.as_ref();
             let observed = try_map_bounded(lights.clone(), MESH_PIPELINE_WIDTH, |light| {
                 let this = this.clone();
@@ -2723,7 +2758,7 @@ impl VerifiedController {
         signal: Option<Signal>,
     ) -> Result<States<FixtureState>> {
         let task_signal = signal.clone();
-        self.serialize(signal, move |this| async move {
+        self.serialize_explicit(signal, move |this| async move {
             this.restore_now(states, task_signal.as_ref()).await
         })
         .await
@@ -3131,7 +3166,7 @@ impl VerifiedController {
         }
         let lights = self.connected_lights(&keys)?;
         let task_signal = signal.clone();
-        self.serialize(signal, move |this| async move {
+        self.serialize_explicit(signal, move |this| async move {
             let signal = task_signal.as_ref();
             this.ensure_link_ready().await?;
             let mut starts = Vec::with_capacity(lights.len());
@@ -3262,7 +3297,7 @@ impl VerifiedController {
         }
         let action = action.to_owned();
         let task_signal = signal.clone();
-        self.serialize(signal, move |this| async move {
+        self.serialize_explicit(signal, move |this| async move {
             let signal = task_signal.as_ref();
             this.ensure_link_ready().await?;
             let mut starts = States::new();
@@ -3308,7 +3343,7 @@ impl VerifiedController {
             return Err(BleError::msg("Scene transition requires targets"));
         }
         let task_signal = signal.clone();
-        self.serialize(signal, move |this| async move {
+        self.serialize_explicit(signal, move |this| async move {
             let signal = task_signal.as_ref();
             this.ensure_link_ready().await?;
             let mut starts = States::new();
@@ -3572,15 +3607,51 @@ impl VerifiedController {
                 }
             }
 
+            let stopped_fans: Vec<(MeshLight, FanMode, Option<u32>)> = lights
+                .iter()
+                .filter_map(|light| {
+                    let fan = targets[&light.key].fan.as_ref()?;
+                    stopped_fan(fan.mode, fan.rpm).then(|| (light.clone(), fan.mode, fan.rpm))
+                })
+                .collect();
+            if !stopped_fans.is_empty() {
+                for (light, _, _) in &stopped_fans {
+                    let Some(observed) = result.get(&light.key) else {
+                        return Err(BleError::msg(format!(
+                            "{}: switch the LEDs off or set brightness to zero before requesting stopped cooling",
+                            light.name
+                        )));
+                    };
+                    if !observed.sleep && observed.intensity > 0 {
+                        return Err(BleError::msg(format!(
+                            "{}: switch the LEDs off or set brightness to zero before requesting stopped cooling",
+                            light.name
+                        )));
+                    }
+                }
+                // Re-read fan telemetry after the transition fade (up to 20s) so thermal
+                // protection activated mid-fade blocks stopped cooling before any fan write.
+                let mut fresh_futs = Vec::with_capacity(stopped_fans.len());
+                for (light, _, _) in &stopped_fans {
+                    let this = self.clone();
+                    let addr = light.address;
+                    let key = light.key.clone();
+                    fresh_futs.push(async move {
+                        let fan = this.read_fan(addr, signal).await?;
+                        Ok::<_, BleError>((key, fan))
+                    });
+                }
+                let fresh_fans: HashMap<String, FanState> = stream::iter(fresh_futs)
+                    .buffered(MESH_PIPELINE_WIDTH)
+                    .collect::<Vec<Result<(String, FanState)>>>()
+                    .await
+                    .into_iter()
+                    .collect::<Result<HashMap<_, _>>>()?;
+                self.apply_fans_batch(&stopped_fans, &fresh_fans, signal, Some(&result))
+                    .await?;
+            }
             for light in &lights {
                 let to = &targets[&light.key];
-                let stopped = to
-                    .fan
-                    .as_ref()
-                    .is_some_and(|fan| stopped_fan(fan.mode, fan.rpm));
-                if let (Some(fan), true) = (&to.fan, stopped) {
-                    self.apply_fan(light, fan.mode, fan.rpm, signal).await?;
-                }
                 if to.fan.is_some()
                     && let Some(entry) = result.get_mut(&light.key)
                 {
@@ -3638,7 +3709,7 @@ impl VerifiedController {
             Some(desired) => validate_fan_rpm(desired, rpm)?.map(u32::from),
         };
         let task_signal = signal.clone();
-        self.serialize(signal, move |this| async move {
+        self.serialize_explicit(signal, move |this| async move {
             let signal = task_signal.as_ref();
             this.ensure_link_ready().await?;
             let reads = if desired.is_some() {
@@ -4371,55 +4442,370 @@ impl VerifiedController {
         Ok(verified)
     }
 
-    async fn apply_fan(
+    // ----- automatic CCT, product info, configuration -----
+
+    async fn reconcile_partial_sent(
         &self,
-        light: &MeshLight,
-        desired: FanMode,
-        rpm: Option<u32>,
-        signal: Option<&Signal>,
-    ) -> Result<FanState> {
-        let before = self.read_fan(light.address, signal).await?;
-        self.validate_fan(light, desired, &before, rpm, signal)
-            .await?;
-        if desired != FanMode::Manual && Self::fan_matches(&before, desired, None) {
-            return Ok(before);
+        sent_items: &[&Prepared],
+        fatal_error: &BleError,
+        waited_settle: bool,
+        on_reconciled: &mut impl FnMut(&str, Option<&FixtureState>),
+    ) {
+        if sent_items.is_empty() {
+            return;
         }
-        check(signal)?;
-        let link = &self.inner.link;
-        let attempt = async {
-            link.send(light.address, &fan_packet(desired, rpm.map(f64::from))?)
-                .await?;
-            for _ in 0..5 {
-                sleep(300, signal).await?;
-                let state = self.read_fan(light.address, signal).await?;
-                if state.high_temperature {
-                    return Err(thermal(light));
+        if !fatal_error.is_unavailable() && self.inner.link.ready() {
+            if !waited_settle {
+                let _ = sleep(200, None).await;
+            }
+            let sent_owned: Vec<Prepared> = sent_items.iter().map(|item| (*item).clone()).collect();
+            let reads = map_bounded(sent_owned, MESH_PIPELINE_WIDTH, |item| {
+                let this = self.clone();
+                async move {
+                    if !this.inner.link.ready() {
+                        return (item, Err(BleError::msg("BLE proxy is disconnected")));
+                    }
+                    let res = crate::clock::deadline(
+                        this.inner.link.read_state(item.light.address),
+                        1500,
+                        "Cleanup readback",
+                    )
+                    .await;
+                    (item, res)
                 }
-                if Self::fan_matches(&state, desired, rpm) {
-                    return Ok(state);
+            })
+            .await;
+            for (item, res) in reads {
+                match res {
+                    Ok(observed) if item.expected.matches(&observed) => {
+                        self.heard(item.light.address);
+                        on_reconciled(&item.light.key, Some(&observed));
+                    }
+                    Ok(_) => {}
+                    Err(_) => on_reconciled(&item.light.key, None),
                 }
             }
-            Err(BleError::msg(format!(
-                "{} fan {} did not verify",
-                light.name,
-                if desired == FanMode::Manual {
-                    "mode/RPM"
-                } else {
-                    "mode"
-                }
-            )))
-        }
-        .await;
-        match attempt {
-            Ok(state) => Ok(state),
-            Err(error) => {
-                self.recover_fan_to_smart(light, desired, rpm, error, signal)
-                    .await
+        } else {
+            for item in sent_items {
+                on_reconciled(&item.light.key, None);
             }
         }
     }
 
-    // ----- automatic CCT, product info, configuration -----
+    async fn apply_prepared_batch_isolated(
+        &self,
+        items: &[Prepared],
+        signal: Option<&Signal>,
+        propagate_unavailable: bool,
+        reconcile_partial: bool,
+        mut on_reconciled: impl FnMut(&str, Option<&FixtureState>),
+    ) -> Result<IndexMap<String, Result<FixtureState>>> {
+        let mut outcomes: IndexMap<String, Result<FixtureState>> = IndexMap::new();
+        if items.is_empty() {
+            return Ok(outcomes);
+        }
+        let should_rethrow = |error: &BleError| {
+            signal.is_some_and(Signal::is_aborted)
+                || (propagate_unavailable && error.is_unavailable())
+        };
+        if items.len() == 1 {
+            let item = &items[0];
+            match self.apply(item, signal).await {
+                Ok(state) => {
+                    on_reconciled(&item.light.key, Some(&state));
+                    outcomes.insert(item.light.key.clone(), Ok(state));
+                }
+                Err(error) if should_rethrow(&error) => return Err(error),
+                Err(error) => {
+                    outcomes.insert(item.light.key.clone(), Err(error));
+                }
+            }
+            return Ok(outcomes);
+        }
+        let mut sent_keys = HashSet::with_capacity(items.len());
+        let mut sent_items: Vec<&Prepared> = Vec::with_capacity(items.len());
+        let burst: Result<()> = async {
+            self.ensure_link_ready().await?;
+            for item in items {
+                check(signal)?;
+                self.inner
+                    .link
+                    .send(item.light.address, &item.payload)
+                    .await?;
+                sent_keys.insert(item.light.key.clone());
+                sent_items.push(item);
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = burst
+            && should_rethrow(&error)
+        {
+            if reconcile_partial {
+                self.reconcile_partial_sent(&sent_items, &error, false, &mut on_reconciled)
+                    .await;
+            }
+            return Err(error);
+        }
+        if !sent_keys.is_empty()
+            && let Err(error) = sleep(200, signal).await
+        {
+            if reconcile_partial {
+                self.reconcile_partial_sent(&sent_items, &error, true, &mut on_reconciled)
+                    .await;
+            }
+            return Err(error);
+        }
+        let mut verify_futs = Vec::with_capacity(items.len());
+        for item in items {
+            let this = self.clone();
+            let was_sent = sent_keys.contains(&item.light.key);
+            let addr = item.light.address;
+            let expected = item.expected.clone();
+            verify_futs.push(async move {
+                if !was_sent || !this.inner.link.ready() {
+                    return Ok(None);
+                }
+                match this.inner.link.read_state(addr).await {
+                    Ok(observed) if expected.matches(&observed) => {
+                        this.heard(addr);
+                        Ok(Some(observed))
+                    }
+                    Ok(_) => Ok(None),
+                    Err(error) if should_rethrow(&error) => Err(error),
+                    Err(_) => Ok(None),
+                }
+            });
+        }
+        let fast_verify_results: Vec<Result<Option<FixtureState>>> = stream::iter(verify_futs)
+            .buffered(MESH_PIPELINE_WIDTH)
+            .collect()
+            .await;
+
+        let mut first_err: Option<BleError> = None;
+        let mut retry_items = Vec::new();
+        for (item, res) in items.iter().zip(fast_verify_results) {
+            match res {
+                Ok(Some(observed)) => {
+                    on_reconciled(&item.light.key, Some(&observed));
+                    outcomes.insert(item.light.key.clone(), Ok(observed));
+                }
+                Ok(None) => retry_items.push(item),
+                Err(error) => {
+                    if first_err.is_none() {
+                        first_err = Some(error);
+                    }
+                }
+            }
+        }
+        if let Some(error) = first_err {
+            return Err(error);
+        }
+        for item in retry_items {
+            match self.apply(item, signal).await {
+                Ok(applied) => {
+                    on_reconciled(&item.light.key, Some(&applied));
+                    outcomes.insert(item.light.key.clone(), Ok(applied));
+                }
+                Err(error) if should_rethrow(&error) => return Err(error),
+                Err(error) => {
+                    outcomes.insert(item.light.key.clone(), Err(error));
+                }
+            }
+        }
+        Ok(outcomes)
+    }
+
+    async fn apply_automatic_white_off_batch(
+        &self,
+        items: Vec<(MeshLight, Args, FixtureState)>,
+        pending_steady: &mut IndexMap<String, FixtureState>,
+        pending_auto_off: &mut IndexMap<String, bool>,
+        signal: Option<&Signal>,
+        propagate_unavailable: bool,
+    ) -> Result<IndexMap<String, Result<AutomaticResult>>> {
+        struct Entry {
+            light: MeshLight,
+            latest: FixtureState,
+            was_awake: bool,
+            needs_park_from_sleep: bool,
+            cct_error: Option<BleError>,
+            failed: bool,
+        }
+
+        let mut outcomes: IndexMap<String, Result<AutomaticResult>> = IndexMap::new();
+        if items.is_empty() {
+            return Ok(outcomes);
+        }
+
+        let mut entries = Vec::with_capacity(items.len());
+        let mut park_prepared = Vec::new();
+        let mut park_index: HashMap<String, usize> = HashMap::new();
+
+        for (light, body, state) in items {
+            let caps = capabilities(&light);
+            let min = f64::from(caps.cct_min);
+            let needs_min_cct = state.mode != Mode::Cct || state.cct != Some(caps.cct_min);
+            let was_awake = !state.sleep;
+            let zero_brightness = body.get("brightness").and_then(Value::as_f64) == Some(0.0);
+            let needs_park_from_sleep =
+                state.sleep && needs_min_cct && (state.intensity == 0 || zero_brightness);
+            let idx = entries.len();
+            let mut entry = Entry {
+                light: light.clone(),
+                latest: state.clone(),
+                was_awake,
+                needs_park_from_sleep,
+                cct_error: None,
+                failed: false,
+            };
+
+            if was_awake && needs_min_cct {
+                let current = f64::from(state.intensity) / 10.0;
+                let brightness = body
+                    .get("brightness")
+                    .and_then(Value::as_f64)
+                    .map_or(current, |requested| requested.min(current));
+                if state.mode != Mode::Effect {
+                    pending_steady.insert(light.key.clone(), state.clone());
+                }
+                let mut next = body.clone();
+                next.insert("kelvin".into(), json!(min));
+                next.insert("brightness".into(), json!(brightness));
+                match self.prepare_packet(&light, "cct", &next, &state) {
+                    Ok(prepared) => {
+                        park_index.insert(light.key.clone(), idx);
+                        park_prepared.push(prepared);
+                    }
+                    Err(error) => {
+                        entry.cct_error = Some(error);
+                    }
+                }
+            } else if needs_park_from_sleep {
+                if state.mode != Mode::Effect {
+                    pending_steady.insert(light.key.clone(), state.clone());
+                }
+                let mut next = body.clone();
+                next.insert("kelvin".into(), json!(min));
+                next.insert("brightness".into(), json!(0));
+                match self.prepare_packet(&light, "cct", &next, &state) {
+                    Ok(prepared) => {
+                        park_index.insert(light.key.clone(), idx);
+                        park_prepared.push(prepared);
+                    }
+                    Err(error) => {
+                        entry.failed = true;
+                        outcomes.insert(light.key.clone(), Err(error));
+                    }
+                }
+            }
+            entries.push(entry);
+        }
+
+        if !park_prepared.is_empty() {
+            let park_results = self
+                .apply_prepared_batch_isolated(
+                    &park_prepared,
+                    signal,
+                    propagate_unavailable,
+                    false,
+                    |_, _| {},
+                )
+                .await?;
+            for (key, res) in park_results {
+                let Some(&idx) = park_index.get(&key) else {
+                    continue;
+                };
+                let entry = &mut entries[idx];
+                match res {
+                    Ok(state) => {
+                        entry.latest = state;
+                    }
+                    Err(error) if entry.was_awake => {
+                        entry.cct_error = Some(error);
+                    }
+                    Err(error) => {
+                        entry.failed = true;
+                        outcomes.insert(key, Err(error));
+                    }
+                }
+            }
+        }
+
+        let mut off_prepared = Vec::new();
+        let mut off_index: HashMap<String, usize> = HashMap::new();
+        for (idx, entry) in entries.iter().enumerate() {
+            if entry.failed {
+                continue;
+            }
+            if entry.was_awake || entry.needs_park_from_sleep {
+                if entry.latest.mode != Mode::Effect {
+                    pending_steady.insert(entry.light.key.clone(), entry.latest.clone());
+                }
+                let prepared =
+                    self.prepare_packet(&entry.light, "off", &Args::new(), &entry.latest)?;
+                off_index.insert(entry.light.key.clone(), idx);
+                off_prepared.push(prepared);
+            }
+        }
+
+        if !off_prepared.is_empty() {
+            let off_results = self
+                .apply_prepared_batch_isolated(
+                    &off_prepared,
+                    signal,
+                    propagate_unavailable,
+                    true,
+                    |key, _| {
+                        if !self.is_automatic_off(key) {
+                            pending_auto_off.insert(key.to_owned(), true);
+                        }
+                    },
+                )
+                .await?;
+            for (key, res) in off_results {
+                let Some(&idx) = off_index.get(&key) else {
+                    continue;
+                };
+                let entry = &mut entries[idx];
+                match res {
+                    Ok(mut state) => {
+                        state.sleep = true;
+                        entry.latest = state.clone();
+                        if !self.is_automatic_off(&key) {
+                            pending_auto_off.insert(key.clone(), true);
+                        }
+                        if let Some(error) = entry.cct_error.take() {
+                            outcomes.insert(key, Err(error));
+                        } else {
+                            outcomes
+                                .insert(key, Ok(AutomaticResult::applied(Strategy::Off, state)));
+                        }
+                    }
+                    Err(error) => {
+                        outcomes.insert(key, Err(error));
+                    }
+                }
+            }
+        }
+
+        for entry in entries {
+            if entry.failed || off_index.contains_key(&entry.light.key) {
+                continue;
+            }
+            if !self.is_automatic_off(&entry.light.key) {
+                pending_auto_off.insert(entry.light.key.clone(), true);
+            }
+            let mut final_state = entry.latest;
+            final_state.sleep = true;
+            outcomes.insert(
+                entry.light.key,
+                Ok(AutomaticResult::applied(Strategy::Off, final_state)),
+            );
+        }
+
+        Ok(outcomes)
+    }
 
     async fn apply_automatic_white_off(
         &self,
@@ -4862,117 +5248,114 @@ impl VerifiedController {
                     }
                 }
 
-                if !to_apply.is_empty() {
-                    let mut sent = HashSet::with_capacity(to_apply.len());
-                    let burst: Result<()> = async {
-                        this.ensure_link_ready().await?;
-                        for (light, _, prepared) in &to_apply {
-                            check(signal)?;
-                            this.inner
-                                .link
-                                .send(light.address, &prepared.payload)
-                                .await?;
-                            sent.insert(light.key.clone());
+                let mut post_steady: IndexMap<String, FixtureState> = IndexMap::new();
+                let mut post_auto_off: IndexMap<String, bool> = IndexMap::new();
+                let post_outcome: Result<()> = async {
+                    if !to_apply.is_empty() {
+                        let mut sent = HashSet::with_capacity(to_apply.len());
+                        let burst: Result<()> = async {
+                            this.ensure_link_ready().await?;
+                            for (light, _, prepared) in &to_apply {
+                                check(signal)?;
+                                this.inner
+                                    .link
+                                    .send(light.address, &prepared.payload)
+                                    .await?;
+                                sent.insert(light.key.clone());
+                            }
+                            Ok(())
                         }
-                        Ok(())
-                    }
-                    .await;
-                    if let Err(error) = burst
-                        && signal.is_some_and(Signal::is_aborted)
-                    {
-                        return Err(error);
-                    }
-                    if !sent.is_empty() {
-                        sleep(200, signal).await?;
-                    }
-                    let mut verify_futs = Vec::with_capacity(to_apply.len());
-                    for (light, _, prepared) in &to_apply {
-                        let this = this.clone();
-                        let was_sent = sent.contains(&light.key);
-                        let addr = light.address;
-                        let expected = prepared.expected.clone();
-                        verify_futs.push(async move {
-                            if !was_sent || !this.inner.link.ready() {
-                                return Ok(None);
-                            }
-                            match this.inner.link.read_state(addr).await {
-                                Ok(observed) if expected.matches(&observed) => {
-                                    this.heard(addr);
-                                    Ok(Some(observed))
+                        .await;
+                        if let Err(error) = burst
+                            && signal.is_some_and(Signal::is_aborted)
+                        {
+                            return Err(error);
+                        }
+                        if !sent.is_empty() {
+                            sleep(200, signal).await?;
+                        }
+                        let mut verify_futs = Vec::with_capacity(to_apply.len());
+                        for (light, _, prepared) in &to_apply {
+                            let this = this.clone();
+                            let was_sent = sent.contains(&light.key);
+                            let addr = light.address;
+                            let expected = prepared.expected.clone();
+                            verify_futs.push(async move {
+                                if !was_sent || !this.inner.link.ready() {
+                                    return Ok(None);
                                 }
-                                Ok(_) => Ok(None),
-                                Err(error) if signal.is_some_and(Signal::is_aborted) => Err(error),
-                                Err(_) => Ok(None),
-                            }
-                        });
-                    }
-                    let fast_verify: Vec<Option<FixtureState>> = stream::iter(verify_futs)
-                        .buffered(MESH_PIPELINE_WIDTH)
-                        .collect::<Vec<Result<Option<FixtureState>>>>()
-                        .await
-                        .into_iter()
-                        .collect::<Result<Vec<_>>>()?;
+                                match this.inner.link.read_state(addr).await {
+                                    Ok(observed) if expected.matches(&observed) => {
+                                        this.heard(addr);
+                                        Ok(Some(observed))
+                                    }
+                                    Ok(_) => Ok(None),
+                                    Err(error) if signal.is_some_and(Signal::is_aborted) => {
+                                        Err(error)
+                                    }
+                                    Err(_) => Ok(None),
+                                }
+                            });
+                        }
+                        let fast_verify: Vec<Option<FixtureState>> = stream::iter(verify_futs)
+                            .buffered(MESH_PIPELINE_WIDTH)
+                            .collect::<Vec<Result<Option<FixtureState>>>>()
+                            .await
+                            .into_iter()
+                            .collect::<Result<Vec<_>>>()?;
 
-                    let mut post_clear = RuntimeUpdate::default();
-                    for ((light, strategy, prepared), verified) in
-                        to_apply.into_iter().zip(fast_verify)
-                    {
-                        match verified {
-                            Some(observed) => {
-                                if this.is_automatic_off(&light.key) {
-                                    post_clear.automatic_off.insert(light.key.clone(), false);
-                                }
-                                results.insert(
-                                    light.key,
-                                    Ok(AutomaticResult::applied(strategy, observed)),
-                                );
-                            }
-                            None => match this.apply(&prepared, signal).await {
-                                Ok(applied) => {
+                        for ((light, strategy, prepared), verified) in
+                            to_apply.into_iter().zip(fast_verify)
+                        {
+                            match verified {
+                                Some(observed) => {
                                     if this.is_automatic_off(&light.key) {
-                                        post_clear.automatic_off.insert(light.key.clone(), false);
+                                        post_auto_off.insert(light.key.clone(), false);
                                     }
                                     results.insert(
                                         light.key,
-                                        Ok(AutomaticResult::applied(strategy, applied)),
+                                        Ok(AutomaticResult::applied(strategy, observed)),
                                     );
                                 }
-                                Err(error) if signal.is_some_and(Signal::is_aborted) => {
-                                    return Err(error);
-                                }
-                                Err(error) => {
-                                    results.insert(light.key, Err(error));
-                                }
-                            },
+                                None => match this.apply(&prepared, signal).await {
+                                    Ok(applied) => {
+                                        if this.is_automatic_off(&light.key) {
+                                            post_auto_off.insert(light.key.clone(), false);
+                                        }
+                                        results.insert(
+                                            light.key,
+                                            Ok(AutomaticResult::applied(strategy, applied)),
+                                        );
+                                    }
+                                    Err(error) if signal.is_some_and(Signal::is_aborted) => {
+                                        return Err(error);
+                                    }
+                                    Err(error) => {
+                                        results.insert(light.key, Err(error));
+                                    }
+                                },
+                            }
                         }
                     }
-                    if !post_clear.automatic_off.is_empty() {
-                        let clear_keys: Vec<String> =
-                            post_clear.automatic_off.keys().cloned().collect();
-                        if let Some(history) = &this.inner.history {
-                            history.update_runtime(post_clear)?;
-                        }
-                        let mut auto_off = this.inner.automatic_off.lock().unwrap();
-                        for k in clear_keys {
-                            auto_off.remove(&k);
-                        }
-                    }
-                }
 
-                for (light, body, state) in white_off_items {
-                    match this
-                        .apply_automatic_white_off(&light, &body, state, signal)
-                        .await
-                    {
-                        Ok(applied) => {
-                            results.insert(light.key, Ok(applied));
-                        }
-                        Err(error) if signal.is_some_and(Signal::is_aborted) => return Err(error),
-                        Err(error) => {
-                            results.insert(light.key, Err(error));
-                        }
+                    if !white_off_items.is_empty() {
+                        let white_outcomes = this
+                            .apply_automatic_white_off_batch(
+                                white_off_items,
+                                &mut post_steady,
+                                &mut post_auto_off,
+                                signal,
+                                false,
+                            )
+                            .await?;
+                        results.extend(white_outcomes);
                     }
+                    Ok(())
                 }
+                .await;
+                let committed = this.commit_runtime_batch(post_steady, post_auto_off);
+                post_outcome?;
+                committed?;
                 Ok(results)
             })
             .await?;
@@ -5020,7 +5403,7 @@ impl VerifiedController {
             validated.push((light, kelvin, brightness, gm));
         }
         let task_signal = signal.clone();
-        self.serialize(signal, move |this| async move {
+        self.serialize_explicit(signal, move |this| async move {
             let signal = task_signal.as_ref();
             let target_lights: Vec<MeshLight> = validated
                 .iter()
@@ -5271,109 +5654,44 @@ impl VerifiedController {
                     write_queue.push((strategy, prepared));
                 }
 
-                // Phase 3: white-only fixtures below native CCT range.
-                for (light, _kelvin, brightness, gm, state) in off_queue {
-                    let caps = capabilities(&light);
-                    let min = f64::from(caps.cct_min);
-                    let outcome: Result<AutomaticBatchItem> = async {
-                        let mut latest = state;
-                        let needs_min_cct =
-                            latest.mode != Mode::Cct || latest.cct != Some(caps.cct_min);
-                        if !latest.sleep {
-                            let mut cct_error = None;
-                            if needs_min_cct {
-                                let current = f64::from(latest.intensity) / 10.0;
-                                let target_b = brightness.map_or(current, |req| req.min(current));
-                                if latest.mode != Mode::Effect {
-                                    pending_steady.insert(light.key.clone(), latest.clone());
-                                }
-                                let mut next = Args::new();
-                                next.insert("kelvin".into(), json!(min));
-                                next.insert("brightness".into(), json!(target_b));
-                                if let Some(g) = gm {
-                                    next.insert("gm".into(), json!(g));
-                                }
-                                match this.prepare_packet(&light, "cct", &next, &latest) {
-                                    Ok(prepared) => match this.apply(&prepared, signal).await {
-                                        Ok(s) => latest = s,
-                                        Err(error) => {
-                                            if signal.is_some_and(Signal::is_aborted)
-                                                || error.is_unavailable()
-                                            {
-                                                return Err(error);
-                                            }
-                                            cct_error = Some(error);
-                                        }
-                                    },
-                                    Err(error) => cct_error = Some(error),
-                                }
+                // Phase 3: white-only fixtures below native CCT range (batched park + power off).
+                if !off_queue.is_empty() {
+                    let white_items: Vec<(MeshLight, Args, FixtureState)> = off_queue
+                        .into_iter()
+                        .map(|(light, kelvin, brightness, gm, state)| {
+                            let mut body = Args::new();
+                            body.insert("kelvin".into(), json!(kelvin));
+                            if let Some(b) = brightness {
+                                body.insert("brightness".into(), json!(b));
                             }
-                            if latest.mode != Mode::Effect {
-                                pending_steady.insert(light.key.clone(), latest.clone());
-                            }
-                            latest = this
-                                .apply(
-                                    &this.prepare_packet(&light, "off", &Args::new(), &latest)?,
-                                    signal,
-                                )
-                                .await?;
-                            if !this.is_automatic_off(&light.key) {
-                                pending_auto_off.insert(light.key.clone(), true);
-                            }
-                            if let Some(error) = cct_error {
-                                return Ok(AutomaticBatchItem::Error {
-                                    error: error.to_string(),
-                                });
-                            }
-                        } else if needs_min_cct
-                            && (latest.intensity == 0 || brightness == Some(0.0))
-                        {
-                            if latest.mode != Mode::Effect {
-                                pending_steady.insert(light.key.clone(), latest.clone());
-                            }
-                            let mut next = Args::new();
-                            next.insert("kelvin".into(), json!(min));
-                            next.insert("brightness".into(), json!(0));
                             if let Some(g) = gm {
-                                next.insert("gm".into(), json!(g));
+                                body.insert("gm".into(), json!(g));
                             }
-                            latest = this
-                                .apply(&this.prepare_packet(&light, "cct", &next, &latest)?, signal)
-                                .await?;
-                            if latest.mode != Mode::Effect {
-                                pending_steady.insert(light.key.clone(), latest.clone());
+                            (light, body, state)
+                        })
+                        .collect();
+                    let white_outcomes = this
+                        .apply_automatic_white_off_batch(
+                            white_items,
+                            &mut pending_steady,
+                            &mut pending_auto_off,
+                            signal,
+                            true,
+                        )
+                        .await?;
+                    for (key, res) in white_outcomes {
+                        match res {
+                            Ok(applied) => {
+                                results.insert(key, AutomaticBatchItem::Outcome(applied));
                             }
-                            latest = this
-                                .apply(
-                                    &this.prepare_packet(&light, "off", &Args::new(), &latest)?,
-                                    signal,
-                                )
-                                .await?;
-                        }
-                        if !this.is_automatic_off(&light.key) {
-                            pending_auto_off.insert(light.key.clone(), true);
-                        }
-                        latest.sleep = true;
-                        Ok(AutomaticBatchItem::Outcome(AutomaticResult::applied(
-                            Strategy::Off,
-                            latest,
-                        )))
-                    }
-                    .await;
-                    match outcome {
-                        Ok(item) => {
-                            results.insert(light.key, item);
-                        }
-                        Err(error) => {
-                            if signal.is_some_and(Signal::is_aborted) || error.is_unavailable() {
-                                return Err(error);
+                            Err(error) => {
+                                results.insert(
+                                    key,
+                                    AutomaticBatchItem::Error {
+                                        error: error.to_string(),
+                                    },
+                                );
                             }
-                            results.insert(
-                                light.key,
-                                AutomaticBatchItem::Error {
-                                    error: error.to_string(),
-                                },
-                            );
                         }
                     }
                 }
@@ -5522,7 +5840,7 @@ impl VerifiedController {
     pub async fn product_info(&self, key: &str) -> Result<ProductInfo> {
         let light = self.light(key)?;
         self.ensure_connected(&light)?;
-        self.serialize(None, move |this| async move {
+        self.serialize_explicit(None, move |this| async move {
             let link = this.inner.link.clone();
             this.telemetry(light.address, None, || {
                 link.read_product_info(light.address)
@@ -5544,7 +5862,7 @@ impl VerifiedController {
         }
         let lights = self.connected_lights(&keys)?;
         let task_signal = signal.clone();
-        self.serialize(signal, move |this| async move {
+        self.serialize_explicit(signal, move |this| async move {
             let ordered = this.by_reach(&lights);
             let entries = try_map_bounded(ordered, MESH_PIPELINE_WIDTH, |light| {
                 let this = this.clone();
@@ -5567,7 +5885,7 @@ impl VerifiedController {
     }
 
     pub async fn discover_unprovisioned(&self) -> Result<Vec<UnprovisionedDevice>> {
-        self.serialize(None, |this| async move {
+        self.serialize_explicit(None, |this| async move {
             this.inner.link.discover_unprovisioned().await
         })
         .await
@@ -5577,7 +5895,7 @@ impl VerifiedController {
     /// authenticated composition read, then persists the mesh configuration.
     pub async fn import_device_keys(&self, database: &Path, persist: PersistMesh) -> Result<usize> {
         let database = database.to_path_buf();
-        self.serialize(None, move |this| async move {
+        self.serialize_explicit(None, move |this| async move {
             if !this.inner.link.supports_configuration() {
                 return Err(BleError::msg(
                     "Native configuration transport is unavailable",
@@ -5620,7 +5938,7 @@ impl VerifiedController {
         address: Option<u16>,
         member: Option<String>,
     ) -> Result<NativeResult> {
-        self.serialize(None, move |this| async move {
+        self.serialize_explicit(None, move |this| async move {
             if !this.inner.link.supports_configuration() {
                 return Err(BleError::msg(
                     "Native configuration transport is unavailable",

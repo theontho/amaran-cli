@@ -376,6 +376,26 @@ pub async fn run(command: BleCommand) -> Result<()> {
                             })
                             .cloned()
                             .collect();
+                        if lights.is_empty() {
+                            return Ok(());
+                        }
+                        let ids: Vec<String> = lights.iter().map(nid).collect();
+                        if let Some(bulk) = controller
+                            .get_all_product_info(&ids)
+                            .await
+                            .map_err(|msg| anyhow!(msg))?
+                        {
+                            for (device, id) in lights.iter().zip(ids.iter()) {
+                                let wrapped =
+                                    json!({ "data": bulk.get(id).cloned().unwrap_or(Value::Null) });
+                                println!(
+                                    "{} {}",
+                                    to_js_string(device.get("node_id")),
+                                    js::stringify_pretty(Some(&wrapped))
+                                );
+                            }
+                            return Ok(());
+                        }
                         let controller_ref = &controller;
                         let mut ordered = stream::iter(lights)
                             .map(|device| async move {
