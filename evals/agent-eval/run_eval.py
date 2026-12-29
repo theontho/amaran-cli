@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -104,6 +105,64 @@ def sanitize_text(text: str, sandbox_dir: Path | None = None) -> str:
     return cleaned
 
 
+
+def _resolve_within(base: Path, rel: str, label: str) -> Path:
+    """Resolve rel inside base, rejecting absolute paths or parent traversal."""
+    p = Path(rel)
+    if p.is_absolute() or ".." in p.parts:
+        raise ValueError(f"Unsafe {label} path {rel!r}: must be relative without '..'")
+    base_res = base.resolve()
+    target = (base_res / p).resolve()
+    try:
+        target.relative_to(base_res)
+    except ValueError as exc:
+        raise ValueError(f"Unsafe {label} path {rel!r}: escapes {base}") from exc
+    return target
+
+
+def _run_subprocess_pg(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    timeout: int,
+    env: dict[str, str] | None = None,
+) -> tuple[int, str, str]:
+    """Run cmd in its own process group and terminate/reap the whole group on timeout."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=(os.name != "nt"),
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return proc.returncode, stdout or "", stderr or ""
+    except subprocess.TimeoutExpired as exc:
+        if os.name != "nt":
+            try:
+                pgid = os.getpgid(proc.pid)
+                os.killpg(pgid, signal.SIGTERM)
+                deadline = time.monotonic() + 2.0
+                while proc.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                if proc.poll() is None:
+                    os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        else:
+            proc.kill()
+        try:
+            proc.communicate(timeout=5)
+        except Exception:
+            proc.kill()
+            proc.wait()
+        raise exc
+
 def copy_repo_context(repo_root: Path, sandbox: Path, cfg: EvalConfig) -> None:
     agents_src = repo_root / cfg.agents_md
     if agents_src.is_file():
@@ -112,21 +171,21 @@ def copy_repo_context(repo_root: Path, sandbox: Path, cfg: EvalConfig) -> None:
         shutil.copy2(agents_src, dst)
 
     for rel_dir in [*cfg.skills_dirs, *cfg.rules_dirs]:
-        src_dir = repo_root / rel_dir
+        src_dir = _resolve_within(repo_root, rel_dir, "skills/rules dir")
         if src_dir.is_dir():
-            dst_dir = sandbox / rel_dir
+            dst_dir = _resolve_within(sandbox, rel_dir, "sandbox skills/rules dir")
             if dst_dir.exists():
                 shutil.rmtree(dst_dir)
             shutil.copytree(src_dir, dst_dir)
 
     for rel_tool in cfg.tools:
-        src = repo_root / rel_tool
+        src = _resolve_within(repo_root, rel_tool, "tool")
         if src.is_file():
-            dst = sandbox / rel_tool
+            dst = _resolve_within(sandbox, rel_tool, "sandbox tool")
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
         elif src.is_dir():
-            dst = sandbox / rel_tool
+            dst = _resolve_within(sandbox, rel_tool, "sandbox tool")
             if dst.exists():
                 shutil.rmtree(dst)
             shutil.copytree(src, dst)
@@ -227,6 +286,7 @@ def run_check(
     sandbox: Path,
     response_text: str,
     transcript_commands: list[str],
+    sandbox_env: dict[str, str] | None = None,
 ) -> CheckResult:
     ctype = str(check["type"])
     name = str(check.get("name", ctype))
@@ -261,29 +321,28 @@ def run_check(
         stdout_regex = check.get("stdout_regex")
         t0 = time.monotonic()
         try:
-            proc = subprocess.run(
+            rc, out_txt, err_txt = _run_subprocess_pg(
                 ["bash", "-lc", cmd],
                 cwd=sandbox,
-                capture_output=True,
-                text=True,
                 timeout=timeout_s,
+                env=sandbox_env,
             )
         except subprocess.TimeoutExpired:
             return CheckResult(name, False, f"command timed out after {timeout_s}s: {cmd}")
         elapsed_ms = int((time.monotonic() - t0) * 1000)
-        ok = proc.returncode == expect_exit
+        ok = rc == expect_exit
         reasons: list[str] = []
         if not ok:
-            combined = sanitize_text((proc.stdout + "\n" + proc.stderr).strip(), sandbox)
-            reasons.append(f"exit={proc.returncode} (expected {expect_exit}): {combined[:300]}")
+            combined = sanitize_text((out_txt + "\n" + err_txt).strip(), sandbox)
+            reasons.append(f"exit={rc} (expected {expect_exit}): {combined[:300]}")
         if max_ms is not None and elapsed_ms > int(max_ms):
             ok = False
             reasons.append(f"duration={elapsed_ms}ms exceeded limit {max_ms}ms")
         if stdout_regex is not None:
-            if re.search(str(stdout_regex), proc.stdout + "\n" + proc.stderr, re.MULTILINE) is None:
+            if re.search(str(stdout_regex), out_txt + "\n" + err_txt, re.MULTILINE) is None:
                 ok = False
                 reasons.append(f"output did not match /{stdout_regex}/")
-        detail = f"exit={proc.returncode} ({elapsed_ms}ms)" if ok else "; ".join(reasons)
+        detail = f"exit={rc} ({elapsed_ms}ms)" if ok else "; ".join(reasons)
         return CheckResult(name, ok, detail)
 
     if ctype == "node_script":
@@ -294,12 +353,11 @@ def run_check(
         grader_path.write_text(script_body, encoding="utf-8")
         try:
             t0 = time.monotonic()
-            proc = subprocess.run(
+            rc, out_txt, err_txt = _run_subprocess_pg(
                 ["node", str(grader_path.name)],
                 cwd=sandbox,
-                capture_output=True,
-                text=True,
                 timeout=timeout_s,
+                env=sandbox_env,
             )
             elapsed_ms = int((time.monotonic() - t0) * 1000)
         except subprocess.TimeoutExpired:
@@ -307,11 +365,11 @@ def run_check(
         finally:
             if grader_path.exists():
                 grader_path.unlink()
-        ok = proc.returncode == 0
+        ok = rc == 0
         reasons = []
         if not ok:
-            combined = sanitize_text((proc.stdout + "\n" + proc.stderr).strip(), sandbox)
-            reasons.append(f"exit={proc.returncode}: {combined[:350]}")
+            combined = sanitize_text((out_txt + "\n" + err_txt).strip(), sandbox)
+            reasons.append(f"exit={rc}: {combined[:350]}")
         if max_ms is not None and elapsed_ms > int(max_ms):
             ok = False
             reasons.append(f"duration={elapsed_ms}ms exceeded limit {max_ms}ms")
@@ -391,25 +449,27 @@ def run_single_case(
             "--print-timeout",
             f"{timeout_s}s",
         ]
+        sandbox_cfg_dir = sandbox / ".eval-config"
+        sandbox_cfg_dir.mkdir(parents=True, exist_ok=True)
         env = os.environ.copy()
-        env.pop("AMARAN_CLI_CONFIG_DIR", None)
+        env["AMARAN_CLI_CONFIG_DIR"] = str(sandbox_cfg_dir)
 
+        agy_rc: int | None = None
+        agy_stdout = ""
+        agy_stderr = ""
         try:
-            proc = subprocess.run(
+            agy_rc, agy_stdout, agy_stderr = _run_subprocess_pg(
                 cmd,
                 cwd=sandbox,
-                env=env,
-                capture_output=True,
-                text=True,
                 timeout=timeout_s + 30,
+                env=env,
             )
         except subprocess.TimeoutExpired:
             agy_status = "TIMEOUT"
             failure_reasons.append(f"agy process timed out after {timeout_s + 30}s")
-            proc = None
 
-        if proc is not None:
-            raw_out = proc.stdout.strip()
+        if agy_rc is not None:
+            raw_out = agy_stdout.strip()
             parsed: dict[str, Any] | None = None
             if raw_out:
                 try:
@@ -426,13 +486,13 @@ def run_single_case(
                                 continue
             if parsed is not None:
                 conversation_id = str(parsed.get("conversation_id", "")) or None
-                agy_status = str(parsed.get("status", f"EXIT_{proc.returncode}"))
+                agy_status = str(parsed.get("status", f"EXIT_{agy_rc}"))
                 response_text = str(parsed.get("response", ""))
                 num_turns = int(parsed.get("num_turns", 0))
             else:
-                agy_status = f"EXIT_{proc.returncode}"
-                stderr_snip = sanitize_text(proc.stderr.strip(), sandbox)[:250]
-                failure_reasons.append(f"failed to parse agy JSON output (rc={proc.returncode}): {stderr_snip}")
+                agy_status = f"EXIT_{agy_rc}"
+                stderr_snip = sanitize_text(agy_stderr.strip(), sandbox)[:250]
+                failure_reasons.append(f"failed to parse agy JSON output (rc={agy_rc}): {stderr_snip}")
 
         transcript_commands = read_transcript_commands(conversation_id)
         for check in case.get("checks", []):
@@ -491,10 +551,19 @@ def compare_runs(path_a: Path, path_b: Path) -> int:
     print(f"{'CASE ID':<38} {'BEFORE':<8} {'AFTER':<8} {'DELTA'}")
     print("-" * 70)
     for cid in ids:
-        a_ok = bool(map_a.get(cid, {}).get("passed", False))
-        b_ok = bool(map_b.get(cid, {}).get("passed", False))
-        delta = "IMPROVED" if (not a_ok and b_ok) else ("REGRESSED" if (a_ok and not b_ok) else "same")
-        print(f"{cid:<38} {'PASS' if a_ok else 'FAIL':<8} {'PASS' if b_ok else 'FAIL':<8} {delta}")
+        a_ok = bool(map_a[cid]["passed"]) if cid in map_a else None
+        b_ok = bool(map_b[cid]["passed"]) if cid in map_b else None
+        a_str = "NOT RUN" if a_ok is None else ("PASS" if a_ok else "FAIL")
+        b_str = "NOT RUN" if b_ok is None else ("PASS" if b_ok else "FAIL")
+        if a_ok is None or b_ok is None:
+            delta = "-"
+        elif not a_ok and b_ok:
+            delta = "IMPROVED"
+        elif a_ok and not b_ok:
+            delta = "REGRESSED"
+        else:
+            delta = "same"
+        print(f"{cid:<38} {a_str:<8} {b_str:<8} {delta}")
     sa = data_a.get("summary", {})
     sb = data_b.get("summary", {})
     print("-" * 70)

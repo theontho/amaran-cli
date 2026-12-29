@@ -11,7 +11,7 @@
   - `npm run verify` — runs `check`, `lint:deprecations`, `build`, and `test`. **Note: `npm run verify` is Node/TypeScript-only and does NOT run Rust checks or tests.**
   - `npm run verify:fast` — skips `lint:deprecations` and `build`; use during quick inner loops only, not as a final gate.
 - **Rust checks** (required whenever `rust/` or `dashboard/` changes):
-  - Format after Rust edits with `cd rust && cargo fmt --all` before running `npm run rust:check`.
+  - Format after Rust edits inside a subshell `(cd rust && cargo fmt --all)` before running `npm run rust:check` (keeping the shell at repo root for subsequent dashboard checks).
   - `npm run rust:check` — `cd rust && cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings`.
   - `npm run rust:test` — `cd rust && cargo test --workspace --locked` (append `-- <filter>` to run specific tests).
 - **Dashboard checks** (enforced by `lefthook.yml`):
@@ -53,7 +53,7 @@
   - In Rust tests, use `tokio::time::pause()` or env timeout overrides (`AMARAN_DESKTOP_PENDING_TIMEOUT_MS`, `AMARAN_DESKTOP_THROTTLE_MS`).
 - **BLE silent-fixture proxy invariants** (see `.agents/skills/ble-daemon-testing/SKILL.md` for full details):
   - Track per-fixture `lastHeard` timestamps on the *current* connection and clear `lastHeard` on connect/reconnect so pre-reconnect replies never vouch for an unproven proxy; keep per-fixture silence cooldowns across reconnects.
-  - Do not disconnect/reconnect the proxy when another fixture answered on the current connection (proven proxy) or while the failing fixture is cooling down.
+  - Do not disconnect/reconnect the proxy when another fixture answered on the current connection (proven proxy) or while the failing fixture is cooling down — except after consecutive proxy write timeouts (which prove the proxy link itself is wedged), subject to the shared 1/min forced-reconnect rate limit (`forcedAt`).
   - Read last-known-good fixtures first and cooling-down fixtures last (giving cooling fixtures a single read attempt), while returning results in the caller's requested order.
 
 ## Rust Integration Test Layout & Compute Hygiene

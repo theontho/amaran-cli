@@ -46,5 +46,5 @@ Keep JSON wire shapes, CLI subcommands/flags, and runtime semantics identical ac
 `npm run verify` only covers Node/TypeScript (`check`, `lint:deprecations`, `build`, `test`). Before finishing a cross-stack change, run all applicable gates:
 
 1. TypeScript/Node: `npm run verify` (includes Biome `check`, ESLint `lint:deprecations`, `build`, `test`)
-2. Rust: `cd rust && cargo fmt --all` followed by `npm run rust:check && npm run rust:test`
+2. Rust: `(cd rust && cargo fmt --all)` followed by `npm run rust:check && npm run rust:test`
 3. Dashboard (when touched): `node --check dashboard/dashboard.js && diff -rq dashboard rust/crates/amaran-ble/dashboard`
