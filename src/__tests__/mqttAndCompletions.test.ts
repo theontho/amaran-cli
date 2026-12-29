@@ -653,7 +653,12 @@ describe('MQTT bridge SSE streaming and resilience', () => {
       broker.published.length = 0;
 
       // 1. 20-light room-off burst coalesces into 1 POST /batch with 0 /dashboard/status polls!
-      for (let i = 0; i < 20; i++) broker.inject(`amaran/light-${i}/set`, JSON.stringify({ state: 'OFF' }));
+      broker.injectMany(
+        Array.from({ length: 20 }, (_, i) => ({
+          topic: `amaran/light-${i}/set`,
+          payload: JSON.stringify({ state: 'OFF' }),
+        }))
+      );
       await broker.waitForCount((m) => m.topic.endsWith('/state') && JSON.parse(m.payload).state === 'OFF', 20, 5000);
       await delay(60);
       expect(stats.batch).toBe(1);
@@ -664,12 +669,12 @@ describe('MQTT bridge SSE streaming and resilience', () => {
       // 2. Heterogeneous 24-light burst stays bounded at <= 6 concurrent HTTP commands, 0 crashes, 0 status storms!
       broker.published.length = 0;
       stats.peakInFlight = 0;
-      for (let i = 0; i < 24; i++) {
-        broker.inject(
-          `amaran/light-${i}/set`,
-          JSON.stringify({ state: 'ON', color_temp_kelvin: 2700 + i * 150, brightness: 20 + i * 3 })
-        );
-      }
+      broker.injectMany(
+        Array.from({ length: 24 }, (_, i) => ({
+          topic: `amaran/light-${i}/set`,
+          payload: JSON.stringify({ state: 'ON', color_temp_kelvin: 2700 + i * 150, brightness: 20 + i * 3 }),
+        }))
+      );
       await broker.waitForCount((m) => m.topic.endsWith('/state') && JSON.parse(m.payload).state === 'ON', 24, 5000);
       await delay(60);
       expect(stats.peakInFlight).toBeLessThanOrEqual(6);
@@ -679,8 +684,13 @@ describe('MQTT bridge SSE streaming and resilience', () => {
       // 3. Duplicate commands to same light within batch window preserve exact FIFO order!
       broker.published.length = 0;
       stats.actionLog.length = 0;
-      broker.inject('amaran/light-0/set', JSON.stringify({ state: 'ON', color_temp_kelvin: 3200, brightness: 70 }));
-      broker.inject('amaran/light-0/set', JSON.stringify({ state: 'OFF' }));
+      broker.injectMany([
+        {
+          topic: 'amaran/light-0/set',
+          payload: JSON.stringify({ state: 'ON', color_temp_kelvin: 3200, brightness: 70 }),
+        },
+        { topic: 'amaran/light-0/set', payload: JSON.stringify({ state: 'OFF' }) },
+      ]);
       await broker.waitForCount(
         (m) => m.topic === 'amaran/light-0/state' && JSON.parse(m.payload).state === 'OFF',
         1,
@@ -1141,12 +1151,45 @@ describe('MQTT bridge SSE streaming and resilience', () => {
     expect(() => byteFramer.push(malformed.subarray(4, 5))).toThrow('Malformed MQTT remaining length');
     expect(byteFramer.bufferedBytes).toBe(0);
 
-    // Oversized declared frame (> 16 MiB) is rejected immediately and clears buffer
+    // Single-chunk oversized incomplete header (> 16 MiB) is rejected immediately without waiting for another chunk!
     const oversizeHeader = Buffer.from([0x30, 0x80, 0x80, 0x80, 0x10]); // 33,554,432 bytes
+    const immediateOversizeFramer = new MqttPacketFramer();
+    expect(() => immediateOversizeFramer.push(oversizeHeader)).toThrow('exceeds maximum buffer size');
+    expect(immediateOversizeFramer.bufferedBytes).toBe(0);
+
+    // Oversized incomplete header split across chunks is also rejected immediately on completion of varint
     const oversizeFramer = new MqttPacketFramer();
     oversizeFramer.push(oversizeHeader.subarray(0, 2));
     expect(() => oversizeFramer.push(oversizeHeader.subarray(2))).toThrow('exceeds maximum buffer size');
     expect(oversizeFramer.bufferedBytes).toBe(0);
+
+    // Coalesced valid 16 MiB frame minus 1 byte followed by [lastByte, PINGRESP] decodes BOTH packets cleanly!
+    const maxFrameBytes = 16 * 1024 * 1024;
+    const topic = 'a';
+    // Header (1B) + 4B varint + 2B topicLen + 1B topic = 8 bytes overhead; body = maxFrameBytes - 5 bytes
+    const payloadLen = maxFrameBytes - 1 - 4 - 2 - topic.length;
+    const nearLimitFrame = Buffer.alloc(maxFrameBytes);
+    nearLimitFrame[0] = 0x30;
+    let rem = maxFrameBytes - 5;
+    for (let i = 1; i <= 4; i++) {
+      let digit = rem % 128;
+      rem = Math.floor(rem / 128);
+      if (rem > 0) digit |= 0x80;
+      nearLimitFrame[i] = digit;
+    }
+    nearLimitFrame.writeUInt16BE(topic.length, 5);
+    nearLimitFrame.write(topic, 7, 'utf8');
+    nearLimitFrame.fill(0x61, 8);
+    const pingResp = Buffer.from([0xd0, 0x00]);
+    const coalescedFramer = new MqttPacketFramer();
+    expect(coalescedFramer.push(nearLimitFrame.subarray(0, maxFrameBytes - 1))).toEqual([]);
+    const both = coalescedFramer.push(Buffer.concat([nearLimitFrame.subarray(maxFrameBytes - 1), pingResp]));
+    expect(coalescedFramer.bufferedBytes).toBe(0);
+    expect(both).toHaveLength(2);
+    expect(both[0].type).toBe(3);
+    expect(both[0].body.length).toBe(maxFrameBytes - 5);
+    expect(both[0].body.subarray(2 + topic.length).length).toBe(payloadLen);
+    expect(both[1].type).toBe(13); // PINGRESP
 
     // Live runMqttBridge closes cleanly without throwing when broker sends malformed 5-byte varint
     const daemon = await startTestBleDaemon({ initialIntensity: 500 });

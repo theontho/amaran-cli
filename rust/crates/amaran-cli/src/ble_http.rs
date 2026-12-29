@@ -58,6 +58,21 @@ impl std::fmt::Display for BatchPostError {
     }
 }
 
+/// Outcome of `GET /programs/:id?wait=<ms>` preserving HTTP status for legacy-daemon fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WaitProgramError {
+    Http { status: u16, message: String },
+    Other(String),
+}
+
+impl std::fmt::Display for WaitProgramError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Http { message, .. } | Self::Other(message) => f.write_str(message),
+        }
+    }
+}
+
 pub const DEFAULT_BLE_URL: &str = "http://localhost:2708";
 const REQUEST_TIMEOUT_MS: u64 = 60_000;
 pub const UNSUPPORTED_MESSAGE: &str = "Command is not supported by the BLE backend";
@@ -1481,22 +1496,29 @@ impl BleHttp {
         );
         self.library_request(&path, Method::GET, None).await
     }
-    pub async fn wait_program(&self, id: &str, wait_ms: u64) -> CmdResult {
+    pub async fn wait_program(&self, id: &str, wait_ms: u64) -> Result<Data, WaitProgramError> {
         if !self.has("programs") {
-            return Err(UNSUPPORTED_MESSAGE.into());
+            return Err(WaitProgramError::Other(UNSUPPORTED_MESSAGE.into()));
         }
         let bounded = wait_ms.min(60_000);
         let timeout_ms = REQUEST_TIMEOUT_MS.max(bounded + 5_000);
-        let response = self
-            .request_with_timeout(
+        let (status, response) = self
+            .request_with_status(
                 &format!("/programs/{}?wait={bounded}", enc(id)),
                 Method::GET,
                 None,
                 timeout_ms,
             )
-            .await?;
+            .await
+            .map_err(|(status, message)| match status {
+                Some(status) => WaitProgramError::Http { status, message },
+                None => WaitProgramError::Other(message),
+            })?;
         if !ok_true(&response) {
-            return Err(error_or(&response, "BLE library operation failed"));
+            return Err(WaitProgramError::Http {
+                status,
+                message: error_or(&response, "BLE library operation failed"),
+            });
         }
         let mut data = Map::new();
         if let Some(result) = field(&response, "result") {

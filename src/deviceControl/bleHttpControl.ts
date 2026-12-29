@@ -109,6 +109,16 @@ const UNSUPPORTED_MESSAGE = 'Command is not supported by the BLE backend';
 
 export const BLE_HTTP_CONTROLLER_BRAND = Symbol.for('amaran-light-cli.BleHttpController');
 
+export class BleHttpStatusError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'BleHttpStatusError';
+    this.status = status;
+  }
+}
+
 export default class BleHttpController {
   readonly [BLE_HTTP_CONTROLLER_BRAND] = true;
   private readonly baseUrl: string;
@@ -488,7 +498,8 @@ export default class BleHttpController {
       if (response.ok !== true) throw new Error(response.error || 'BLE library operation failed');
       callback?.(true, 'OK', { data: response.result });
     } catch (error) {
-      callback?.(false, (error as Error).message);
+      const httpStatus = error instanceof BleHttpStatusError ? error.status : undefined;
+      callback?.(false, (error as Error).message, httpStatus !== undefined ? { httpStatus } : undefined);
     }
   }
   public stopProgram(id: string, callback?: CommandCallback) {
@@ -1093,7 +1104,8 @@ export default class BleHttpController {
       if (response.ok !== true) throw new Error(response.error || 'BLE library operation failed');
       callback?.(true, 'OK', { data: response.result });
     } catch (error) {
-      callback?.(false, (error as Error).message);
+      const httpStatus = error instanceof BleHttpStatusError ? error.status : undefined;
+      callback?.(false, (error as Error).message, httpStatus !== undefined ? { httpStatus } : undefined);
     }
   }
 
@@ -1395,7 +1407,9 @@ export default class BleHttpController {
         method === 'GET'
       );
       const data = this.parseResponseBody<T>(status === 204 && !raw ? '{"ok":true}' : raw, status, url);
-      if (status < 200 || status >= 300) throw new Error(data.error || `BLE backend HTTP ${status}`);
+      if (status < 200 || status >= 300) {
+        throw new BleHttpStatusError(data.error || `BLE backend HTTP ${status}`, status);
+      }
       return data;
     }
 
@@ -1414,7 +1428,9 @@ export default class BleHttpController {
         response.status,
         url
       );
-      if (!response.ok) throw new Error(data.error || `BLE backend HTTP ${response.status}`);
+      if (!response.ok) {
+        throw new BleHttpStatusError(data.error || `BLE backend HTTP ${response.status}`, response.status);
+      }
       return data;
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') {

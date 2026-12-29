@@ -3042,6 +3042,25 @@ describe('dashboard rendering optimizations', () => {
     expect(lightsVm.run<number>('status.fans.ray.speed')).toBe(900);
     expect(lightsVm.routes.filter((r) => r.route === '/dashboard/status')).toHaveLength(0);
 
+    // An older in-flight /dashboard/status poll started BEFORE #set-fan / applyFanStates must NOT clobber newer fan state!
+    lightsVm.run(`
+      const staleStartLightRev = { ...lightRevision };
+      const staleStartFanRev = { ...fanRevision };
+      applyFanStates({
+        ray: { mode: 7, modeName: 'silent', speed: 650, temperature: 35, supported: { smart: true, silent: true } },
+      });
+      const stalePolled = {
+        ...status,
+        fans: {
+          ...status.fans,
+          ray: { mode: 1, modeName: 'smart', speed: 1500, temperature: 44, supported: { smart: true, silent: true } },
+        },
+      };
+      status = mergePolledStatus(stalePolled, staleStartLightRev, staleStartFanRev);
+    `);
+    expect(lightsVm.run<string>('status.fans.ray.modeName')).toBe('silent');
+    expect(lightsVm.run<number>('status.fans.ray.speed')).toBe(650);
+
     // #save-settings updates fixtureLabels on #fixture-cards immediately with zero /dashboard/status polls!
     lightsVm.routes.length = 0;
     lightsVm.getElement('setting-labels').value = JSON.stringify({ ray: 'Key Light' });
@@ -3068,18 +3087,28 @@ describe('dashboard rendering optimizations', () => {
     expect(lightsVm.routes.some((r) => r.route === '/dashboard/circadian')).toBe(true);
     expect(lightsVm.routes.some((r) => r.route === '/auto-cct')).toBe(true);
 
-    // 4. [data-power] settles slider writes in parallel across targets!
+    // 4. [data-power] settles slider writes concurrently across targets and waits for all before posting power!
     lightsVm.run(`
-      const ch1 = sliderChannel('ray', 'brightness');
-      const ch2 = sliderChannel('desk', 'brightness');
-      ch1.inFlight = true;
-      ch2.inFlight = true;
-      setTimeout(() => { ch1.inFlight = false; ch2.inFlight = false; }, 60);
+      globalThis.__settleStarts = [];
+      globalThis.__settleGates = {};
+      settleSliderWrites = (key) => {
+        globalThis.__settleStarts.push(key);
+        return new Promise((resolve) => {
+          globalThis.__settleGates[key] = resolve;
+        });
+      };
     `);
-    const tPower = Date.now();
-    await lightsVm.powerBtn.onclick?.();
-    // Both settled in parallel (~60ms), not sequentially!
-    expect(Date.now() - tPower).toBeLessThan(250);
+    lightsVm.routes.length = 0;
+    const powerDone = lightsVm.powerBtn.onclick?.();
+    await Promise.resolve();
+    expect(lightsVm.run<string[]>('globalThis.__settleStarts')).toEqual(['ray', 'desk']);
+    expect(lightsVm.routes.some((r) => r.route === '/batch')).toBe(false);
+    lightsVm.run('globalThis.__settleGates.ray();');
+    await Promise.resolve();
+    expect(lightsVm.routes.some((r) => r.route === '/batch')).toBe(false);
+    lightsVm.run('globalThis.__settleGates.desk();');
+    await powerDone;
+    expect(lightsVm.routes.some((r) => r.route === '/batch')).toBe(true);
 
     // 5. startCamera() and startMicrophone() drop overlapping interval ticks while a POST is in flight!
     lightsVm.intervals.length = 0;

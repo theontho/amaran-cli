@@ -74,6 +74,7 @@ const SLIDER_DEBOUNCE_MS = 140,
   FLEET_ACTION_CONCURRENCY = 6;
 const sliderChannels = new Map(),
   lightRevision = {},
+  fanRevision = {},
   cardNodes = new Map(),
   overrideUntil = {},
   lightsByKey = new Map(),
@@ -649,6 +650,7 @@ function applyFanStates(states) {
   if (!states || typeof states !== 'object') return;
   const keys = Object.keys(states);
   if (!keys.length) return;
+  for (const key of keys) fanRevision[key] = (fanRevision[key] || 0) + 1;
   if (!status) {
     status = {
       version: 1,
@@ -2418,7 +2420,7 @@ function renderConnection() {
   }
   renderCircadianMaxControls();
 }
-function mergePolledStatus(next, pollStartRevisions) {
+function mergePolledStatus(next, pollStartRevisions, pollStartFanRevisions = fanRevision) {
   if (!status) return next;
   const merged = {
     ...next,
@@ -2434,6 +2436,9 @@ function mergePolledStatus(next, pollStartRevisions) {
       if (status.simulatedCct?.[key] !== undefined) merged.simulatedCct[key] = status.simulatedCct[key];
       if (status.estimatedLux?.[key] !== undefined) merged.estimatedLux[key] = status.estimatedLux[key];
     }
+    if ((fanRevision[key] || 0) !== (pollStartFanRevisions[key] || 0)) {
+      if (status.fans?.[key] !== undefined) merged.fans[key] = status.fans[key];
+    }
   }
   return merged;
 }
@@ -2441,9 +2446,10 @@ async function refreshStatus(withOverrides = true) {
   if (statusRefreshing) return;
   statusRefreshing = true;
   const pollStartRevisions = { ...lightRevision };
+  const pollStartFanRevisions = { ...fanRevision };
   try {
     const next = await api('/dashboard/status', { timeoutMs: 8000 });
-    status = mergePolledStatus(next, pollStartRevisions);
+    status = mergePolledStatus(next, pollStartRevisions, pollStartFanRevisions);
     statusLive = status.connected;
     renderStatus();
     if (withOverrides) void refreshOverrides();
@@ -3035,7 +3041,8 @@ function connectEventStream() {
       try {
         const next = JSON.parse(event.data);
         const startRevisions = { ...lightRevision };
-        status = mergePolledStatus(next, startRevisions);
+        const startFanRevisions = { ...fanRevision };
+        status = mergePolledStatus(next, startRevisions, startFanRevisions);
         statusLive = !!status.connected;
         renderStatus();
         renderConnection();
@@ -3506,6 +3513,7 @@ async function startCamera() {
       }
       await api('/programs/' + job.id + '/sample', {
         method: 'POST',
+        timeoutMs: 3000,
         body: JSON.stringify({ rgb: [r / n, g / n, b / n] }),
       });
     } catch (error) {
@@ -3543,6 +3551,7 @@ async function startMicrophone() {
       for (const value of samples) total += value * value;
       await api('/programs/' + job.id + '/sample', {
         method: 'POST',
+        timeoutMs: 3000,
         body: JSON.stringify({ rms: Math.sqrt(total / samples.length) }),
       });
     } catch (error) {

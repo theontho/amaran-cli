@@ -378,6 +378,9 @@ export function decodeMqttPackets(buffer: Buffer): { packets: DecodedMqttPacket[
     if (!complete && pos >= offset + 5) {
       throw new Error('Malformed MQTT remaining length');
     }
+    if (complete && pos - offset + remaining > MQTT_MAX_FRAME_BYTES) {
+      throw new Error(`MQTT incoming frame exceeds maximum buffer size (${MQTT_MAX_FRAME_BYTES} bytes)`);
+    }
     if (!complete || pos + remaining > buffer.length) break;
     packets.push({
       type: header >> 4,
@@ -412,23 +415,23 @@ export class MqttPacketFramer {
     this.totalBytes = 0;
   }
 
+  private setTail(rest: Buffer): void {
+    if (rest.length === 0) {
+      this.clear();
+      return;
+    }
+    const tail = detachSmallTail(rest);
+    this.chunks = [tail];
+    this.totalBytes = tail.length;
+    this.validateIncompleteTail();
+  }
+
   push(chunk: Buffer): DecodedMqttPacket[] {
     if (chunk.length === 0) return [];
     if (this.totalBytes === 0) {
-      if (chunk.length > MQTT_MAX_FRAME_BYTES) {
-        throw new Error(`MQTT incoming frame exceeds maximum buffer size (${MQTT_MAX_FRAME_BYTES} bytes)`);
-      }
       const { packets, rest } = decodeMqttPackets(chunk);
-      if (rest.length > 0) {
-        const tail = detachSmallTail(rest);
-        this.chunks.push(tail);
-        this.totalBytes = tail.length;
-      }
+      this.setTail(rest);
       return packets;
-    }
-    if (this.totalBytes + chunk.length > MQTT_MAX_FRAME_BYTES) {
-      this.clear();
-      throw new Error(`MQTT incoming frame exceeds maximum buffer size (${MQTT_MAX_FRAME_BYTES} bytes)`);
     }
     this.chunks.push(chunk);
     this.totalBytes += chunk.length;
@@ -441,13 +444,7 @@ export class MqttPacketFramer {
       this.clear();
       throw error;
     }
-    if (decoded.rest.length > 0) {
-      const tail = detachSmallTail(decoded.rest);
-      this.chunks = [tail];
-      this.totalBytes = tail.length;
-    } else {
-      this.clear();
-    }
+    this.setTail(decoded.rest);
     return decoded.packets;
   }
 
@@ -459,6 +456,35 @@ export class MqttPacketFramer {
       rem -= chunk.length;
     }
     return -1;
+  }
+
+  private validateIncompleteTail(): void {
+    if (this.totalBytes > MQTT_MAX_FRAME_BYTES) {
+      this.clear();
+      throw new Error(`MQTT incoming frame exceeds maximum buffer size (${MQTT_MAX_FRAME_BYTES} bytes)`);
+    }
+    if (this.totalBytes < 2) return;
+    let multiplier = 1;
+    let remaining = 0;
+    let pos = 1;
+    let complete = false;
+    while (pos < this.totalBytes && pos < 5) {
+      const byte = this.byteAt(pos++);
+      remaining += (byte & 0x7f) * multiplier;
+      if ((byte & 0x80) === 0) {
+        complete = true;
+        break;
+      }
+      multiplier *= 128;
+    }
+    if (!complete && pos >= 5) {
+      this.clear();
+      throw new Error('Malformed MQTT remaining length');
+    }
+    if (complete && pos + remaining > MQTT_MAX_FRAME_BYTES) {
+      this.clear();
+      throw new Error(`MQTT incoming frame exceeds maximum buffer size (${MQTT_MAX_FRAME_BYTES} bytes)`);
+    }
   }
 
   private hasCompletePacket(): boolean {
@@ -484,7 +510,14 @@ export class MqttPacketFramer {
       this.clear();
       throw new Error(`MQTT incoming frame exceeds maximum buffer size (${MQTT_MAX_FRAME_BYTES} bytes)`);
     }
-    return complete && pos + remaining <= this.totalBytes;
+    if (complete && pos + remaining <= this.totalBytes) {
+      return true;
+    }
+    if (this.totalBytes > MQTT_MAX_FRAME_BYTES) {
+      this.clear();
+      throw new Error(`MQTT incoming frame exceeds maximum buffer size (${MQTT_MAX_FRAME_BYTES} bytes)`);
+    }
+    return false;
   }
 }
 

@@ -307,4 +307,134 @@ it('waitForProgram aborts immediately on Ctrl-C and falls back cleanly on legacy
     legacyRust.closeAllConnections();
     await new Promise<void>((resolve) => legacyRust.close(() => resolve()));
   }
+
+  // 4. HTTP 404 with plain "not found" triggers fallback to plain GET /programs/:id
+  let notFoundWaitCalls = 0;
+  let notFoundPlainCalls = 0;
+  const legacy404 = http.createServer((req, res) => {
+    const raw = req.url ?? '/';
+    if (raw === '/') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          connected: true,
+          features: { programs: true },
+          lights: [{ key: 'back', name: 'Back' }],
+          groups: [],
+        })
+      );
+      return;
+    }
+    if (raw.includes('?wait=')) {
+      notFoundWaitCalls++;
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'not found' }));
+      return;
+    }
+    if (raw === '/programs/job-404') {
+      notFoundPlainCalls++;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, result: { id: 'job-404', state: 'completed' } }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => legacy404.listen(0, '127.0.0.1', resolve));
+  const legacy404Port = (legacy404.address() as AddressInfo).port;
+  const bleLegacy404 = await BleHttpController.connect(`http://127.0.0.1:${legacy404Port}`);
+  try {
+    const done = await waitForProgram(
+      bleLegacy404,
+      { id: 'job-404', state: 'running' },
+      { waitMs: 30_000, legacyPollMs: 20 }
+    );
+    expect(done.state).toBe('completed');
+    expect(notFoundWaitCalls).toBe(1);
+    expect(notFoundPlainCalls).toBe(1);
+  } finally {
+    await bleLegacy404.disconnect();
+    legacy404.closeAllConnections();
+    await new Promise<void>((resolve) => legacy404.close(() => resolve()));
+  }
+
+  // 5. HTTP 400 "Unknown program <id>" (without ?wait=) propagates immediately WITHOUT falling back!
+  let unknownPlainCalls = 0;
+  const unknownServer = http.createServer((req, res) => {
+    const raw = req.url ?? '/';
+    if (raw === '/') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          connected: true,
+          features: { programs: true },
+          lights: [{ key: 'back', name: 'Back' }],
+          groups: [],
+        })
+      );
+      return;
+    }
+    if (raw.includes('?wait=')) {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Unknown program job-missing' }));
+      return;
+    }
+    unknownPlainCalls++;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, result: { id: 'job-missing', state: 'completed' } }));
+  });
+  await new Promise<void>((resolve) => unknownServer.listen(0, '127.0.0.1', resolve));
+  const unknownPort = (unknownServer.address() as AddressInfo).port;
+  const bleUnknown = await BleHttpController.connect(`http://127.0.0.1:${unknownPort}`);
+  try {
+    await expect(
+      waitForProgram(bleUnknown, { id: 'job-missing', state: 'running' }, { waitMs: 30_000, legacyPollMs: 20 })
+    ).rejects.toThrow('Unknown program job-missing');
+    expect(unknownPlainCalls).toBe(0);
+  } finally {
+    await bleUnknown.disconnect();
+    unknownServer.closeAllConnections();
+    await new Promise<void>((resolve) => unknownServer.close(() => resolve()));
+  }
+
+  // 6. Transport/connection error whose URL contains ?wait= propagates immediately WITHOUT falling back!
+  let dropPlainCalls = 0;
+  const dropServer = http.createServer((req, res) => {
+    const raw = req.url ?? '/';
+    if (raw === '/') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          connected: true,
+          features: { programs: true },
+          lights: [{ key: 'back', name: 'Back' }],
+          groups: [],
+        })
+      );
+      return;
+    }
+    if (raw.includes('?wait=')) {
+      req.socket.destroy();
+      return;
+    }
+    dropPlainCalls++;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, result: { id: 'job-drop', state: 'completed' } }));
+  });
+  await new Promise<void>((resolve) => dropServer.listen(0, '127.0.0.1', resolve));
+  const dropPort = (dropServer.address() as AddressInfo).port;
+  const bleDrop = await BleHttpController.connect(`http://127.0.0.1:${dropPort}`);
+  try {
+    await expect(
+      waitForProgram(bleDrop, { id: 'job-drop', state: 'running' }, { waitMs: 30_000, legacyPollMs: 20 })
+    ).rejects.toThrow('Unable to reach BLE backend');
+    expect(dropPlainCalls).toBe(0);
+  } finally {
+    await bleDrop.disconnect();
+    dropServer.closeAllConnections();
+    await new Promise<void>((resolve) => dropServer.close(() => resolve()));
+  }
 });

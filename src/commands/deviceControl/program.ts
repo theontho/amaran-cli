@@ -56,6 +56,14 @@ async function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
   }
 }
 
+function shouldFallbackFromWait(httpStatus: number | undefined, message: string): boolean {
+  if (httpStatus === 404) return true;
+  if (httpStatus === 400) {
+    return !message.startsWith('Unknown program ') || message.includes('?wait=');
+  }
+  return false;
+}
+
 /**
  * Wait for a running program to reach a terminal state using event-driven
  * `GET /programs/:id?wait=<ms>`, with automatic 500ms sleep fallback for legacy
@@ -88,22 +96,23 @@ export async function waitForProgram(
     if (useWait && ble.waitProgram) {
       const waitFn = ble.waitProgram.bind(ble);
       const startedAt = Date.now();
-      try {
-        status = await parseStatus((cb) => waitFn(status.id, waitMs, options.signal, cb));
-      } catch (error) {
-        if (isInterrupted()) continue;
-        if (
-          error instanceof Error &&
-          (error.message.includes('?wait=') ||
-            error.message.includes('HTTP 404') ||
-            error.message.includes('Unknown BLE API route'))
-        ) {
-          useWait = false;
-        } else {
-          throw error;
-        }
-      }
-      if (useWait) {
+      const outcome = await new Promise<
+        { ok: true; data: unknown } | { ok: false; message: string; httpStatus?: number }
+      >((resolve) => {
+        waitFn(status.id, waitMs, options.signal, (success, message, data) => {
+          if (success) {
+            resolve({ ok: true, data });
+          } else {
+            const httpStatus =
+              data && typeof data === 'object' && typeof (data as { httpStatus?: unknown }).httpStatus === 'number'
+                ? (data as { httpStatus: number }).httpStatus
+                : undefined;
+            resolve({ ok: false, message, httpStatus });
+          }
+        });
+      });
+      if (outcome.ok) {
+        status = StatusEnvelope.parse(outcome.data).data;
         if (
           ACTIVE_PROGRAM_STATES.has(status.state) &&
           !isInterrupted() &&
@@ -112,6 +121,12 @@ export async function waitForProgram(
           await abortableDelay(legacyPollMs, options.signal);
         }
         continue;
+      }
+      if (isInterrupted()) continue;
+      if (shouldFallbackFromWait(outcome.httpStatus, outcome.message)) {
+        useWait = false;
+      } else {
+        throw new Error(outcome.message);
       }
     }
     await abortableDelay(legacyPollMs, options.signal);

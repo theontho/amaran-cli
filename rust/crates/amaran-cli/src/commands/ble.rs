@@ -15,7 +15,9 @@ use super::{
     Target, create_ble_controller, name as device_name, nid, ok, parse_json_object, print_json,
     report, select_target, set_exit_code,
 };
-use crate::ble_http::{BleHttp, CmdResult, DEFAULT_BLE_URL, trim_trailing_slashes};
+use crate::ble_http::{
+    BleHttp, CmdResult, DEFAULT_BLE_URL, WaitProgramError, trim_trailing_slashes,
+};
 use crate::cli::{BleCommand, MeshCommand, ProgramOpts, StdOpts};
 use crate::config::load_config;
 use crate::js::{self, defined, to_js_string};
@@ -839,6 +841,17 @@ fn watch_interrupts() -> InterruptSignal {
     signal_state
 }
 
+fn should_fallback_from_wait(err: &WaitProgramError) -> bool {
+    match err {
+        WaitProgramError::Http { status: 404, .. } => true,
+        WaitProgramError::Http {
+            status: 400,
+            message,
+        } => !message.starts_with("Unknown program ") || message.contains("?wait="),
+        WaitProgramError::Http { .. } | WaitProgramError::Other(_) => false,
+    }
+}
+
 pub(crate) async fn wait_for_program(
     controller: &BleHttp,
     mut status: Map<String, Value>,
@@ -880,11 +893,7 @@ pub(crate) async fn wait_for_program(
                     }
                     continue;
                 }
-                Err(err)
-                    if err.contains("?wait=")
-                        || err.contains("HTTP 404")
-                        || err.contains("Unknown BLE API route") =>
-                {
+                Err(err) if should_fallback_from_wait(&err) => {
                     use_wait = false;
                 }
                 Err(err) => return Err(anyhow!("{err}")),
@@ -1075,6 +1084,36 @@ mod tests {
                                     )
                                 }
                             }
+                            "legacy_404" => {
+                                if path.contains("?wait=") {
+                                    (
+                                        "404 Not Found",
+                                        json!({ "ok": false, "error": "not found" }).to_string(),
+                                    )
+                                } else {
+                                    (
+                                        "200 OK",
+                                        json!({ "ok": true, "result": { "id": "job-1", "state": "completed" } })
+                                            .to_string(),
+                                    )
+                                }
+                            }
+                            "unknown_400" => (
+                                "400 Bad Request",
+                                json!({ "ok": false, "error": "Unknown program job-1" })
+                                    .to_string(),
+                            ),
+                            "drop_transport" => {
+                                if path.contains("?wait=") {
+                                    drop(stream);
+                                    return;
+                                }
+                                (
+                                    "200 OK",
+                                    json!({ "ok": true, "result": { "id": "job-1", "state": "completed" } })
+                                        .to_string(),
+                                )
+                            }
                             _ => (
                                 "200 OK",
                                 json!({ "ok": true, "result": { "id": "job-1", "state": "completed" } })
@@ -1164,6 +1203,54 @@ mod tests {
             .unwrap();
         assert_eq!(state_of(&final_status), "completed");
         assert_eq!(gets.load(Ordering::SeqCst), 3);
+        task.abort();
+
+        // 4. HTTP 404 with plain "not found" triggers fallback to plain GET /programs/:id
+        let (port, gets, _, task) = spawn_program_mock("legacy_404").await;
+        let controller = BleHttp::connect(Some(&format!("http://127.0.0.1:{port}")), None)
+            .await
+            .unwrap();
+        let sig = InterruptSignal::default();
+        let initial: Map<String, Value> =
+            serde_json::from_value(json!({ "id": "job-1", "state": "running" })).unwrap();
+        let final_status = wait_for_program(&controller, initial, &sig, 30_000, 20)
+            .await
+            .unwrap();
+        assert_eq!(state_of(&final_status), "completed");
+        assert_eq!(gets.load(Ordering::SeqCst), 2);
+        task.abort();
+
+        // 5. HTTP 400 "Unknown program job-1" propagates error immediately without fallback!
+        let (port, gets, _, task) = spawn_program_mock("unknown_400").await;
+        let controller = BleHttp::connect(Some(&format!("http://127.0.0.1:{port}")), None)
+            .await
+            .unwrap();
+        let sig = InterruptSignal::default();
+        let initial: Map<String, Value> =
+            serde_json::from_value(json!({ "id": "job-1", "state": "running" })).unwrap();
+        let err = wait_for_program(&controller, initial, &sig, 30_000, 20)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Unknown program job-1"), "{err}");
+        assert_eq!(gets.load(Ordering::SeqCst), 1);
+        task.abort();
+
+        // 6. Transport error whose URL contains ?wait= propagates immediately without fallback!
+        let (port, gets, _, task) = spawn_program_mock("drop_transport").await;
+        let controller = BleHttp::connect(Some(&format!("http://127.0.0.1:{port}")), None)
+            .await
+            .unwrap();
+        let sig = InterruptSignal::default();
+        let initial: Map<String, Value> =
+            serde_json::from_value(json!({ "id": "job-1", "state": "running" })).unwrap();
+        let err = wait_for_program(&controller, initial, &sig, 30_000, 20)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Unable to reach BLE backend"),
+            "{err}"
+        );
+        assert_eq!(gets.load(Ordering::SeqCst), 1);
         task.abort();
     }
 }
