@@ -279,6 +279,43 @@ describe('PR 17: config cache & zero-copy validator', () => {
     mutCached.extension = 42;
     expect((loadConfigReadOnly() as Record<string, unknown>).extension).toBe(Number.POSITIVE_INFINITY);
   });
+
+  it('handles deeply nested passthrough arrays without stack overflow in both loadConfigReadOnly() and loadConfig()', () => {
+    const cfgPath = path.join(process.env[CONFIG_DIR_ENV] as string, 'config.json');
+    const depth = 5000;
+    writeFileSync(cfgPath, `{"extension":${'['.repeat(depth)}0${']'.repeat(depth)}}`);
+    setPastMtime(cfgPath);
+
+    const ro = loadConfigReadOnly() as Record<string, unknown>;
+    const mut = loadConfig() as Record<string, unknown>;
+    expect(ro).not.toBeNull();
+    expect(mut).not.toBeNull();
+    let curRo: unknown = ro.extension;
+    let curMut: unknown = mut.extension;
+    for (let i = 0; i < depth; i++) {
+      curRo = (curRo as unknown[])[0];
+      curMut = (curMut as unknown[])[0];
+    }
+    expect(curRo).toBe(0);
+    expect(curMut).toBe(0);
+    // Mutating the deeply nested clone does not mutate the cached read-only snapshot.
+    mut.extension = [];
+    expect(Array.isArray((loadConfigReadOnly() as Record<string, unknown>).extension)).toBe(true);
+    expect(((loadConfigReadOnly() as Record<string, unknown>).extension as unknown[]).length).toBe(1);
+  });
+
+  it('invalidates cached config on same-size in-place rewrite with restored mtime via ctimeNs', () => {
+    const cfgPath = path.join(process.env[CONFIG_DIR_ENV] as string, 'config.json');
+    const past = new Date(Date.now() - 120_000);
+    writeFileSync(cfgPath, '{"cctMin":2700}');
+    utimesSync(cfgPath, past, past);
+    expect(loadConfigReadOnly()?.cctMin).toBe(2700);
+
+    // Same-size in-place rewrite restoring the exact same old mtime still advances ctimeNs.
+    writeFileSync(cfgPath, '{"cctMin":3200}');
+    utimesSync(cfgPath, past, past);
+    expect(loadConfigReadOnly()?.cctMin).toBe(3200);
+  });
 });
 
 describe('PR 17: MeshTransport O(1) bounded segmented reassembly', () => {

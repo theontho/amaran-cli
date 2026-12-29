@@ -225,6 +225,8 @@ const CONFIG_CACHE_MAX: usize = 16;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ConfigFileStamp {
     modified: Option<SystemTime>,
+    ctime: i64,
+    ctime_nsec: i64,
     len: u64,
     ino: u64,
 }
@@ -275,12 +277,17 @@ fn config_file_stamp(path: &Path) -> Option<(ConfigFileStamp, bool)> {
         None => true,
     };
     #[cfg(unix)]
-    let ino = std::os::unix::fs::MetadataExt::ino(&meta);
+    let (ino, ctime, ctime_nsec) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.ino(), meta.ctime(), meta.ctime_nsec())
+    };
     #[cfg(not(unix))]
-    let ino = 0u64;
+    let (ino, ctime, ctime_nsec) = (0u64, 0i64, 0i64);
     Some((
         ConfigFileStamp {
             modified,
+            ctime,
+            ctime_nsec,
             len: meta.len(),
             ino,
         },

@@ -181,6 +181,7 @@ const RACY_MTIME_FINE_NS = 25_000_000n;
 
 interface ConfigStatStamp {
   mtimeNs: bigint;
+  ctimeNs: bigint;
   size: bigint;
   ino: bigint;
 }
@@ -350,43 +351,102 @@ function parseConfigFast(data: unknown): Config {
   return ConfigSchema.parse(data);
 }
 
-function deepFreezeAndCheckJsonSafe(value: unknown): boolean {
-  if (typeof value === 'number') {
-    return Number.isFinite(value) && !Object.is(value, -0);
-  }
-  if (value === null || typeof value !== 'object') return true;
-  const alreadyFrozen = Object.isFrozen(value);
-  if (!alreadyFrozen) Object.freeze(value);
+function deepFreezeAndCheckJsonSafe(root: unknown): boolean {
   let jsonSafe = true;
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) {
-      if (!deepFreezeAndCheckJsonSafe(value[i])) jsonSafe = false;
+  const stack: unknown[] = [root];
+  while (stack.length > 0) {
+    const value = stack.pop();
+    if (typeof value === 'number') {
+      if (!Number.isFinite(value) || Object.is(value, -0)) jsonSafe = false;
+      continue;
     }
-  } else {
-    const obj = value as Record<string, unknown>;
-    for (const key in obj) {
-      if (!Object.hasOwn(obj, key)) continue;
-      if (!deepFreezeAndCheckJsonSafe(obj[key])) jsonSafe = false;
+    if (value === null || typeof value !== 'object') continue;
+    if (!Object.isFrozen(value)) Object.freeze(value);
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) {
+        stack.push(value[i]);
+      }
+    } else {
+      const obj = value as Record<string, unknown>;
+      for (const key in obj) {
+        if (!Object.hasOwn(obj, key)) continue;
+        stack.push(obj[key]);
+      }
     }
   }
   return jsonSafe;
 }
 
+function cloneValueIterative<T>(root: T): T {
+  if (root === null || typeof root !== 'object') return root;
+  const clonedRoot: unknown = Array.isArray(root) ? new Array(root.length) : {};
+  const stack: Array<{ src: unknown; dst: unknown }> = [{ src: root, dst: clonedRoot }];
+  while (stack.length > 0) {
+    const frame = stack.pop();
+    if (!frame) break;
+    const { src, dst } = frame;
+    if (Array.isArray(src)) {
+      const dstArr = dst as unknown[];
+      for (let i = 0; i < src.length; i++) {
+        const item = src[i];
+        if (item !== null && typeof item === 'object') {
+          const child: unknown = Array.isArray(item) ? new Array(item.length) : {};
+          dstArr[i] = child;
+          stack.push({ src: item, dst: child });
+        } else {
+          dstArr[i] = item;
+        }
+      }
+    } else {
+      const srcObj = src as Record<string, unknown>;
+      const dstObj = dst as Record<string, unknown>;
+      for (const key in srcObj) {
+        if (!Object.hasOwn(srcObj, key)) continue;
+        const val = srcObj[key];
+        if (val !== null && typeof val === 'object') {
+          const child: unknown = Array.isArray(val) ? new Array(val.length) : {};
+          dstObj[key] = child;
+          stack.push({ src: val, dst: child });
+        } else {
+          dstObj[key] = val;
+        }
+      }
+    }
+  }
+  return clonedRoot as T;
+}
+
 function cloneConfig(entry: CachedConfigEntry): Config {
   if (!entry.jsonSafe) {
-    return structuredClone(entry.frozen) as Config;
+    try {
+      return structuredClone(entry.frozen) as Config;
+    } catch {
+      return cloneValueIterative(entry.frozen) as Config;
+    }
   }
-  if (entry.serialized === undefined) {
-    entry.serialized = JSON.stringify(entry.frozen);
+  try {
+    if (entry.serialized === undefined) {
+      entry.serialized = JSON.stringify(entry.frozen);
+    }
+    return JSON.parse(entry.serialized) as Config;
+  } catch {
+    return cloneValueIterative(entry.frozen) as Config;
   }
-  return JSON.parse(entry.serialized) as Config;
 }
 
 function cloneFrozenConfig(frozen: Readonly<Config>, jsonSafe: boolean): Config {
   if (!jsonSafe) {
-    return structuredClone(frozen) as Config;
+    try {
+      return structuredClone(frozen) as Config;
+    } catch {
+      return cloneValueIterative(frozen) as Config;
+    }
   }
-  return JSON.parse(JSON.stringify(frozen)) as Config;
+  try {
+    return JSON.parse(JSON.stringify(frozen)) as Config;
+  } catch {
+    return cloneValueIterative(frozen) as Config;
+  }
 }
 
 function isRacyMtime(mtimeNs: bigint, observedAtNs: bigint): boolean {
@@ -395,27 +455,28 @@ function isRacyMtime(mtimeNs: bigint, observedAtNs: bigint): boolean {
   return observedAtNs - mtimeNs < guardNs;
 }
 
-function statConfigStamp(path: string): { stamp: ConfigStatStamp } | 'missing' | 'error' {
+function statConfigStamp(path: string): { stamp: ConfigStatStamp } | 'missing' | 'unstatable' {
   try {
     const stat = statSync(path, { bigint: true });
-    return { stamp: { mtimeNs: stat.mtimeNs, size: stat.size, ino: stat.ino } };
+    return { stamp: { mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs, size: stat.size, ino: stat.ino } };
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return 'missing';
-    return 'error';
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'EACCES' || code === 'EPERM') return 'missing';
+    // Match `existsSync()` semantics when `statSync` is unavailable/mocked or returns another error.
+    return existsSync(path) ? 'unstatable' : 'missing';
   }
 }
 
 function resolveConfigReadTarget(): { path: string; stamp?: ConfigStatStamp } | null {
   const configPath = getConfigPath();
   const primary = statConfigStamp(configPath);
-  if (primary === 'error') return { path: configPath };
+  if (primary === 'unstatable') return { path: configPath };
   if (primary !== 'missing') return { path: configPath, stamp: primary.stamp };
   configCache.delete(configPath);
 
   if (!process.env[CONFIG_DIR_ENV]) {
     const legacy = statConfigStamp(legacyConfigPath);
-    if (legacy === 'error') return { path: legacyConfigPath };
+    if (legacy === 'unstatable') return { path: legacyConfigPath };
     if (legacy !== 'missing') return { path: legacyConfigPath, stamp: legacy.stamp };
     configCache.delete(legacyConfigPath);
   }
@@ -472,6 +533,7 @@ function loadConfigEntry(): { frozen: Readonly<Config>; jsonSafe: boolean; entry
     if (
       cached &&
       cached.stamp.mtimeNs === stamp.mtimeNs &&
+      cached.stamp.ctimeNs === stamp.ctimeNs &&
       cached.stamp.size === stamp.size &&
       cached.stamp.ino === stamp.ino
     ) {
