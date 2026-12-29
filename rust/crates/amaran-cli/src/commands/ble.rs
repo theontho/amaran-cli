@@ -4,11 +4,12 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use futures_util::stream::{self, StreamExt};
 use serde_json::{Map, Value, json};
+use tokio::sync::Notify;
 
 use super::{
     Target, create_ble_controller, name as device_name, nid, ok, parse_json_object, print_json,
@@ -733,21 +734,49 @@ fn id_of(status: &Map<String, Value>) -> String {
         .to_string()
 }
 
+const PROGRAM_WAIT_MS: u64 = 30_000;
+const LEGACY_POLL_FALLBACK_MS: u64 = 500;
+
+#[derive(Clone, Default)]
+pub(crate) struct InterruptSignal {
+    triggered: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl InterruptSignal {
+    pub(crate) fn trigger(&self) {
+        self.triggered.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn is_triggered(&self) -> bool {
+        self.triggered.load(Ordering::SeqCst)
+    }
+
+    pub(crate) async fn notified(&self) {
+        let fut = self.notify.notified();
+        tokio::pin!(fut);
+        fut.as_mut().enable();
+        if self.is_triggered() {
+            return;
+        }
+        fut.await;
+    }
+}
+
 /// Captures `source` with ffmpeg and posts the latest sample to the daemon's
 /// job until the job ends, the capture ends, or the CLI is interrupted.
 async fn stream_samples(
     controller: &BleHttp,
     source: &MediaSource,
     status: &mut Map<String, Value>,
-    interrupted: &Arc<AtomicBool>,
+    interrupted: &InterruptSignal,
 ) -> Result<()> {
     let capture = Signal::new();
     let watcher = {
         let (capture, interrupted) = (capture.clone(), interrupted.clone());
         tokio::spawn(async move {
-            while !interrupted.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
+            interrupted.notified().await;
             capture.abort_with(BleError::msg("CLI capture interrupted"));
         })
     };
@@ -788,26 +817,90 @@ async fn stream_samples(
     result
 }
 
-fn watch_interrupts() -> Arc<AtomicBool> {
-    let flag = Arc::new(AtomicBool::new(false));
-    let sigint = flag.clone();
+fn watch_interrupts() -> InterruptSignal {
+    let signal_state = InterruptSignal::default();
+    let sigint = signal_state.clone();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
-            sigint.store(true, Ordering::SeqCst);
+            sigint.trigger();
         }
     });
     #[cfg(unix)]
     {
-        let sigterm = flag.clone();
+        let sigterm = signal_state.clone();
         tokio::spawn(async move {
             use tokio::signal::unix::{SignalKind, signal};
             if let Ok(mut stream) = signal(SignalKind::terminate()) {
                 stream.recv().await;
-                sigterm.store(true, Ordering::SeqCst);
+                sigterm.trigger();
             }
         });
     }
-    flag
+    signal_state
+}
+
+pub(crate) async fn wait_for_program(
+    controller: &BleHttp,
+    mut status: Map<String, Value>,
+    interrupted: &InterruptSignal,
+    wait_ms: u64,
+    legacy_poll_ms: u64,
+) -> Result<Map<String, Value>> {
+    let mut use_wait = true;
+    let fast_return_threshold = Duration::from_millis((wait_ms / 2).min(1000));
+    while matches!(state_of(&status), "preparing" | "running" | "restoring") {
+        let id = id_of(&status);
+        if interrupted.is_triggered() {
+            status = program_status(ok(controller.stop_program(&id).await)?.as_ref())?;
+            break;
+        }
+        if use_wait {
+            let started = Instant::now();
+            let outcome = tokio::select! {
+                biased;
+                () = interrupted.notified() => None,
+                res = controller.wait_program(&id, wait_ms) => Some(res),
+            };
+            let Some(res) = outcome else {
+                status = program_status(ok(controller.stop_program(&id).await)?.as_ref())?;
+                break;
+            };
+            match res {
+                Ok(data) => {
+                    status = program_status(data.as_ref())?;
+                    if matches!(state_of(&status), "preparing" | "running" | "restoring")
+                        && !interrupted.is_triggered()
+                        && started.elapsed() < fast_return_threshold
+                    {
+                        tokio::select! {
+                            biased;
+                            () = interrupted.notified() => {}
+                            () = tokio::time::sleep(Duration::from_millis(legacy_poll_ms)) => {}
+                        }
+                    }
+                    continue;
+                }
+                Err(err)
+                    if err.contains("?wait=")
+                        || err.contains("HTTP 404")
+                        || err.contains("Unknown BLE API route") =>
+                {
+                    use_wait = false;
+                }
+                Err(err) => return Err(anyhow!("{err}")),
+            }
+        }
+        tokio::select! {
+            biased;
+            () = interrupted.notified() => {
+                status = program_status(ok(controller.stop_program(&id).await)?.as_ref())?;
+                break;
+            }
+            () = tokio::time::sleep(Duration::from_millis(legacy_poll_ms)) => {}
+        }
+        status = program_status(ok(controller.get_programs(Some(&id)).await)?.as_ref())?;
+    }
+    Ok(status)
 }
 
 /// `run()` from program.ts. Timelines and media files run in the daemon; live
@@ -848,7 +941,7 @@ async fn run_program(options: &ProgramOpts, mut body: Map<String, Value>) -> Res
     let interrupted = watch_interrupts();
     let mut status =
         program_status(ok(controller.start_program(Value::Object(body)).await)?.as_ref())?;
-    if interrupted.load(Ordering::SeqCst) {
+    if interrupted.is_triggered() {
         ok(controller.stop_program(&id_of(&status)).await)?;
         set_exit_code(130);
         return Ok(());
@@ -860,21 +953,20 @@ async fn run_program(options: &ProgramOpts, mut body: Map<String, Value>) -> Res
     if let Some(local) = local {
         let result = stream_samples(&controller, &local, &mut status, &interrupted).await;
         if let Err(error) = result
-            && !interrupted.load(Ordering::SeqCst)
+            && !interrupted.is_triggered()
         {
             ok(controller.stop_program(&id_of(&status)).await)?;
             return Err(error);
         }
     }
-    while matches!(state_of(&status), "preparing" | "running" | "restoring") {
-        if interrupted.load(Ordering::SeqCst) {
-            status = program_status(ok(controller.stop_program(&id_of(&status)).await)?.as_ref())?;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        status =
-            program_status(ok(controller.get_programs(Some(&id_of(&status))).await)?.as_ref())?;
-    }
+    status = wait_for_program(
+        &controller,
+        status,
+        &interrupted,
+        PROGRAM_WAIT_MS,
+        LEGACY_POLL_FALLBACK_MS,
+    )
+    .await?;
     print_json(Some(&Value::Object(status.clone())));
     match state_of(&status) {
         "failed" => {
@@ -884,12 +976,194 @@ async fn run_program(options: &ProgramOpts, mut body: Map<String, Value>) -> Res
                 .unwrap_or("Program failed");
             bail!("{message}")
         }
-        "cancelled" => set_exit_code(if interrupted.load(Ordering::SeqCst) {
-            130
-        } else {
-            1
-        }),
+        "cancelled" => set_exit_code(if interrupted.is_triggered() { 130 } else { 1 }),
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_program_mock(
+        mode: &'static str,
+    ) -> (
+        u16,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let get_calls = Arc::new(AtomicUsize::new(0));
+        let delete_calls = Arc::new(AtomicUsize::new(0));
+        let gets_bg = get_calls.clone();
+        let dels_bg = delete_calls.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let gets = gets_bg.clone();
+                let dels = dels_bg.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    let mut parts = head.lines().next().unwrap_or("").split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let path = parts.next().unwrap_or("/");
+                    let (status_line, body) = if method == "GET" && path == "/" {
+                        (
+                            "200 OK",
+                            json!({
+                                "ok": true,
+                                "connected": true,
+                                "features": { "programs": true },
+                                "lights": [{ "key": "back", "name": "Back" }],
+                                "groups": []
+                            })
+                            .to_string(),
+                        )
+                    } else if method == "DELETE" && path.starts_with("/programs/") {
+                        dels.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "200 OK",
+                            json!({ "ok": true, "result": { "id": "job-1", "state": "cancelled" } })
+                                .to_string(),
+                        )
+                    } else if method == "GET" && path.starts_with("/programs/") {
+                        let c = gets.fetch_add(1, Ordering::SeqCst) + 1;
+                        match mode {
+                            "hang_wait" => {
+                                tokio::time::sleep(Duration::from_secs(10)).await;
+                                (
+                                    "200 OK",
+                                    json!({ "ok": true, "result": { "id": "job-1", "state": "running" } })
+                                        .to_string(),
+                                )
+                            }
+                            "legacy_ts" => {
+                                // Simulate 120ms WAN/Tailscale RTT ignoring ?wait=
+                                tokio::time::sleep(Duration::from_millis(120)).await;
+                                let state = if c >= 3 { "completed" } else { "running" };
+                                (
+                                    "200 OK",
+                                    json!({ "ok": true, "result": { "id": "job-1", "state": state } })
+                                        .to_string(),
+                                )
+                            }
+                            "legacy_rust" => {
+                                if path.contains("?wait=") {
+                                    (
+                                        "400 Bad Request",
+                                        json!({ "ok": false, "error": format!("Unknown program {}", &path["/programs/".len()..]) })
+                                            .to_string(),
+                                    )
+                                } else {
+                                    let state = if c >= 3 { "completed" } else { "running" };
+                                    (
+                                        "200 OK",
+                                        json!({ "ok": true, "result": { "id": "job-1", "state": state } })
+                                            .to_string(),
+                                    )
+                                }
+                            }
+                            _ => (
+                                "200 OK",
+                                json!({ "ok": true, "result": { "id": "job-1", "state": "completed" } })
+                                    .to_string(),
+                            ),
+                        }
+                    } else {
+                        (
+                            "404 Not Found",
+                            r#"{"ok":false,"error":"not found"}"#.into(),
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (port, get_calls, delete_calls, task)
+    }
+
+    #[tokio::test]
+    async fn interrupt_signal_wakes_immediately_even_if_triggered_before_await() {
+        let sig = InterruptSignal::default();
+        sig.trigger();
+        tokio::time::timeout(Duration::from_millis(50), sig.notified())
+            .await
+            .expect("pre-triggered InterruptSignal must not hang");
+    }
+
+    #[tokio::test]
+    async fn wait_for_program_aborts_ctrl_c_immediately_and_falls_back_on_legacy_daemons() {
+        // 1. Ctrl-C aborts in-flight ?wait= in < 100ms and sends DELETE
+        let (port, _, dels, task) = spawn_program_mock("hang_wait").await;
+        let controller = BleHttp::connect(Some(&format!("http://127.0.0.1:{port}")), None)
+            .await
+            .unwrap();
+        let sig = InterruptSignal::default();
+        let sig_bg = sig.clone();
+        let fired_at = Arc::new(std::sync::Mutex::new(None::<Instant>));
+        let fired_bg = fired_at.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            *fired_bg.lock().unwrap() = Some(Instant::now());
+            sig_bg.trigger();
+        });
+        let initial: Map<String, Value> =
+            serde_json::from_value(json!({ "id": "job-1", "state": "running" })).unwrap();
+        let final_status = wait_for_program(&controller, initial, &sig, 30_000, 500)
+            .await
+            .unwrap();
+        assert_eq!(state_of(&final_status), "cancelled");
+        assert_eq!(dels.load(Ordering::SeqCst), 1);
+        assert!(fired_at.lock().unwrap().unwrap().elapsed() < Duration::from_millis(150));
+        task.abort();
+
+        // 2. Legacy TS daemon ignoring ?wait= over >=100ms WAN RTT -> still sleeps fallback interval (zero busy-spin)
+        let (port, gets, _, task) = spawn_program_mock("legacy_ts").await;
+        let controller = BleHttp::connect(Some(&format!("http://127.0.0.1:{port}")), None)
+            .await
+            .unwrap();
+        let sig = InterruptSignal::default();
+        let initial: Map<String, Value> =
+            serde_json::from_value(json!({ "id": "job-1", "state": "running" })).unwrap();
+        let t0 = Instant::now();
+        let final_status = wait_for_program(&controller, initial, &sig, 30_000, 120)
+            .await
+            .unwrap();
+        assert_eq!(state_of(&final_status), "completed");
+        assert_eq!(gets.load(Ordering::SeqCst), 3);
+        // 3x 120ms WAN RTT + 2x 120ms fallback sleeps (>= 520ms) prove zero busy-spin!
+        assert!(t0.elapsed() >= Duration::from_millis(520));
+        task.abort();
+
+        // 3. Legacy Rust daemon rejecting ?wait= -> falls back cleanly to plain GET /programs/:id
+        let (port, gets, _, task) = spawn_program_mock("legacy_rust").await;
+        let controller = BleHttp::connect(Some(&format!("http://127.0.0.1:{port}")), None)
+            .await
+            .unwrap();
+        let sig = InterruptSignal::default();
+        let initial: Map<String, Value> =
+            serde_json::from_value(json!({ "id": "job-1", "state": "running" })).unwrap();
+        let final_status = wait_for_program(&controller, initial, &sig, 30_000, 50)
+            .await
+            .unwrap();
+        assert_eq!(state_of(&final_status), "completed");
+        assert_eq!(gets.load(Ordering::SeqCst), 3);
+        task.abort();
+    }
 }

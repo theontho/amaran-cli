@@ -216,7 +216,7 @@ export default class BleHttpController {
 
   public async waitReady(waitMs: number, callback?: CommandCallback) {
     try {
-      const bounded = Math.max(0, Math.min(60_000, Math.round(waitMs)));
+      const bounded = Number.isFinite(waitMs) ? Math.max(0, Math.min(60_000, Math.round(waitMs))) : 0;
       const response = await this.request<BleLightsResponse>(
         `/health?wait=${bounded}`,
         { method: 'GET' },
@@ -467,6 +467,29 @@ export default class BleHttpController {
   }
   public getPrograms(id: string | undefined, callback?: CommandCallback) {
     return this.libraryRequest(id ? `/programs/${encodeURIComponent(id)}` : '/programs', 'GET', undefined, callback);
+  }
+  public async waitProgram(
+    id: string,
+    waitMs: number,
+    signal?: AbortSignal,
+    callback?: CommandCallback
+  ): Promise<void> {
+    if (!this.features.programs) {
+      this.unsupported(callback);
+      return;
+    }
+    const bounded = Number.isFinite(waitMs) ? Math.max(0, Math.min(60_000, Math.round(waitMs))) : 0;
+    try {
+      const response = await this.request<BleCommandResponse>(
+        `/programs/${encodeURIComponent(id)}?wait=${bounded}`,
+        { method: 'GET', ...(signal ? { signal } : {}) },
+        Math.max(REQUEST_TIMEOUT_MS, bounded + 5_000)
+      );
+      if (response.ok !== true) throw new Error(response.error || 'BLE library operation failed');
+      callback?.(true, 'OK', { data: response.result });
+    } catch (error) {
+      callback?.(false, (error as Error).message);
+    }
   }
   public stopProgram(id: string, callback?: CommandCallback) {
     return this.libraryRequest(`/programs/${encodeURIComponent(id)}`, 'DELETE', undefined, callback);
@@ -1378,6 +1401,11 @@ export default class BleHttpController {
 
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
+    const onAbort = () => controller.abort();
+    if (init.signal) {
+      if (init.signal.aborted) controller.abort();
+      else init.signal.addEventListener('abort', onAbort, { once: true });
+    }
     try {
       const response = await fetch(url, { ...init, headers, signal: controller.signal });
       const raw = await response.text();
@@ -1390,12 +1418,16 @@ export default class BleHttpController {
       return data;
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') {
+        if (init.signal?.aborted) {
+          throw new Error(`BLE backend request aborted: ${url}`);
+        }
         throw new Error(`BLE backend request timed out after ${timeoutMs}ms: ${url}`);
       }
       if (error instanceof TypeError) throw new Error(this.formatRequestError(url, error));
       throw error;
     } finally {
       clearTimeout(timeout);
+      init.signal?.removeEventListener('abort', onAbort);
     }
   }
 

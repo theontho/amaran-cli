@@ -346,12 +346,12 @@ async function runPlanned(plan, send = sendBatch) {
     })),
   };
 }
-async function act(label, fn) {
+async function act(label, fn, { refresh = true } = {}) {
   try {
     const value = await fn();
     log(label, value);
     toast(label, value?.partial ? 'warn' : 'ok', value?.summary || undefined);
-    await refreshStatus();
+    if (refresh) await refreshStatus();
   } catch (error) {
     log('ERROR: ' + label, { error: error.message });
   }
@@ -543,6 +543,7 @@ function circadianTargetForLight(light) {
   return { kelvin, brightness };
 }
 async function applyCircadianNow(key) {
+  if (!circadian || circadianFetchDirty) await refreshCircadian();
   if (circadian?.settings?.enabled === false) return;
   const light = lightByKey(key);
   const target = circadianTargetForLight(light);
@@ -601,7 +602,9 @@ function verifyAutoCctBatch(keys, auto, label, onSuccess) {
   return auto;
 }
 async function applyCircadianBatch(keys) {
-  if (circadian?.settings?.enabled === false || !keys.length) return;
+  if (!keys.length) return;
+  if (!circadian || circadianFetchDirty) await refreshCircadian();
+  if (circadian?.settings?.enabled === false) return;
   if (!health?.features?.automaticCctBatch) {
     await mapBounded(keys, FLEET_ACTION_CONCURRENCY, (key) => applyCircadianNow(key));
     return;
@@ -641,6 +644,25 @@ async function applyCircadianBatch(keys) {
       }
     }
   );
+}
+function applyFanStates(states) {
+  if (!states || typeof states !== 'object') return;
+  const keys = Object.keys(states);
+  if (!keys.length) return;
+  if (!status) {
+    status = {
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      connected: true,
+      lighting: {},
+      fans: {},
+      simulatedCct: {},
+      estimatedLux: {},
+    };
+  }
+  status.fans = { ...status.fans, ...states };
+  for (const key of keys) syncSingleCard(key);
+  renderCapabilities();
 }
 async function refreshOverrides() {
   if (!health?.lights?.length) return;
@@ -3065,7 +3087,13 @@ async function checkAuthStatus() {
 }
 async function boot() {
   if (!(await checkAuthStatus())) return;
-  settings = await api('/dashboard/settings', { timeoutMs: 3000 });
+  const [settingsResult, cachedResult, healthResult] = await Promise.allSettled([
+    api('/dashboard/settings', { timeoutMs: 3000 }),
+    api('/dashboard/status-cache', { timeoutMs: 3000 }),
+    api('/health', { timeoutMs: 3000 }),
+  ]);
+  if (settingsResult.status === 'rejected') throw settingsResult.reason;
+  settings = settingsResult.value;
   document.title = settings.title;
   $('title').textContent = settings.title;
   $('setting-title').value = settings.title;
@@ -3077,24 +3105,24 @@ async function boot() {
   $('setting-labels').value = JSON.stringify(settings.fixtureLabels);
   for (const id of ['fade-seconds', 'cct-seconds']) $(id).value = settings.defaultTransitionSeconds;
   syncRangeCss($('brightness'), $('brightness').value + '%');
-  const cached = api('/dashboard/status-cache', { timeoutMs: 3000 })
-    .then((value) => {
-      status = value;
-    })
-    .catch((error) => log('Cached state unavailable', { error: error.message }));
-  try {
-    await refreshMetadata();
+  if (cachedResult.status === 'fulfilled') {
+    status = cachedResult.value;
+  } else {
+    log('Cached state unavailable', { error: cachedResult.reason?.message || String(cachedResult.reason) });
+  }
+  if (healthResult.status === 'fulfilled') {
+    health = healthResult.value;
+    if (!health.connected) statusLive = false;
+    rebuildTargets();
     const effects = [...new Set(health.lights.flatMap((x) => x.capabilities.effects))];
     $('effect').innerHTML = effects.map((x) => '<option value="' + esc(x) + '">' + esc(x) + '</option>').join('');
     renderCapabilities();
-  } catch (error) {
-    log('Metadata refresh failed', { error: error.message });
+  } else {
+    log('Metadata refresh failed', { error: healthResult.reason?.message || String(healthResult.reason) });
   }
-  await cached;
   renderStatus();
   renderConnection();
-  void Promise.allSettled([refreshStatus(), refreshCircadian()]);
-  void refreshOverrides();
+  void Promise.allSettled([refreshStatus(false), refreshOverrides(), refreshCircadian()]);
   if (!isPageHidden()) connectEventStream();
   syncPolling(true);
 }
@@ -3105,7 +3133,7 @@ $('brightness').oninput = () => {
 document.querySelectorAll('[data-power]').forEach((button) => {
   button.onclick = () =>
     act('Power ' + button.dataset.power, async () => {
-      for (const key of targetKeys()) await settleSliderWrites(key);
+      await Promise.all(targetKeys().map((key) => settleSliderWrites(key)));
       return lightAction(button.dataset.power);
     });
 });
@@ -3200,24 +3228,45 @@ $('effect-animation').onclick = () =>
 $('trigger-effect').onclick = () => act('Trigger effect', () => lightAction('effect-trigger'));
 $('stop-effect').onclick = () => act('Stop effect', () => lightAction('effect-stop'));
 $('set-fan').onclick = () =>
-  act('Set fan', () => {
-    const mode = $('fan-mode').value,
-      args = mode === 'manual' ? { rpm: +$('fan-rpm').value } : {};
-    return runPlanned(
-      (light) =>
-        status?.fans?.[light.key]?.supported?.[mode] === false
-          ? { skip: 'no ' + mode + ' fan mode' }
-          : light.capabilities.fan_support === false
-            ? { skip: 'no fan' }
-            : { action: 'fan', args },
-      (group) =>
-        api('/fans', {
-          method: 'POST',
-          body: JSON.stringify({ targets: group.all ? 'all' : group.keys, mode, ...args }),
-        })
-    );
-  });
-$('fan-info').onclick = () => act('Fan state', () => api('/fans'));
+  act(
+    'Set fan',
+    async () => {
+      const mode = $('fan-mode').value,
+        args = mode === 'manual' ? { rpm: +$('fan-rpm').value } : {};
+      const outcome = await runPlanned(
+        (light) =>
+          status?.fans?.[light.key]?.supported?.[mode] === false
+            ? { skip: 'no ' + mode + ' fan mode' }
+            : light.capabilities.fan_support === false
+              ? { skip: 'no fan' }
+              : { action: 'fan', args },
+        (group) =>
+          api('/fans', {
+            method: 'POST',
+            body: JSON.stringify({ targets: group.all ? 'all' : group.keys, mode, ...args }),
+          })
+      );
+      const merged = {};
+      for (const entry of outcome.results || []) {
+        if (entry.result?.states && typeof entry.result.states === 'object') {
+          Object.assign(merged, entry.result.states);
+        }
+      }
+      applyFanStates(merged);
+      return outcome;
+    },
+    { refresh: false }
+  );
+$('fan-info').onclick = () =>
+  act(
+    'Fan state',
+    async () => {
+      const result = await api('/fans');
+      applyFanStates(result?.states);
+      return result;
+    },
+    { refresh: false }
+  );
 const override = async (minutes) => {
   const result = await api('/overrides', {
     method: 'POST',
@@ -3230,14 +3279,16 @@ $('hold-never').onchange = () => {
   $('hold-minutes').disabled = $('hold-never').checked;
 };
 $('hold').onclick = () =>
-  act('Hold automation', () => override($('hold-never').checked ? 'never' : +$('hold-minutes').value));
+  act('Hold automation', () => override($('hold-never').checked ? 'never' : +$('hold-minutes').value), {
+    refresh: false,
+  });
 $('resume').onclick = () =>
   act('Resume automation', async () => {
     const result = await override(0);
     await applyCircadianBatch(targetKeys());
     return result;
   });
-$('override-status').onclick = () => act('Override status', () => override());
+$('override-status').onclick = () => act('Override status', () => override(), { refresh: false });
 const advancedArgs = () => JSON.parse($('advanced-args').value);
 $('advanced-run').onclick = () => act('Advanced action', () => lightAction($('advanced-action').value, advancedArgs()));
 $('advanced-batch').onclick = () =>
@@ -3293,8 +3344,11 @@ $('automatic-cct').onclick = () =>
     });
   });
 $('product-info').onclick = () =>
-  act('Product information', () =>
-    mapBounded(targetKeys(), FLEET_ACTION_CONCURRENCY, (key) => api('/lights/' + encodeURIComponent(key) + '/info'))
+  act(
+    'Product information',
+    () =>
+      mapBounded(targetKeys(), FLEET_ACTION_CONCURRENCY, (key) => api('/lights/' + encodeURIComponent(key) + '/info')),
+    { refresh: false }
   );
 const withMetadata = async (operation) => {
   const result = await operation();
@@ -3302,24 +3356,31 @@ const withMetadata = async (operation) => {
   return result;
 };
 const gid = () => encodeURIComponent($('group-id').value);
-$('group-list').onclick = () => act('Groups', () => api($('group-id').value ? '/groups/' + gid() : '/groups'));
+$('group-list').onclick = () =>
+  act('Groups', () => api($('group-id').value ? '/groups/' + gid() : '/groups'), { refresh: false });
 $('group-create').onclick = () =>
-  act('Create group', () =>
-    withMetadata(() => api('/groups', { method: 'POST', body: JSON.stringify({ name: $('group-name').value }) }))
+  act(
+    'Create group',
+    () => withMetadata(() => api('/groups', { method: 'POST', body: JSON.stringify({ name: $('group-name').value }) })),
+    { refresh: false }
   );
 $('group-rename').onclick = () =>
-  act('Rename group', () =>
-    withMetadata(() =>
-      api('/groups/' + gid() + '/rename', { method: 'POST', body: JSON.stringify({ name: $('group-name').value }) })
-    )
+  act(
+    'Rename group',
+    () =>
+      withMetadata(() =>
+        api('/groups/' + gid() + '/rename', { method: 'POST', body: JSON.stringify({ name: $('group-name').value }) })
+      ),
+    { refresh: false }
   );
 const member = (remove) =>
   api('/groups/' + gid() + '/members', {
     method: 'POST',
     body: JSON.stringify({ member: $('group-member').value, remove }),
   });
-$('group-add').onclick = () => act('Add group member', () => withMetadata(() => member(false)));
-$('group-remove').onclick = () => act('Remove group member', () => withMetadata(() => member(true)));
+$('group-add').onclick = () => act('Add group member', () => withMetadata(() => member(false)), { refresh: false });
+$('group-remove').onclick = () =>
+  act('Remove group member', () => withMetadata(() => member(true)), { refresh: false });
 const native = (action) =>
   api('/groups/' + gid() + '/native', {
     method: 'POST',
@@ -3328,23 +3389,31 @@ const native = (action) =>
       ...($('group-address').value ? { address: Number($('group-address').value) } : {}),
     }),
   });
-$('group-native-enable').onclick = () => act('Enable native group', () => native('enable'));
-$('group-native-sync').onclick = () => act('Sync native group', () => native('sync'));
-$('group-native-disable').onclick = () => act('Disable native group', () => native('disable'));
+$('group-native-enable').onclick = () => act('Enable native group', () => native('enable'), { refresh: false });
+$('group-native-sync').onclick = () => act('Sync native group', () => native('sync'), { refresh: false });
+$('group-native-disable').onclick = () => act('Disable native group', () => native('disable'), { refresh: false });
 $('group-delete').onclick = () =>
-  act('Delete group', () => withMetadata(() => api('/groups/' + gid(), { method: 'DELETE' })));
+  act('Delete group', () => withMetadata(() => api('/groups/' + gid(), { method: 'DELETE' })), { refresh: false });
 const collection = () => $('collection').value,
   key = () => encodeURIComponent($('saved-key').value),
   base = () => '/library/' + collection();
-$('saved-list').onclick = () => act('List ' + collection(), () => api(base()));
-$('saved-show').onclick = () => act('Show saved state', () => api(base() + '/' + key()));
+$('saved-list').onclick = () => act('List ' + collection(), () => api(base()), { refresh: false });
+$('saved-show').onclick = () => act('Show saved state', () => api(base() + '/' + key()), { refresh: false });
 $('saved-save').onclick = () =>
-  act('Save state', () =>
-    api(base(), { method: 'POST', body: JSON.stringify({ name: $('saved-key').value, keys: targets() }) })
+  act(
+    'Save state',
+    () => api(base(), { method: 'POST', body: JSON.stringify({ name: $('saved-key').value, keys: targets() }) }),
+    { refresh: false }
   );
 $('saved-update').onclick = () =>
-  act('Update state', () =>
-    api(base() + '/' + key(), { method: 'POST', body: JSON.stringify({ name: $('saved-key').value, keys: targets() }) })
+  act(
+    'Update state',
+    () =>
+      api(base() + '/' + key(), {
+        method: 'POST',
+        body: JSON.stringify({ name: $('saved-key').value, keys: targets() }),
+      }),
+    { refresh: false }
   );
 $('saved-recall').onclick = () =>
   act('Recall state', async () => {
@@ -3359,11 +3428,12 @@ $('saved-recall').onclick = () =>
     for (const target of keys) results[target] = await recall({ target });
     return results;
   });
-$('saved-delete').onclick = () => act('Delete state', () => api(base() + '/' + key(), { method: 'DELETE' }));
+$('saved-delete').onclick = () =>
+  act('Delete state', () => api(base() + '/' + key(), { method: 'DELETE' }), { refresh: false });
 const startProgram = (body) =>
   api('/programs', { method: 'POST', body: JSON.stringify({ ...body, targets: targets() }) });
 $('program-start').onclick = () => act('Start timeline', () => startProgram(JSON.parse($('program-json').value)));
-$('jobs-list').onclick = () => act('Jobs', () => api('/programs'));
+$('jobs-list').onclick = () => act('Jobs', () => api('/programs'), { refresh: false });
 $('job-stop').onclick = () =>
   act('Stop job', () => api('/programs/' + encodeURIComponent($('job-id').value), { method: 'DELETE' }));
 $('audio-start').onclick = () =>
@@ -3415,25 +3485,34 @@ async function startCamera() {
   await video.play();
   video.classList.add('active');
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  let sampling = false;
   const timer = setInterval(async () => {
-    canvas.width = 64;
-    canvas.height = 36;
-    ctx.drawImage(video, 0, 0, 64, 36);
-    const data = ctx.getImageData(0, 0, 64, 36).data;
-    let r = 0,
-      g = 0,
-      b = 0,
-      n = 0;
-    for (let i = 0; i < data.length; i += 16) {
-      r += data[i];
-      g += data[i + 1];
-      b += data[i + 2];
-      n++;
+    if (sampling) return;
+    sampling = true;
+    try {
+      canvas.width = 64;
+      canvas.height = 36;
+      ctx.drawImage(video, 0, 0, 64, 36);
+      const data = ctx.getImageData(0, 0, 64, 36).data;
+      let r = 0,
+        g = 0,
+        b = 0,
+        n = 0;
+      for (let i = 0; i < data.length; i += 16) {
+        r += data[i];
+        g += data[i + 1];
+        b += data[i + 2];
+        n++;
+      }
+      await api('/programs/' + job.id + '/sample', {
+        method: 'POST',
+        body: JSON.stringify({ rgb: [r / n, g / n, b / n] }),
+      });
+    } catch (error) {
+      log('Camera sample failed', { error: error.message });
+    } finally {
+      sampling = false;
     }
-    await api('/programs/' + job.id + '/sample', {
-      method: 'POST',
-      body: JSON.stringify({ rgb: [r / n, g / n, b / n] }),
-    }).catch((error) => log('Camera sample failed', { error: error.message }));
   }, 500);
   capture = { stream, job: job.id, timer };
 }
@@ -3454,62 +3533,82 @@ async function startMicrophone() {
     restore: true,
     source: { kind: 'samples', media: 'audio' },
   });
+  let sampling = false;
   const timer = setInterval(async () => {
-    analyser.getFloatTimeDomainData(samples);
-    let total = 0;
-    for (const value of samples) total += value * value;
-    await api('/programs/' + job.id + '/sample', {
-      method: 'POST',
-      body: JSON.stringify({ rms: Math.sqrt(total / samples.length) }),
-    }).catch((error) => log('Microphone sample failed', { error: error.message }));
+    if (sampling) return;
+    sampling = true;
+    try {
+      analyser.getFloatTimeDomainData(samples);
+      let total = 0;
+      for (const value of samples) total += value * value;
+      await api('/programs/' + job.id + '/sample', {
+        method: 'POST',
+        body: JSON.stringify({ rms: Math.sqrt(total / samples.length) }),
+      });
+    } catch (error) {
+      log('Microphone sample failed', { error: error.message });
+    } finally {
+      sampling = false;
+    }
   }, 250);
   capture = { stream, job: job.id, timer, audio };
 }
 $('camera-start').onclick = () => act('Start browser camera', startCamera);
 $('microphone-start').onclick = () => act('Start browser microphone', startMicrophone);
 $('capture-stop').onclick = () => act('Stop live capture', stopCapture);
-$('mesh-inspect').onclick = () => act('Inspect mesh', () => api('/mesh/inspect'));
-$('mesh-discover').onclick = () => act('Discover mesh devices', () => api('/mesh/discover'));
+$('mesh-inspect').onclick = () => act('Inspect mesh', () => api('/mesh/inspect'), { refresh: false });
+$('mesh-discover').onclick = () => act('Discover mesh devices', () => api('/mesh/discover'), { refresh: false });
 const database = () => $('database-path').value;
 $('desktop-preview').onclick = () =>
-  act('Preview Desktop import', () =>
-    api('/desktop/import', { method: 'POST', body: JSON.stringify({ database: database() }) })
+  act(
+    'Preview Desktop import',
+    () => api('/desktop/import', { method: 'POST', body: JSON.stringify({ database: database() }) }),
+    { refresh: false }
   );
 $('desktop-apply').onclick = () =>
-  act('Apply Desktop import', () =>
-    api('/desktop/import', { method: 'POST', body: JSON.stringify({ database: database(), apply: true }) })
+  act(
+    'Apply Desktop import',
+    () => api('/desktop/import', { method: 'POST', body: JSON.stringify({ database: database(), apply: true }) }),
+    { refresh: false }
   );
 $('mesh-import-keys').onclick = () =>
-  act('Import Device Keys', () =>
-    api('/mesh/keys', { method: 'POST', body: JSON.stringify({ database: database() }) })
+  act(
+    'Import Device Keys',
+    () => api('/mesh/keys', { method: 'POST', body: JSON.stringify({ database: database() }) }),
+    { refresh: false }
   );
 if ($('setting-font')) {
   $('setting-font').onchange = () => applyFont($('setting-font').value);
 }
 $('save-settings').onclick = () =>
-  act('Save dashboard settings', async () => {
-    settings = await api('/dashboard/settings', {
-      method: 'POST',
-      body: JSON.stringify({
-        title: $('setting-title').value,
-        font: $('setting-font')?.value || 'system',
-        refreshSeconds: +$('setting-refresh').value,
-        defaultTransitionSeconds: +$('setting-transition').value,
-        fixtureOrder: $('setting-order')
-          .value.split(',')
-          .map((value) => value.trim())
-          .filter(Boolean),
-        fixtureLabels: JSON.parse($('setting-labels').value),
-      }),
-    });
-    $('title').textContent = settings.title;
-    applyFont(settings.font);
-    rebuildTargets();
-    renderCircadianTargetsTable();
-    renderFixturesInfoTable();
-    syncPolling();
-    return settings;
-  });
+  act(
+    'Save dashboard settings',
+    async () => {
+      settings = await api('/dashboard/settings', {
+        method: 'POST',
+        body: JSON.stringify({
+          title: $('setting-title').value,
+          font: $('setting-font')?.value || 'system',
+          refreshSeconds: +$('setting-refresh').value,
+          defaultTransitionSeconds: +$('setting-transition').value,
+          fixtureOrder: $('setting-order')
+            .value.split(',')
+            .map((value) => value.trim())
+            .filter(Boolean),
+          fixtureLabels: JSON.parse($('setting-labels').value),
+        }),
+      });
+      $('title').textContent = settings.title;
+      applyFont(settings.font);
+      rebuildTargets();
+      renderStatus();
+      renderCircadianTargetsTable();
+      renderFixturesInfoTable();
+      syncPolling();
+      return settings;
+    },
+    { refresh: false }
+  );
 $('refresh').onclick = refreshStatus;
 $('clear-log').onclick = () => {
   logHead = 0;

@@ -1481,6 +1481,29 @@ impl BleHttp {
         );
         self.library_request(&path, Method::GET, None).await
     }
+    pub async fn wait_program(&self, id: &str, wait_ms: u64) -> CmdResult {
+        if !self.has("programs") {
+            return Err(UNSUPPORTED_MESSAGE.into());
+        }
+        let bounded = wait_ms.min(60_000);
+        let timeout_ms = REQUEST_TIMEOUT_MS.max(bounded + 5_000);
+        let response = self
+            .request_with_timeout(
+                &format!("/programs/{}?wait={bounded}", enc(id)),
+                Method::GET,
+                None,
+                timeout_ms,
+            )
+            .await?;
+        if !ok_true(&response) {
+            return Err(error_or(&response, "BLE library operation failed"));
+        }
+        let mut data = Map::new();
+        if let Some(result) = field(&response, "result") {
+            data.insert("data".into(), result.clone());
+        }
+        Ok(Some(Value::Object(data)))
+    }
     pub async fn program_sample(&self, id: &str, sample: Value) -> CmdResult {
         self.library_request(
             &format!("/programs/{}/sample", enc(id)),

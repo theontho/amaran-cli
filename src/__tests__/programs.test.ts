@@ -373,4 +373,46 @@ describe('bounded media programs', () => {
 
     await jobs.close();
   });
+
+  it('cleans up Programs.wait() waiters on timeout, abort, NaN, and completion without leaking closures', async () => {
+    const control = controller();
+    const jobs = new Programs(control, () => ['back'], { timeScale: 0.2 });
+    const job = await jobs.start({
+      kind: 'timeline',
+      targets: 'all',
+      duration: 5,
+      restore: false,
+      steps: [{ at: 4.5, action: 'brightness', args: { value: 25 } }],
+    });
+    try {
+      // NaN waitMs returns immediately without registering a leaked waiter
+      const nanStatus = await jobs.wait(job.id, Number.NaN);
+      expect(nanStatus.id).toBe(job.id);
+      expect(jobs.waiterCount(job.id)).toBe(0);
+
+      // Repeated short timeouts clean up every waiter immediately
+      for (let i = 0; i < 10; i++) {
+        await jobs.wait(job.id, 5);
+        expect(jobs.waiterCount(job.id)).toBe(0);
+      }
+
+      // Aborted waits remove their waiter immediately
+      const ac = new AbortController();
+      const pending = jobs.wait(job.id, 30_000, ac.signal);
+      expect(jobs.waiterCount(job.id)).toBe(1);
+      ac.abort();
+      await pending;
+      expect(jobs.waiterCount(job.id)).toBe(0);
+
+      // Stopping the job wakes active waiters and drains the set to 0
+      const activeWait = jobs.wait(job.id, 30_000);
+      expect(jobs.waiterCount(job.id)).toBe(1);
+      await jobs.stop(job.id);
+      const done = await activeWait;
+      expect(done.state).toBe('cancelled');
+      expect(jobs.waiterCount(job.id)).toBe(0);
+    } finally {
+      await jobs.close();
+    }
+  });
 });

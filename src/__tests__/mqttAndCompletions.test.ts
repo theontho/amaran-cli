@@ -11,6 +11,7 @@ import {
   encodeConnectPacket,
   encodePublishPacket,
   encodeSubscribePacket,
+  MqttPacketFramer,
   parseBrokerEndpoint,
   parsePublishBody,
   planDaemonCommand,
@@ -1003,6 +1004,176 @@ describe('MQTT bridge SSE streaming and resilience', () => {
       for (const s of [...sockets]) s.destroy();
       await new Promise<void>((resolve) => daemon.close(() => resolve()));
       await broker.close();
+    }
+  });
+  it('encodes multi-topic SUBSCRIBE packets, chunks at 64 topics, and frames fragmented/1-byte-varint TCP streams', async () => {
+    // 1. Multi-topic SUBSCRIBE packet codec
+    expect(() => encodeSubscribePacket(1, [])).toThrow('at least one topic');
+    const multiSub = encodeSubscribePacket(42, ['amaran/a/set', 'amaran/b/set', 'amaran/c/set']);
+    const decoded = decodeMqttPackets(multiSub);
+    expect(decoded.rest.length).toBe(0);
+    expect(decoded.packets).toHaveLength(1);
+    expect(decoded.packets[0].type).toBe(8);
+    expect(decoded.packets[0].body.readUInt16BE(0)).toBe(42);
+    const parsedTopics: string[] = [];
+    let offset = 2;
+    while (offset < decoded.packets[0].body.length) {
+      const len = decoded.packets[0].body.readUInt16BE(offset);
+      parsedTopics.push(decoded.packets[0].body.subarray(offset + 2, offset + 2 + len).toString('utf8'));
+      expect(decoded.packets[0].body[offset + 2 + len]).toBe(0x00);
+      offset += 2 + len + 1;
+    }
+    expect(parsedTopics).toEqual(['amaran/a/set', 'amaran/b/set', 'amaran/c/set']);
+
+    // 2. MqttPacketFramer: 3-byte varint remaining length (> 16,384B) split byte-by-byte across 1-byte TCP chunks!
+    const framer = new MqttPacketFramer();
+    const payloadStr = 'A'.repeat(20_000);
+    const bigPub = encodePublishPacket('amaran/big/set', payloadStr, false);
+    const followUp = encodePublishPacket('amaran/desk/set', '{"state":"ON"}', false);
+    // Feed the first 8 bytes (header + 3-byte varint + partial topic) 1 byte at a time!
+    for (let i = 0; i < 8; i++) {
+      expect(framer.push(bigPub.subarray(i, i + 1))).toEqual([]);
+    }
+    // Feed the rest in 512-byte chunks, ending with the back-to-back followUp packet
+    const tail = Buffer.concat([bigPub.subarray(8), followUp]);
+    const collected = [];
+    for (let i = 0; i < tail.length; i += 512) {
+      collected.push(...framer.push(tail.subarray(i, Math.min(i + 512, tail.length))));
+    }
+    expect(framer.bufferedBytes).toBe(0);
+    expect(collected).toHaveLength(2);
+    expect(parsePublishBody(collected[0].flags, collected[0].body)).toEqual({
+      topic: 'amaran/big/set',
+      payload: payloadStr,
+    });
+    expect(parsePublishBody(collected[1].flags, collected[1].body)).toEqual({
+      topic: 'amaran/desk/set',
+      payload: '{"state":"ON"}',
+    });
+
+    // 3. Live runMqttBridge with N=70 lights sends exactly 2 SUBSCRIBE packets (64 + 6 = 70 topics)
+    const lights = Array.from({ length: 70 }, (_, i) => ({
+      key: `l${i}`,
+      name: `Light ${i}`,
+      model: '200x-s',
+      capabilities: { cct_min: 2700, cct_max: 6500, hsi_support: false },
+    }));
+    const daemon = http.createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (url.pathname === '/health') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, connected: true, features: { events: true }, lights }));
+        return;
+      }
+      if (url.pathname === '/events') {
+        res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+        res.write(': connected\n\n');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, verified: true, result: { lighting: {} } }));
+    });
+    await new Promise<void>((resolve) => daemon.listen(0, '127.0.0.1', resolve));
+    const daemonPort = (daemon.address() as net.AddressInfo).port;
+
+    const subPacketSizes: number[] = [];
+    const sockets = new Set<net.Socket>();
+    const broker = net.createServer((socket) => {
+      sockets.add(socket);
+      const brokerFramer = new MqttPacketFramer();
+      socket.on('data', (chunk: Buffer) => {
+        for (const pkt of brokerFramer.push(chunk)) {
+          if (pkt.type === 1) {
+            socket.write(Buffer.from([0x20, 0x02, 0x00, 0x00]));
+          } else if (pkt.type === 8) {
+            const pid = pkt.body.readUInt16BE(0);
+            let p = 2;
+            let count = 0;
+            while (p + 2 <= pkt.body.length) {
+              const tlen = pkt.body.readUInt16BE(p);
+              p += 2 + tlen + 1;
+              count++;
+            }
+            subPacketSizes.push(count);
+            socket.write(
+              Buffer.concat([Buffer.from([0x90, 2 + count, (pid >> 8) & 0xff, pid & 0xff]), Buffer.alloc(count, 0)])
+            );
+          }
+        }
+      });
+    });
+    await new Promise<void>((resolve) => broker.listen(0, '127.0.0.1', resolve));
+    const brokerPort = (broker.address() as net.AddressInfo).port;
+    const ac = new AbortController();
+    const bridge = runMqttBridge({
+      broker: `127.0.0.1:${brokerPort}`,
+      bleUrl: `http://127.0.0.1:${daemonPort}`,
+      signal: ac.signal,
+    });
+    try {
+      const deadline = Date.now() + 5000;
+      while (subPacketSizes.reduce((a, b) => a + b, 0) < 70 && Date.now() < deadline) await delay(10);
+      expect(subPacketSizes).toEqual([64, 6]);
+    } finally {
+      ac.abort();
+      await bridge;
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((resolve) => broker.close(() => resolve()));
+      daemon.closeAllConnections();
+      await new Promise<void>((resolve) => daemon.close(() => resolve()));
+    }
+  });
+
+  it('rejects malformed 5-byte MQTT varints and oversized frames cleanly without crashing runMqttBridge', async () => {
+    const malformed = Buffer.from([0x30, 0x80, 0x80, 0x80, 0x80, 0x00]);
+    expect(() => decodeMqttPackets(malformed)).toThrow('Malformed MQTT remaining length');
+
+    // Single-chunk rejection in MqttPacketFramer
+    const singleFramer = new MqttPacketFramer();
+    expect(() => singleFramer.push(malformed)).toThrow('Malformed MQTT remaining length');
+    expect(singleFramer.bufferedBytes).toBe(0);
+
+    // Byte-by-byte 1B chunk rejection in MqttPacketFramer clears buffered state
+    const byteFramer = new MqttPacketFramer();
+    for (let i = 0; i < 4; i++) {
+      expect(byteFramer.push(malformed.subarray(i, i + 1))).toEqual([]);
+    }
+    expect(() => byteFramer.push(malformed.subarray(4, 5))).toThrow('Malformed MQTT remaining length');
+    expect(byteFramer.bufferedBytes).toBe(0);
+
+    // Oversized declared frame (> 16 MiB) is rejected immediately and clears buffer
+    const oversizeHeader = Buffer.from([0x30, 0x80, 0x80, 0x80, 0x10]); // 33,554,432 bytes
+    const oversizeFramer = new MqttPacketFramer();
+    oversizeFramer.push(oversizeHeader.subarray(0, 2));
+    expect(() => oversizeFramer.push(oversizeHeader.subarray(2))).toThrow('exceeds maximum buffer size');
+    expect(oversizeFramer.bufferedBytes).toBe(0);
+
+    // Live runMqttBridge closes cleanly without throwing when broker sends malformed 5-byte varint
+    const daemon = await startTestBleDaemon({ initialIntensity: 500 });
+    const sockets = new Set<net.Socket>();
+    const evilBroker = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.once('data', () => {
+        socket.write(Buffer.from([0x20, 0x02, 0x00, 0x00]));
+        setTimeout(() => {
+          if (!socket.destroyed) socket.write(malformed);
+        }, 20);
+      });
+    });
+    await new Promise<void>((resolve) => evilBroker.listen(0, '127.0.0.1', resolve));
+    const evilPort = (evilBroker.address() as net.AddressInfo).port;
+    const ac = new AbortController();
+    try {
+      await runMqttBridge({
+        broker: `127.0.0.1:${evilPort}`,
+        bleUrl: `http://127.0.0.1:${daemon.port}`,
+        signal: ac.signal,
+      });
+    } finally {
+      ac.abort();
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((resolve) => evilBroker.close(() => resolve()));
+      await daemon.close();
     }
   });
 });
