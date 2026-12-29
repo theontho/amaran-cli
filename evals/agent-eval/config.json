@@ -8,8 +8,8 @@
   ],
   "tools": [],
   "system_overlay": null,
-  "default_model": "gemini-4-carbon-high",
-  "workers": 4,
-  "print_timeout_seconds": 150,
+  "default_model": "gemini-4-carbon-medium",
+  "workers": 3,
+  "print_timeout_seconds": 210,
   "results_dir": "evals/agent-eval/results"
 }

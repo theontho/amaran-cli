@@ -5,7 +5,7 @@ Reproducible evaluation suite built from real recurring agent failure patterns i
 ## Quick Start
 
 ```bash
-# Run all cases with the default Gemini model (gemini-4-carbon-high) and 4 workers
+# Run all cases with the default Gemini model (gemini-4-carbon-medium) and 3 workers
 python3 evals/agent-eval/run_eval.py --tag baseline
 
 # Run a single case while iterating

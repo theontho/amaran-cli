@@ -36,8 +36,8 @@
 
 ## CLI Config, Subcommands & Privacy
 
-- Runtime config is stored at the platform config path returned by `src/config.ts` / `rust/crates/amaran-cli/src/config.rs`.
-- Always set `AMARAN_CLI_CONFIG_DIR` to an isolated temp directory in tests, scripts, and manual runs (and restore it in test cleanup).
+- Runtime config is stored at the platform config path returned by `src/config.ts` / `rust/crates/amaran-cli/src/config.rs`. Optional config getters return `undefined` when a field is unset (matching optional schema fields in `ConfigSchema`).
+- Always set `AMARAN_CLI_CONFIG_DIR` to an isolated temp directory in tests, scripts, and manual runs (and restore it in test cleanup). The `amaran-cli` binary has no `--config-dir` flag; wrapper scripts that accept `--config-dir` must export `AMARAN_CLI_CONFIG_DIR` instead of passing it as a CLI flag.
 - The legacy `~/.amaran-cli.json` file is still read when `AMARAN_CLI_CONFIG_DIR` is unset and no platform config file exists, but writes always go to the platform/override config path and never overwrite `~/.amaran-cli.json`. Do not remove legacy config support unless a migration plan is explicitly requested.
 - Prefer small, focused changes and preserve the existing Commander / Clap command tree. Note nested subcommands:
   - `amaran-cli ble mqtt` (not top-level `amaran-cli mqtt`)
