@@ -594,7 +594,8 @@ export class VerifiedController {
     items: Prepared[],
     signal: AbortSignal | undefined,
     propagateUnavailable: boolean,
-    onVerified?: (key: string, state: FixtureState) => void
+    onVerified?: (key: string, state: FixtureState) => void,
+    onPartialSendUnverified?: (key: string) => void
   ): Promise<Map<string, { ok: true; state: FixtureState } | { ok: false; error: Error }>> {
     const outcomes = new Map<string, { ok: true; state: FixtureState } | { ok: false; error: Error }>();
     if (!items.length) return outcomes;
@@ -617,18 +618,58 @@ export class VerifiedController {
       return outcomes;
     }
 
+    const reconcilePartialSent = async (sent: Prepared[], fatalError: unknown, waitedSettle: boolean) => {
+      if (!sent.length || (!onVerified && !onPartialSendUnverified)) return;
+      if (!(fatalError instanceof BleUnavailableError) && this.link.ready && onVerified) {
+        if (!waitedSettle) {
+          await this.wait(200).catch(() => undefined);
+        }
+        await mapBounded(sent, MESH_PIPELINE_WIDTH, async (item) => {
+          if (!this.link.ready) {
+            onPartialSendUnverified?.(item.light.key);
+            return;
+          }
+          try {
+            const observed = await deadline(this.link.readState(item.light.address), 1500, 'Cleanup readback');
+            if (this.matches(observed, item.expected)) {
+              this.heard(item.light.address);
+              onVerified(item.light.key, observed);
+            }
+          } catch {
+            onPartialSendUnverified?.(item.light.key);
+          }
+        });
+      } else if (onPartialSendUnverified) {
+        for (const item of sent) {
+          onPartialSendUnverified(item.light.key);
+        }
+      }
+    };
+
     const sentKeys = new Set<string>();
+    const sentItems: Prepared[] = [];
     try {
       await this.ensureLinkReady();
       for (const item of items) {
         signal?.throwIfAborted();
         await this.link.send(item.light.address, item.payload);
         sentKeys.add(item.light.key);
+        sentItems.push(item);
       }
     } catch (error) {
-      if (shouldRethrow(error)) throw error;
+      if (shouldRethrow(error)) {
+        await reconcilePartialSent(sentItems, error, false);
+        throw error;
+      }
     }
-    if (sentKeys.size > 0) await this.wait(200, signal);
+    if (sentKeys.size > 0) {
+      try {
+        await this.wait(200, signal);
+      } catch (error) {
+        await reconcilePartialSent(sentItems, error, true);
+        throw error;
+      }
+    }
 
     const fastVerify = await mapBounded(
       items,
@@ -779,9 +820,16 @@ export class VerifiedController {
     }
 
     if (offPrepared.length) {
-      const offResults = await this.applyPreparedBatchIsolated(offPrepared, signal, propagateUnavailable, (key) => {
+      const markAutoOff = (key: string) => {
         if (!this.isAutomaticOff(key)) pendingAutoOff[key] = true;
-      });
+      };
+      const offResults = await this.applyPreparedBatchIsolated(
+        offPrepared,
+        signal,
+        propagateUnavailable,
+        markAutoOff,
+        markAutoOff
+      );
       for (const [key, res] of offResults) {
         const entry = offEntryByKey.get(key);
         if (!entry) continue;
@@ -2372,7 +2420,19 @@ export class VerifiedController {
             );
           }
         }
-        await this.applyFansBatch(stoppedFans, initialFans, signal, result);
+        // Re-read fan telemetry after the transition fade (up to 20s) so thermal
+        // protection activated mid-fade blocks stopped cooling before any fan write.
+        const freshObserved = await mapBounded(
+          stoppedFans,
+          MESH_PIPELINE_WIDTH,
+          ({ light }) => this.readFanWithReconnect(light.address, signal),
+          signal
+        );
+        const freshFans = new Map<string, FanState>();
+        for (let i = 0; i < stoppedFans.length; i++) {
+          freshFans.set(stoppedFans[i].light.key, freshObserved[i]);
+        }
+        await this.applyFansBatch(stoppedFans, freshFans, signal, result);
       }
       for (const light of lights) {
         const fan = targets[light.key].fan;

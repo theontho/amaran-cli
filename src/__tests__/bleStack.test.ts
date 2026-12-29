@@ -3823,7 +3823,7 @@ describe('PR 19: wake dual-stack, transitionNow stopped-fan batching, and white-
 
     const res = await controller.transitionScene(targets, 0.5);
     expect(delays.filter((ms) => ms === 300)).toHaveLength(1);
-    expect(link.readFan).toHaveBeenCalledTimes(8); // 4 initial + 4 batched verify (not 12!)
+    expect(link.readFan).toHaveBeenCalledTimes(12); // 4 initial + 4 fresh post-fade pre-stop + 4 batched verify
     for (const light of fourConfig.lights) {
       expect(res.states[light.key].sleep).toBe(true);
       expect(res.states[light.key].fan).toEqual({ mode: 'off' });
@@ -4048,6 +4048,134 @@ describe('PR 19: wake dual-stack, transitionNow stopped-fan batching, and white-
       expect(persisted.automaticOff?.l1).toBe(true);
       const reloaded = new LocalLibrary(dir);
       expect(reloaded.getAutomaticOff('l1')).toBe(true);
+    }
+  });
+
+  it('refreshes fan telemetry after transitionNow fade and blocks stopped cooling if thermal protection activates mid-fade', async () => {
+    const twoConfig: MeshConfig = {
+      ...config,
+      lights: [
+        { key: 'l1', name: 'L1', address: 6, mac: '', model: '200x' },
+        { key: 'l2', name: 'L2', address: 10, mac: '', model: '200x' },
+      ],
+    };
+    const link = fakeLink();
+    for (const light of twoConfig.lights) {
+      link.states.set(light.address, {
+        sleep: false,
+        intensity: 400,
+        mode: 'cct',
+        cct: 5000,
+        observedAt: new Date().toISOString(),
+      });
+      link.fans.set(light.address, {
+        mode: FAN_MODES.smart,
+        speed: 1200,
+        temperature: 34,
+        highTemperature: false,
+        supported: {
+          silent: true,
+          low: true,
+          medium: true,
+          high: true,
+          off: true,
+          max: true,
+          smart: true,
+          manual: true,
+        },
+      });
+    }
+    const origSend = link.send.getMockImplementation();
+    if (!origSend) throw new Error('Missing send');
+    const fanStopSends: number[] = [];
+    link.send.mockImplementation(async (address: number, payload: Buffer) => {
+      if (payload[9] === 0x89) fanStopSends.push(address);
+      await origSend(address, payload);
+      // Simulate thermal protection tripping on l2 during the lighting fade!
+      if (address === 10 && payload[9] === 0x82) {
+        const fan = link.fans.get(10);
+        if (fan) fan.highTemperature = true;
+      }
+    });
+
+    const controller = fastController(twoConfig, link);
+    const targets: Record<string, FixtureState> = {};
+    for (const light of twoConfig.lights) {
+      targets[light.key] = {
+        sleep: true,
+        intensity: 0,
+        mode: 'cct',
+        cct: 5000,
+        fan: { mode: 'off' },
+        observedAt: new Date().toISOString(),
+      };
+    }
+
+    await expect(controller.transitionScene(targets, 0.5)).rejects.toThrow(/Thermal protection is active/);
+    expect(fanStopSends).toEqual([]);
+  });
+
+  it('reconciles partially sent off commands on mid-send cancellation and BleUnavailableError without marking unsent lights', async () => {
+    const twoWhiteConfig: MeshConfig = {
+      ...config,
+      lights: [
+        { key: 'l1', name: 'White 1', address: 6, mac: '', model: '200x-s' },
+        { key: 'l2', name: 'White 2', address: 10, mac: '', model: '200x-s' },
+      ],
+    };
+
+    for (const mode of ['abort', 'unavailable'] as const) {
+      const dir = mkdtempSync(path.join(tmpdir(), `amaran-midsend-off-${mode}-`));
+      dirs.push(dir);
+      const lib = new LocalLibrary(dir);
+      const link = fakeLink();
+      for (const light of twoWhiteConfig.lights) {
+        const state = link.states.get(light.address);
+        if (state) {
+          state.sleep = false;
+          state.cct = 2700; // already parked so batch enters offPrepared directly
+          state.intensity = 500;
+        }
+      }
+      const abort = new AbortController();
+      const origSend = link.send.getMockImplementation();
+      if (!origSend) throw new Error('Missing send');
+      link.send.mockImplementation(async (address: number, payload: Buffer) => {
+        if (address === 10 && payload[9] === 0x8c) {
+          if (mode === 'abort') {
+            abort.abort(new Error('cancelled mid-send on l2'));
+            throw abort.signal.reason;
+          }
+          link.ready = false;
+          throw new BleUnavailableError('BLE link dropped mid-send on l2', 1000);
+        }
+        await origSend(address, payload);
+      });
+
+      const ctrl = fastController(twoWhiteConfig, link, lib);
+      const call = ctrl.automaticCctBatch(
+        [
+          { key: 'l1', kelvin: 2000, brightness: 50 },
+          { key: 'l2', kelvin: 2000, brightness: 50 },
+        ],
+        abort.signal
+      );
+      if (mode === 'abort') {
+        await expect(call).rejects.toThrow('cancelled mid-send on l2');
+      } else {
+        await expect(call).rejects.toBeInstanceOf(BleUnavailableError);
+      }
+
+      const persisted = JSON.parse(readFileSync(path.join(dir, 'library.json'), 'utf8')) as {
+        automaticOff?: Record<string, boolean>;
+        steady?: Record<string, FixtureState>;
+      };
+      expect(persisted.automaticOff?.l1).toBe(true);
+      expect(persisted.automaticOff?.l2).toBeUndefined();
+      expect(persisted.steady?.l1?.cct).toBe(2700);
+      const reloaded = new LocalLibrary(dir);
+      expect(reloaded.getAutomaticOff('l1')).toBe(true);
+      expect(reloaded.getAutomaticOff('l2')).toBe(false);
     }
   });
 });

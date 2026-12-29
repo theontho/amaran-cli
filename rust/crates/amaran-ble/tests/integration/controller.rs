@@ -3183,7 +3183,7 @@ async fn pr19_wires_wake_for_explicit_actions_only_and_batches_transition_fans_a
         fan_elapsed < Duration::from_millis(1600),
         "batched stopped-fan transition took {fan_elapsed:?}"
     );
-    assert_eq!(link4.fan_reads.load(Ordering::SeqCst), 8);
+    assert_eq!(link4.fan_reads.load(Ordering::SeqCst), 12);
     for l in &cfg4.lights {
         assert!(trans.states[&l.key].sleep);
         assert_eq!(link4.fixtures.fan(l.address).mode, 3);
@@ -3410,5 +3410,250 @@ async fn automatic_cct_batch_persists_fast_verified_off_when_sibling_read_fails_
         assert_eq!(raw["automaticOff"]["l1"], json!(true));
         let reloaded = LocalLibrary::open(dir.path()).unwrap();
         assert!(reloaded.get_automatic_off("l1"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn transition_now_refreshes_fan_telemetry_after_fade_and_blocks_mid_fade_thermal_trip() {
+    use std::sync::Mutex;
+
+    use amaran_ble::link::Accept;
+    use amaran_mesh::product::ProductInfo;
+    use amaran_mesh::telink::FixtureFan;
+    use amaran_mesh::{FanMode, FanState, FixtureState, LightModel};
+
+    struct MidFadeThermalLink {
+        inner: Arc<FakeLink>,
+        fan_sends: Mutex<Vec<u16>>,
+    }
+
+    #[async_trait::async_trait]
+    impl MeshLink for MidFadeThermalLink {
+        fn ready(&self) -> bool {
+            self.inner.ready()
+        }
+        fn subscribe_ready(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+            self.inner.subscribe_ready()
+        }
+        fn connection_status(&self) -> Option<ConnectionStatus> {
+            self.inner.connection_status()
+        }
+        async fn connect(&self) -> amaran_ble::Result<()> {
+            self.inner.connect().await
+        }
+        async fn disconnect(&self) {
+            self.inner.disconnect().await
+        }
+        async fn send(&self, address: u16, payload: &[u8]) -> amaran_ble::Result<()> {
+            if payload[9] == 0x89 {
+                self.fan_sends.lock().unwrap().push(address);
+            }
+            self.inner.send(address, payload).await?;
+            // Simulate thermal protection activating on address 10 during the CCT fade!
+            if address == 10 && payload[9] == 0x82 {
+                self.inner.fixtures.update_fan(10, |f| {
+                    f.high_temperature = true;
+                });
+            }
+            Ok(())
+        }
+        async fn read_state(&self, address: u16) -> amaran_ble::Result<FixtureState> {
+            self.inner.read_state(address).await
+        }
+        async fn read_fan(&self, address: u16) -> amaran_ble::Result<FanState> {
+            self.inner.read_fan(address).await
+        }
+        async fn read_product_info(&self, address: u16) -> amaran_ble::Result<ProductInfo> {
+            self.inner.read_product_info(address).await
+        }
+        fn supports_configuration(&self) -> bool {
+            self.inner.supports_configuration()
+        }
+        async fn configuration(
+            &self,
+            address: u16,
+            request: &[u8],
+            accept: Accept,
+        ) -> amaran_ble::Result<Vec<u8>> {
+            self.inner.configuration(address, request, accept).await
+        }
+    }
+
+    let mut cfg = config();
+    cfg.lights = vec![
+        light("l1", "L1", 6, LightModel::Amaran200x),
+        light("l2", "L2", 10, LightModel::Amaran200x),
+    ];
+    let inner = FakeLink::new(&cfg);
+    for l in &cfg.lights {
+        awake(&inner, l.address);
+        inner.fixtures.update_fan(l.address, |f| {
+            f.supported.off = true;
+            f.supported.manual = true;
+            f.mode = 1;
+            f.speed = 1200;
+            f.high_temperature = false;
+        });
+    }
+    let link = Arc::new(MidFadeThermalLink {
+        inner,
+        fan_sends: Mutex::new(Vec::new()),
+    });
+    let ctrl = VerifiedController::new(shared_config(cfg.clone()), link.clone(), None);
+    let mut scene = indexmap::IndexMap::new();
+    for l in &cfg.lights {
+        scene.insert(
+            l.key.clone(),
+            FixtureState {
+                sleep: true,
+                intensity: 0,
+                mode: amaran_mesh::Mode::Cct,
+                cct: Some(5000),
+                fan: Some(FixtureFan {
+                    mode: FanMode::Off,
+                    rpm: None,
+                }),
+                ..FixtureState::default()
+            },
+        );
+    }
+    fails(
+        ctrl.transition_scene(scene, 0.5, None).await,
+        "Thermal protection is active",
+    );
+    assert!(
+        link.fan_sends.lock().unwrap().is_empty(),
+        "no fan-stop packet should be sent after mid-fade thermal trip"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn automatic_cct_batch_reconciles_partially_sent_off_on_mid_send_cancel_and_unavailable() {
+    use amaran_ble::controller::AutomaticTarget;
+    use amaran_ble::link::Accept;
+    use amaran_mesh::FanState;
+    use amaran_mesh::product::ProductInfo;
+
+    struct FaultOnSecondOffSendLink {
+        inner: Arc<FakeLink>,
+        fail_address: u16,
+        abort_signal: Option<Signal>,
+    }
+
+    #[async_trait::async_trait]
+    impl MeshLink for FaultOnSecondOffSendLink {
+        fn ready(&self) -> bool {
+            self.inner.ready()
+        }
+        fn subscribe_ready(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+            self.inner.subscribe_ready()
+        }
+        fn connection_status(&self) -> Option<ConnectionStatus> {
+            self.inner.connection_status()
+        }
+        async fn connect(&self) -> amaran_ble::Result<()> {
+            self.inner.connect().await
+        }
+        async fn disconnect(&self) {
+            self.inner.disconnect().await
+        }
+        async fn send(&self, address: u16, payload: &[u8]) -> amaran_ble::Result<()> {
+            if address == self.fail_address && payload[9] == 0x8c {
+                if let Some(sig) = &self.abort_signal {
+                    sig.abort();
+                    return Err(sig.reason());
+                }
+                self.inner.disconnect().await;
+                return Err(BleError::unavailable(
+                    "BLE link dropped mid-send on l2",
+                    1000,
+                ));
+            }
+            self.inner.send(address, payload).await
+        }
+        async fn read_state(&self, address: u16) -> amaran_ble::Result<FixtureState> {
+            self.inner.read_state(address).await
+        }
+        async fn read_fan(&self, address: u16) -> amaran_ble::Result<FanState> {
+            self.inner.read_fan(address).await
+        }
+        async fn read_product_info(&self, address: u16) -> amaran_ble::Result<ProductInfo> {
+            self.inner.read_product_info(address).await
+        }
+        fn supports_configuration(&self) -> bool {
+            self.inner.supports_configuration()
+        }
+        async fn configuration(
+            &self,
+            address: u16,
+            request: &[u8],
+            accept: Accept,
+        ) -> amaran_ble::Result<Vec<u8>> {
+            self.inner.configuration(address, request, accept).await
+        }
+    }
+
+    let mut cfg = config();
+    cfg.lights = vec![
+        light("l1", "White 1", 6, amaran_mesh::LightModel::Amaran200xS),
+        light("l2", "White 2", 10, amaran_mesh::LightModel::Amaran200xS),
+    ];
+
+    for use_abort in [true, false] {
+        let dir = temp_dir();
+        let inner = FakeLink::new(&cfg);
+        for addr in [6u16, 10u16] {
+            awake(&inner, addr);
+            let mut s = inner.fixtures.state(addr);
+            s.cct = Some(2700); // already parked so batch enters off_prepared directly
+            s.intensity = 500;
+            inner.fixtures.set_state(addr, &s);
+        }
+        let signal = use_abort.then(Signal::new);
+        let link = Arc::new(FaultOnSecondOffSendLink {
+            inner: inner.clone(),
+            fail_address: 10,
+            abort_signal: signal.clone(),
+        });
+        let library = Arc::new(LocalLibrary::open(dir.path()).unwrap());
+        let control = VerifiedController::new(
+            shared_config(cfg.clone()),
+            link as Arc<dyn MeshLink>,
+            Some(library),
+        );
+        let targets = vec![
+            AutomaticTarget {
+                key: "l1".into(),
+                kelvin: 2000.0,
+                brightness: Some(50.0),
+                gm: None,
+            },
+            AutomaticTarget {
+                key: "l2".into(),
+                kelvin: 2000.0,
+                brightness: Some(50.0),
+                gm: None,
+            },
+        ];
+        let err = control
+            .automatic_cct_batch(targets, signal)
+            .await
+            .expect_err("expected abort or unavailable error mid-send");
+        if use_abort {
+            assert!(matches!(err, BleError::Aborted { .. }), "got {err:?}");
+        } else {
+            assert!(err.is_unavailable(), "got {err:?}");
+        }
+
+        let raw: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("library.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(raw["automaticOff"]["l1"], json!(true));
+        assert!(raw["automaticOff"].get("l2").is_none());
+        assert_eq!(raw["steady"]["l1"]["cct"], json!(2700));
+        let reloaded = LocalLibrary::open(dir.path()).unwrap();
+        assert!(reloaded.get_automatic_off("l1"));
+        assert!(!reloaded.get_automatic_off("l2"));
     }
 }

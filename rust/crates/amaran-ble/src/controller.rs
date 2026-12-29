@@ -3629,7 +3629,25 @@ impl VerifiedController {
                         )));
                     }
                 }
-                self.apply_fans_batch(&stopped_fans, &initial_fans, signal, Some(&result))
+                // Re-read fan telemetry after the transition fade (up to 20s) so thermal
+                // protection activated mid-fade blocks stopped cooling before any fan write.
+                let mut fresh_futs = Vec::with_capacity(stopped_fans.len());
+                for (light, _, _) in &stopped_fans {
+                    let this = self.clone();
+                    let addr = light.address;
+                    let key = light.key.clone();
+                    fresh_futs.push(async move {
+                        let fan = this.read_fan(addr, signal).await?;
+                        Ok::<_, BleError>((key, fan))
+                    });
+                }
+                let fresh_fans: HashMap<String, FanState> = stream::iter(fresh_futs)
+                    .buffered(MESH_PIPELINE_WIDTH)
+                    .collect::<Vec<Result<(String, FanState)>>>()
+                    .await
+                    .into_iter()
+                    .collect::<Result<HashMap<_, _>>>()?;
+                self.apply_fans_batch(&stopped_fans, &fresh_fans, signal, Some(&result))
                     .await?;
             }
             for light in &lights {
@@ -4426,12 +4444,61 @@ impl VerifiedController {
 
     // ----- automatic CCT, product info, configuration -----
 
+    async fn reconcile_partial_sent(
+        &self,
+        sent_items: &[&Prepared],
+        fatal_error: &BleError,
+        waited_settle: bool,
+        on_reconciled: &mut impl FnMut(&str, Option<&FixtureState>),
+    ) {
+        if sent_items.is_empty() {
+            return;
+        }
+        if !fatal_error.is_unavailable() && self.inner.link.ready() {
+            if !waited_settle {
+                let _ = sleep(200, None).await;
+            }
+            let sent_owned: Vec<Prepared> = sent_items.iter().map(|item| (*item).clone()).collect();
+            let reads = map_bounded(sent_owned, MESH_PIPELINE_WIDTH, |item| {
+                let this = self.clone();
+                async move {
+                    if !this.inner.link.ready() {
+                        return (item, Err(BleError::msg("BLE proxy is disconnected")));
+                    }
+                    let res = crate::clock::deadline(
+                        this.inner.link.read_state(item.light.address),
+                        1500,
+                        "Cleanup readback",
+                    )
+                    .await;
+                    (item, res)
+                }
+            })
+            .await;
+            for (item, res) in reads {
+                match res {
+                    Ok(observed) if item.expected.matches(&observed) => {
+                        self.heard(item.light.address);
+                        on_reconciled(&item.light.key, Some(&observed));
+                    }
+                    Ok(_) => {}
+                    Err(_) => on_reconciled(&item.light.key, None),
+                }
+            }
+        } else {
+            for item in sent_items {
+                on_reconciled(&item.light.key, None);
+            }
+        }
+    }
+
     async fn apply_prepared_batch_isolated(
         &self,
         items: &[Prepared],
         signal: Option<&Signal>,
         propagate_unavailable: bool,
-        mut on_verified: impl FnMut(&str, &FixtureState),
+        reconcile_partial: bool,
+        mut on_reconciled: impl FnMut(&str, Option<&FixtureState>),
     ) -> Result<IndexMap<String, Result<FixtureState>>> {
         let mut outcomes: IndexMap<String, Result<FixtureState>> = IndexMap::new();
         if items.is_empty() {
@@ -4445,7 +4512,7 @@ impl VerifiedController {
             let item = &items[0];
             match self.apply(item, signal).await {
                 Ok(state) => {
-                    on_verified(&item.light.key, &state);
+                    on_reconciled(&item.light.key, Some(&state));
                     outcomes.insert(item.light.key.clone(), Ok(state));
                 }
                 Err(error) if should_rethrow(&error) => return Err(error),
@@ -4456,6 +4523,7 @@ impl VerifiedController {
             return Ok(outcomes);
         }
         let mut sent_keys = HashSet::with_capacity(items.len());
+        let mut sent_items: Vec<&Prepared> = Vec::with_capacity(items.len());
         let burst: Result<()> = async {
             self.ensure_link_ready().await?;
             for item in items {
@@ -4465,6 +4533,7 @@ impl VerifiedController {
                     .send(item.light.address, &item.payload)
                     .await?;
                 sent_keys.insert(item.light.key.clone());
+                sent_items.push(item);
             }
             Ok(())
         }
@@ -4472,10 +4541,20 @@ impl VerifiedController {
         if let Err(error) = burst
             && should_rethrow(&error)
         {
+            if reconcile_partial {
+                self.reconcile_partial_sent(&sent_items, &error, false, &mut on_reconciled)
+                    .await;
+            }
             return Err(error);
         }
-        if !sent_keys.is_empty() {
-            sleep(200, signal).await?;
+        if !sent_keys.is_empty()
+            && let Err(error) = sleep(200, signal).await
+        {
+            if reconcile_partial {
+                self.reconcile_partial_sent(&sent_items, &error, true, &mut on_reconciled)
+                    .await;
+            }
+            return Err(error);
         }
         let mut verify_futs = Vec::with_capacity(items.len());
         for item in items {
@@ -4508,7 +4587,7 @@ impl VerifiedController {
         for (item, res) in items.iter().zip(fast_verify_results) {
             match res {
                 Ok(Some(observed)) => {
-                    on_verified(&item.light.key, &observed);
+                    on_reconciled(&item.light.key, Some(&observed));
                     outcomes.insert(item.light.key.clone(), Ok(observed));
                 }
                 Ok(None) => retry_items.push(item),
@@ -4525,7 +4604,7 @@ impl VerifiedController {
         for item in retry_items {
             match self.apply(item, signal).await {
                 Ok(applied) => {
-                    on_verified(&item.light.key, &applied);
+                    on_reconciled(&item.light.key, Some(&applied));
                     outcomes.insert(item.light.key.clone(), Ok(applied));
                 }
                 Err(error) if should_rethrow(&error) => return Err(error),
@@ -4629,6 +4708,7 @@ impl VerifiedController {
                     &park_prepared,
                     signal,
                     propagate_unavailable,
+                    false,
                     |_, _| {},
                 )
                 .await?;
@@ -4675,6 +4755,7 @@ impl VerifiedController {
                     &off_prepared,
                     signal,
                     propagate_unavailable,
+                    true,
                     |key, _| {
                         if !self.is_automatic_off(key) {
                             pending_auto_off.insert(key.to_owned(), true);
