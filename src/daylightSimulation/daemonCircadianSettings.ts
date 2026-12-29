@@ -23,7 +23,7 @@ export interface DaemonCircadianState {
 
 /** The daemon runner's settings, or undefined when an external launchd/systemd service runs auto-cct instead. */
 export function daemonCircadianSettings(
-  config: Config | null
+  config: Readonly<Config> | null
 ): { enabled: boolean; intervalSeconds: number } | undefined {
   const value = config?.circadianDaemon;
   if (!value) return undefined;

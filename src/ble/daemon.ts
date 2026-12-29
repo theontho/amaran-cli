@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { loadConfig, saveConfig } from '../config.js';
+import { loadConfig, loadConfigReadOnly, saveConfig } from '../config.js';
 import { daemonCircadianSettings } from '../daylightSimulation/daemonCircadianSettings.js';
 import { updateCircadianDashboardSettings } from '../daylightSimulation/dashboardSettings.js';
 import { getCircadianDashboardStatus, getCircadianScheduleTable } from '../daylightSimulation/dashboardStatus.js';
@@ -14,7 +14,7 @@ import { MeshTransport } from './transport.js';
 
 export async function serveBle(port = 2708, debug = false, dashboardDir?: string): Promise<void> {
   const config = loadMeshConfig();
-  const appConfig = loadConfig();
+  const appConfig = loadConfigReadOnly();
   const crypto = new MeshCrypto(config.netKey, config.appKey);
   const sequence = new SequenceStore(meshDirectory(), crypto.networkId.toString('hex'), config.source);
   const link = new MeshTransport(config, sequence, debug);
@@ -27,8 +27,8 @@ export async function serveBle(port = 2708, debug = false, dashboardDir?: string
   if (appConfig?.circadianManualOverrideMinutes !== undefined) {
     controller.setManualOverrideMinutes(appConfig.circadianManualOverrideMinutes);
   }
-  const circadian = new CircadianScheduler({ controller, lights: config.lights, loadConfig });
-  const circadianStatusDeps = { loadConfig, daemonCircadian: () => circadian.state() };
+  const circadian = new CircadianScheduler({ controller, lights: config.lights, loadConfig: loadConfigReadOnly });
+  const circadianStatusDeps = { loadConfig: loadConfigReadOnly, daemonCircadian: () => circadian.state() };
   const server = createBleServer(controller, library, {
     monitor: true,
     dashboardDir,
@@ -40,14 +40,14 @@ export async function serveBle(port = 2708, debug = false, dashboardDir?: string
     luxByLight: appConfig?.maxLuxByLight,
     modifierByLight: appConfig?.modifierByLight,
     circadianStatus: async () => getCircadianDashboardStatus(circadianStatusDeps),
-    circadianTable: async (params) => getCircadianScheduleTable(params, { loadConfig }),
+    circadianTable: async (params) => getCircadianScheduleTable(params, { loadConfig: loadConfigReadOnly }),
     updateCircadianSettings: async (value) => {
       await updateCircadianDashboardSettings(value, {
         loadConfig,
         saveConfig,
         fixtureKeys: config.lights.map((light) => light.key),
       });
-      const latestConfig = loadConfig();
+      const latestConfig = loadConfigReadOnly();
       controller.setManualOverrideMinutes(
         latestConfig?.circadianManualOverrideMinutes === undefined ? 30 : latestConfig.circadianManualOverrideMinutes
       );
@@ -55,7 +55,7 @@ export async function serveBle(port = 2708, debug = false, dashboardDir?: string
       return getCircadianDashboardStatus(circadianStatusDeps);
     },
     circadianTick: async () => {
-      if (!daemonCircadianSettings(loadConfig())?.enabled) {
+      if (!daemonCircadianSettings(loadConfigReadOnly())?.enabled) {
         throw new Error('In-daemon circadian scheduler is not enabled; switch circadian runner to daemon first');
       }
       await circadian.runOnce();

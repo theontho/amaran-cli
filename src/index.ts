@@ -9,6 +9,7 @@ export {
   getConfigReadPath,
   getLegacyConfigPath,
   loadConfig,
+  loadConfigReadOnly,
   normalizeConfig,
   saveConfig,
 } from './config.js';

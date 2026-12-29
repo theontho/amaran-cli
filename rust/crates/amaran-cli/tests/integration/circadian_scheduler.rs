@@ -174,7 +174,7 @@ struct Harness {
     timers: Arc<FakeTimers>,
 }
 
-type LoadConfig = Arc<dyn Fn() -> Result<Option<Config>, String> + Send + Sync>;
+type LoadConfig = Arc<dyn Fn() -> Result<Option<Arc<Config>>, String> + Send + Sync>;
 
 struct Overrides {
     controller: Option<FakeController>,
@@ -195,7 +195,7 @@ fn harness(config: Arc<Mutex<Config>>, overrides: Overrides) -> Harness {
     let log = Arc::new(Mutex::new(Vec::new()));
     let timers = Arc::new(FakeTimers::default());
     let load_config = overrides.load_config.unwrap_or_else(|| {
-        Arc::new(move || Ok(Some(config.lock().unwrap().clone()))) as LoadConfig
+        Arc::new(move || Ok(Some(Arc::new(config.lock().unwrap().clone())))) as LoadConfig
     });
     let sink = log.clone();
     let scheduler = CircadianScheduler::new(SchedulerDeps {
@@ -456,7 +456,7 @@ async fn keeps_the_loop_alive_when_the_config_cannot_be_read() {
                 if *flag.lock().unwrap() {
                     return Err("Failed to load config: Unexpected end of JSON input".into());
                 }
-                Ok(Some(source.lock().unwrap().clone()))
+                Ok(Some(Arc::new(source.lock().unwrap().clone())))
             })),
             ..none()
         },
@@ -484,7 +484,7 @@ async fn runs_first_after_five_seconds_then_on_the_interval_with_real_timers() {
     let scheduler = CircadianScheduler::new(SchedulerDeps {
         controller: controller.clone(),
         lights: lights(),
-        load_config: Arc::new(move || Ok(Some(shared.lock().unwrap().clone()))),
+        load_config: Arc::new(move || Ok(Some(Arc::new(shared.lock().unwrap().clone())))),
         calculate: Target::new(2400.0, 40.0).calculate(),
         now: Arc::new(|| "2026-12-07T18:00:00.000Z".parse().unwrap()),
         log: Arc::new(|_| {}),

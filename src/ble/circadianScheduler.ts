@@ -30,7 +30,7 @@ export interface CircadianSchedulerDeps {
     wasSilent?(key: string): boolean;
   };
   lights: MeshLight[];
-  loadConfig: () => Config | null;
+  loadConfig: () => Readonly<Config> | null;
   calculate?: typeof calculateCurrentCCT;
   now?: () => Date;
   log?: (message: string) => void;
@@ -115,7 +115,7 @@ export class CircadianScheduler {
     }
   }
 
-  private readSettings(): Config {
+  private readSettings(): Readonly<Config> {
     const config = this.deps.loadConfig() ?? {};
     const settings = daemonCircadianSettings(config);
     this.status.enabled = settings?.enabled ?? false;

@@ -9,6 +9,7 @@ use amaran_cli::service::Platform;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 /// Every test config has coordinates and no weather, so nothing may reach the network.
 struct Offline;
@@ -72,9 +73,9 @@ async fn reads_the_last_target_from_the_previous_log_generation_right_after_a_ro
     )
     .unwrap();
     let load = || {
-        Ok(Some(config(
+        Ok(Some(Arc::new(config(
             json!({ "backend": "ble", "latitude": 37.8, "longitude": -122.4 }),
-        )))
+        ))))
     };
     let deps = StatusDeps {
         home: home.to_path_buf(),
@@ -111,12 +112,12 @@ async fn reads_the_last_target_from_the_previous_log_generation_right_after_a_ro
 #[tokio::test]
 async fn reports_the_daemon_runner_state_on_the_dashboard() {
     let load = || {
-        Ok(Some(config(json!({
+        Ok(Some(Arc::new(config(json!({
             "backend": "ble",
             "latitude": 37.8,
             "longitude": -122.4,
             "circadianDaemon": { "enabled": true, "intervalSeconds": 120 },
-        }))))
+        })))))
     };
     let daemon = || DaemonCircadianState {
         enabled: true,
@@ -165,11 +166,11 @@ async fn reports_the_daemon_runner_state_on_the_dashboard() {
 #[tokio::test]
 async fn reports_a_stale_daemon_run_as_unhealthy_and_a_configured_but_unscheduled_runner() {
     let load = || {
-        Ok(Some(config(json!({
+        Ok(Some(Arc::new(config(json!({
             "latitude": 37.8,
             "longitude": -122.4,
             "circadianDaemon": { "enabled": false },
-        }))))
+        })))))
     };
     let deps = StatusDeps {
         home: "/nonexistent".into(),
@@ -201,13 +202,13 @@ async fn builds_multi_curve_circadian_schedule_table_with_sun_times_and_weather(
     use std::collections::BTreeMap;
 
     let load = || {
-        Ok(Some(config(json!({
+        Ok(Some(Arc::new(config(json!({
             "latitude": 37.7852,
             "longitude": -122.3874,
             "defaultCurve": "cie-daylight",
             "intensityMin": 5,
             "intensityMax": 25,
-        }))))
+        })))))
     };
     let deps = StatusDeps {
         home: "/nonexistent".into(),
@@ -291,8 +292,8 @@ async fn caches_daily_schedule_across_polls_and_matches_direct_calculations_with
         if !max_lux.is_null() {
             cfg_json["maxLux"] = max_lux;
         }
-        let cfg = config(cfg_json.clone());
-        let load = || Ok(Some(cfg.clone()));
+        let cfg = Arc::new(config(cfg_json.clone()));
+        let load = || Ok(Some(Arc::clone(&cfg)));
         let make_deps = |now: Timestamp| StatusDeps {
             home: "/nonexistent".into(),
             now,
@@ -346,8 +347,8 @@ async fn caches_daily_schedule_across_polls_and_matches_direct_calculations_with
         // Changing intensityMax invalidates the cached daily schedule.
         let mut cfg_higher = cfg_json;
         cfg_higher["intensityMax"] = json!(60);
-        let cfg2 = config(cfg_higher);
-        let load2 = || Ok(Some(cfg2.clone()));
+        let cfg2 = Arc::new(config(cfg_higher));
+        let load2 = || Ok(Some(Arc::clone(&cfg2)));
         let deps2 = StatusDeps {
             home: "/nonexistent".into(),
             now: Timestamp::from_millisecond(base_now.as_millisecond() + 20_000).unwrap(),

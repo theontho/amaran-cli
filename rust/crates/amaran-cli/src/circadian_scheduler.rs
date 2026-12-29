@@ -218,7 +218,7 @@ pub type Calculate = Arc<
     dyn Fn(
             Timestamp,
             String,
-            Config,
+            Arc<Config>,
         ) -> Pin<Box<dyn Future<Output = Result<CircadianTarget, String>> + Send>>
         + Send
         + Sync,
@@ -260,7 +260,7 @@ pub struct SchedulerDeps {
     pub controller: Arc<dyn AutomaticCct>,
     pub lights: Vec<MeshLight>,
     /// `loadConfig()`; an error (e.g. a config mid-edit) is recorded, never fatal.
-    pub load_config: Arc<dyn Fn() -> Result<Option<Config>, String> + Send + Sync>,
+    pub load_config: Arc<dyn Fn() -> Result<Option<Arc<Config>>, String> + Send + Sync>,
     pub calculate: Calculate,
     pub now: Arc<dyn Fn() -> Timestamp + Send + Sync>,
     pub log: Arc<dyn Fn(&str) + Send + Sync>,
@@ -423,8 +423,8 @@ impl Inner {
         Inner::schedule(&this, delay_ms(enabled, interval));
     }
 
-    fn read_settings(&self) -> Result<Config, String> {
-        let config = (self.deps.load_config)()?.unwrap_or_default();
+    fn read_settings(&self) -> Result<Arc<Config>, String> {
+        let config = (self.deps.load_config)()?.unwrap_or_else(|| Arc::new(Config::default()));
         let settings = daemon_circadian_settings(Some(&config));
         let mut state = self.state.lock().unwrap();
         state.status.enabled = settings.is_some_and(|(enabled, _)| enabled);
@@ -489,7 +489,7 @@ impl Inner {
     async fn apply_lights(&self, now: Timestamp, abort: &Signal) -> Result<String, RunError> {
         let config = self.read_settings().map_err(RunError::Failed)?;
         let curve = self.state.lock().unwrap().status.curve.clone();
-        let target = (self.deps.calculate)(now, curve, config.clone())
+        let target = (self.deps.calculate)(now, curve, Arc::clone(&config))
             .await
             .map_err(RunError::Failed)?;
         let settings = settings_from_config(Some(&config));

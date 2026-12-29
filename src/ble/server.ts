@@ -607,12 +607,26 @@ export function createBleServer(
     return refresh;
   };
   const manual = async (keys: string[], action: string, args: Record<string, unknown>) => {
-    if (!keys.length || new Set(keys).size !== keys.length)
+    if (!keys.length || (keys.length > 1 && new Set(keys).size !== keys.length))
       throw new Error('Manual control requires unique, nonempty targets');
+    let validatedModelMask = 0;
     for (const key of keys) {
-      const light = controller.config.lights.find((item) => item.key === key);
+      const light = controller.lightByKey(key);
       if (!light) throw new Error(`Unknown fixture ${key}`);
-      validateAction(light, action, args);
+      const bit =
+        light.model === '200x'
+          ? 1
+          : light.model === '200x-s'
+            ? 2
+            : light.model === '150c'
+              ? 4
+              : light.model === 'ray-120c'
+                ? 8
+                : 0;
+      if (bit === 0 || (validatedModelMask & bit) === 0) {
+        validateAction(light, action, args);
+        validatedModelMask |= bit;
+      }
     }
     await programs.cancelTargets(keys);
   };

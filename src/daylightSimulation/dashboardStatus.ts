@@ -366,7 +366,7 @@ interface CircadianDashboardDeps {
   homeDir?: string;
   now?: Date;
   platform?: NodeJS.Platform;
-  loadConfig: () => Config | null;
+  loadConfig: () => Readonly<Config> | null;
   isServiceLoaded?: () => Promise<boolean>;
   isSystemdTimerActive?: () => Promise<boolean>;
   readSystemdLog?: () => Promise<string>;
@@ -437,7 +437,7 @@ export async function getCircadianDashboardStatus(deps: CircadianDashboardDeps):
       extendCctAboveNative: config.extendCctAboveNative !== false,
       intensityMin: config.intensityMin ?? CCT_DEFAULTS.intensityMinPct,
       intensityMax: config.intensityMax ?? CCT_DEFAULTS.intensityMaxPct,
-      circadianMaxByLight: config.circadianMaxByLight ?? {},
+      circadianMaxByLight: config.circadianMaxByLight ? { ...config.circadianMaxByLight } : {},
       manualOverrideMinutes:
         config.circadianManualOverrideMinutes === undefined ? 30 : config.circadianManualOverrideMinutes,
     },
