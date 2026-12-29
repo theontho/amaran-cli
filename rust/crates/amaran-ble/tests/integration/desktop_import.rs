@@ -880,3 +880,118 @@ fn desktop_db_skips_non_effect_preset_blobs_and_applies_read_only_tuning() {
             .any(|w| w.contains("InvalidJsonNonEffect"))
     );
 }
+
+#[test]
+fn unreproducible_effect_preset_error_dedup_is_byte_identical_even_with_colliding_names() {
+    let tricky_lights = vec![
+        light("l0", "cop-car", "AA:BB:CC:DD:00:00", 10, "200x"),
+        light("l1", "200x", "AA:BB:CC:DD:00:01", 11, "200x"),
+        light("l2", "CCT", "AA:BB:CC:DD:00:02", 12, "200x"),
+        light("l3", "does", "AA:BB:CC:DD:00:03", 13, "200x-s"),
+        light("l4", "", "AA:BB:CC:DD:00:04", 14, "200x-s"),
+        light("l5", "$1$&", "AA:BB:CC:DD:00:05", 15, "200x"),
+    ];
+    let cfg = MeshConfig {
+        net_key: "0".repeat(32),
+        app_key: "1".repeat(32),
+        source: 32766,
+        lights: tricky_lights.clone(),
+    };
+    let presets = vec![
+        json!({
+            "id": "00000000000000000000000000000001",
+            "category": 2,
+            "type": 14,
+            "name": "Police",
+            "data": r#"{"sleep":false,"intensity":50,"frequency":5,"color":1}"#,
+            "update_time": 1000
+        }),
+        json!({
+            "id": "00000000000000000000000000000002",
+            "category": 2,
+            "type": 4,
+            "name": "TooCold",
+            "data": r#"{"sleep":false,"intensity":50,"frequency":5,"cct":9000,"gm":100}"#,
+            "update_time": 1001
+        }),
+        json!({
+            "id": "00000000000000000000000000000003",
+            "category": 2,
+            "type": 4,
+            "name": "Tinted",
+            "data": r#"{"sleep":false,"intensity":50,"frequency":5,"cct":3200,"gm":150}"#,
+            "update_time": 1002
+        }),
+        json!({
+            "id": "00000000000000000000000000000004",
+            "category": 2,
+            "type": 99,
+            "name": "UnknownType",
+            "data": r#"{"sleep":false,"intensity":50,"frequency":5}"#,
+            "update_time": 1003
+        }),
+        json!({
+            "id": "00000000000000000000000000000005",
+            "category": 2,
+            "type": 14,
+            "name": "SentinelPayload",
+            "data": r#"{"sleep":false,"intensity":50,"frequency":5,"color":0,"\u0000__AMARAN_LIGHT_NAME__\u0000":1}"#,
+            "update_time": 1004
+        }),
+    ];
+
+    let report = plan_desktop_import_with(&cfg, Some("Desktop"), |q| {
+        Ok(if q.contains("FROM presets") {
+            presets.clone()
+        } else {
+            Vec::new()
+        })
+    })
+    .unwrap();
+    assert_eq!(report.errors.len(), presets.len());
+
+    let expected: Vec<String> = presets
+        .iter()
+        .map(|preset| {
+            let kind = preset["type"].as_i64().unwrap();
+            let name = preset["name"].as_str().unwrap();
+            let updated = preset["update_time"].as_f64().unwrap();
+            let data: Value = serde_json::from_str(preset["data"].as_str().unwrap()).unwrap();
+            let failures: Vec<String> = tricky_lights
+                .iter()
+                .map(|l| {
+                    let err = desktop_effect_state(l, kind, &data, updated).unwrap_err();
+                    format!("{}: {err}", l.key)
+                })
+                .collect();
+            format!(
+                "Effect preset {name}: No configured fixture can reproduce it ({})",
+                failures.join("; ")
+            )
+        })
+        .collect();
+    assert_eq!(report.errors, expected);
+    // Explicitly assert JSON-escaped sentinel key is NOT corrupted with fixture names.
+    assert!(report.errors[4].contains("'\0__AMARAN_LIGHT_NAME__\0'"));
+    assert!(!report.errors[4].contains("'cop-car'"));
+    assert!(!report.errors[4].contains("'200x'"));
+
+    let empty_cfg = MeshConfig {
+        lights: Vec::new(),
+        ..cfg
+    };
+    let empty_report = plan_desktop_import_with(&empty_cfg, Some("Desktop"), |q| {
+        Ok(if q.contains("FROM presets") {
+            vec![presets[0].clone()]
+        } else {
+            Vec::new()
+        })
+    })
+    .unwrap();
+    assert_eq!(
+        empty_report.errors,
+        vec![
+            "Effect preset Police: No configured fixture can reproduce it (no fixtures configured)"
+        ]
+    );
+}

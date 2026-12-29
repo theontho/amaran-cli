@@ -19,7 +19,7 @@ use crate::circadian_scheduler::{
     Calculate, CircadianScheduler, CircadianTarget, SchedulerDeps, TokioTimers,
     daemon_circadian_settings,
 };
-use crate::config::{Config, home_dir, load_config_in, save_config_in};
+use crate::config::{Config, home_dir, load_config_shared, load_config_shared_in, save_config_in};
 use crate::dashboard_settings::{SettingsDeps, update_circadian_dashboard_settings};
 use crate::dashboard_status::{
     StatusDeps, get_circadian_dashboard_status, get_circadian_schedule_table,
@@ -29,14 +29,14 @@ use crate::service::{
     LAUNCHD_LABEL, Platform, Runner, SYSTEMD_SERVICE, SYSTEMD_TIMER, SystemRunner,
 };
 
-/// Loads `config.json` from the daemon's config directory.
-fn loader(dir: PathBuf) -> impl Fn() -> Result<Option<Config>, String> + Send + Sync + Clone {
-    move || load_config_in(&dir).map_err(|error| error.to_string())
+/// Loads `config.json` from the daemon's config directory as a shared `Arc<Config>`.
+fn loader(dir: PathBuf) -> impl Fn() -> Result<Option<Arc<Config>>, String> + Send + Sync + Clone {
+    move || load_config_shared_in(&dir).map_err(|error| error.to_string())
 }
 
 /// `calculateCurrentCCT({ time, curve }, { loadConfig: () => config })` with the live services.
 pub fn live_calculate(deps: Arc<LiveDeps<ReqwestClient>>) -> Calculate {
-    Arc::new(move |time: Timestamp, curve: String, config: Config| {
+    Arc::new(move |time: Timestamp, curve: String, config: Arc<Config>| {
         let deps = deps.clone();
         Box::pin(async move {
             let settings = settings_from_config(Some(&config));
@@ -164,7 +164,7 @@ pub struct DaemonCircadian {
 impl DaemonCircadian {
     pub fn new(context: CircadianContext) -> Self {
         let controller = context.controller.clone();
-        if let Ok(Some(cfg)) = load_config_in(&context.config_dir) {
+        if let Ok(Some(cfg)) = load_config_shared_in(&context.config_dir) {
             let _ = controller.set_manual_override_minutes(cfg.manual_override_minutes());
         }
         let calc = Arc::new(live_deps());
@@ -243,7 +243,7 @@ impl CircadianService for DaemonCircadian {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = loader(self.config_dir.clone())().map_err(BleError::msg)?;
-        let load_current = move || current.clone();
+        let load_current = move || current.as_deref().cloned();
         let dir = self.config_dir.clone();
         let mut save = |config: Config| save_config_in(&dir, &config).map_err(|e| e.to_string());
         let launchctl = |args: &[String]| {
@@ -278,7 +278,7 @@ impl CircadianService for DaemonCircadian {
         let result = update_circadian_dashboard_settings(&Value::Object(body), &mut deps)
             .map_err(BleError::msg);
         invalidate_service_probe_cache();
-        if let Ok(Some(cfg)) = load_config_in(&self.config_dir) {
+        if let Ok(Some(cfg)) = load_config_shared_in(&self.config_dir) {
             let _ = self
                 .controller
                 .set_manual_override_minutes(cfg.manual_override_minutes());
@@ -293,8 +293,9 @@ impl CircadianService for DaemonCircadian {
     }
 
     async fn tick(&self) -> BleResult<Value> {
-        let config = load_config_in(&self.config_dir).map_err(|e| BleError::msg(e.to_string()))?;
-        if !daemon_circadian_settings(config.as_ref()).is_some_and(|(enabled, _)| enabled) {
+        let config =
+            load_config_shared_in(&self.config_dir).map_err(|e| BleError::msg(e.to_string()))?;
+        if !daemon_circadian_settings(config.as_deref()).is_some_and(|(enabled, _)| enabled) {
             return Err(BleError::msg(
                 "In-daemon circadian scheduler is not enabled; switch circadian runner to daemon first",
             ));
@@ -359,10 +360,10 @@ pub async fn serve(port: u16, debug: bool, dashboard_dir: Option<PathBuf>) -> an
         .ok()
         .filter(|value| !value.is_empty())
         .or_else(|| {
-            crate::config::load_config()
+            load_config_shared()
                 .ok()
                 .flatten()
-                .and_then(|cfg| cfg.ble_api_key)
+                .and_then(|cfg| cfg.ble_api_key.clone())
                 .filter(|value| !value.is_empty())
         });
     let options = DaemonOptions {

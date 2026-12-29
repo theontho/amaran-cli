@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use futures::stream::{self, StreamExt};
 use indexmap::IndexMap;
@@ -30,7 +30,7 @@ use amaran_mesh::telink::{
 };
 use amaran_mesh::transitions::interpolate_state;
 use amaran_mesh::util::js_round;
-use amaran_mesh::{FanMode, FanState, FixtureState, MeshConfig, MeshLight, Mode};
+use amaran_mesh::{FanMode, FanState, FixtureState, LightModel, MeshConfig, MeshLight, Mode};
 
 use crate::SharedConfig;
 use crate::clock::{Signal, check, map_bounded, monotonic_ms, now_ms, sleep, try_map_bounded};
@@ -371,8 +371,42 @@ fn fan_mode_code(state: &FanState, mode: FanMode) -> bool {
     state.mode == mode.code()
 }
 
+struct LightIndex {
+    by_key: HashMap<String, usize>,
+    ptr: usize,
+    len: usize,
+}
+
+impl LightIndex {
+    fn build(lights: &[MeshLight]) -> Self {
+        let mut by_key = HashMap::with_capacity(lights.len());
+        for (idx, light) in lights.iter().enumerate() {
+            by_key.entry(light.key.clone()).or_insert(idx);
+        }
+        Self {
+            by_key,
+            ptr: lights.as_ptr() as usize,
+            len: lights.len(),
+        }
+    }
+
+    fn matches(&self, lights: &[MeshLight]) -> bool {
+        self.ptr == lights.as_ptr() as usize && self.len == lights.len()
+    }
+}
+
+fn model_bit(model: LightModel) -> u8 {
+    match model {
+        LightModel::Amaran200x => 1 << 0,
+        LightModel::Amaran200xS => 1 << 1,
+        LightModel::Amaran150c => 1 << 2,
+        LightModel::AmaranRay120c => 1 << 3,
+    }
+}
+
 struct Inner {
     config: SharedConfig,
+    lights_index: RwLock<LightIndex>,
     link: Arc<dyn MeshLink>,
     history: Option<Arc<LocalLibrary>>,
     queue: tokio::sync::Mutex<()>,
@@ -485,9 +519,14 @@ impl VerifiedController {
         link: Arc<dyn MeshLink>,
         history: Option<Arc<LocalLibrary>>,
     ) -> Self {
+        let lights_index = {
+            let cfg = config.read().unwrap();
+            LightIndex::build(&cfg.lights)
+        };
         Self {
             inner: Arc::new(Inner {
                 config,
+                lights_index: RwLock::new(lights_index),
                 link,
                 history,
                 queue: tokio::sync::Mutex::new(()),
@@ -530,20 +569,129 @@ impl VerifiedController {
             .collect()
     }
 
+    fn sync_light_index(&self, lights: &[MeshLight]) {
+        if self.inner.lights_index.read().unwrap().matches(lights) {
+            return;
+        }
+        let mut index = self.inner.lights_index.write().unwrap();
+        if !index.matches(lights) {
+            *index = LightIndex::build(lights);
+        }
+    }
+
+    fn rebuild_light_index(&self) {
+        let cfg = self.inner.config.read().unwrap();
+        *self.inner.lights_index.write().unwrap() = LightIndex::build(&cfg.lights);
+    }
+
     pub fn light(&self, key: &str) -> Result<MeshLight> {
-        self.inner
-            .config
-            .read()
-            .unwrap()
-            .lights
-            .iter()
-            .find(|light| light.key == key)
+        let cfg = self.inner.config.read().unwrap();
+        self.sync_light_index(&cfg.lights);
+        let index = self.inner.lights_index.read().unwrap();
+        if let Some(&pos) = index.by_key.get(key)
+            && let Some(light) = cfg.lights.get(pos)
+            && light.key == key
+        {
+            return Ok(light.clone());
+        }
+        drop(index);
+        // Handle rare in-place replacement with identical backing pointer & length.
+        let mut index = self.inner.lights_index.write().unwrap();
+        *index = LightIndex::build(&cfg.lights);
+        index
+            .by_key
+            .get(key)
+            .and_then(|&pos| cfg.lights.get(pos))
             .cloned()
             .ok_or_else(|| BleError::msg(format!("Unknown fixture: {key}")))
     }
 
     fn lights(&self, keys: &[String]) -> Result<Vec<MeshLight>> {
-        keys.iter().map(|key| self.light(key)).collect()
+        let cfg = self.inner.config.read().unwrap();
+        self.sync_light_index(&cfg.lights);
+        let mut index = self.inner.lights_index.read().unwrap();
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(&pos) = index.by_key.get(key.as_str())
+                && let Some(light) = cfg.lights.get(pos)
+                && light.key == *key
+            {
+                out.push(light.clone());
+                continue;
+            }
+            drop(index);
+            let mut writer = self.inner.lights_index.write().unwrap();
+            *writer = LightIndex::build(&cfg.lights);
+            drop(writer);
+            index = self.inner.lights_index.read().unwrap();
+            let light = index
+                .by_key
+                .get(key.as_str())
+                .and_then(|&pos| cfg.lights.get(pos))
+                .ok_or_else(|| BleError::msg(format!("Unknown fixture: {key}")))?;
+            out.push(light.clone());
+        }
+        Ok(out)
+    }
+
+    /// Validates unique, known targets and per-model action arguments in `keys` order
+    /// without cloning `MeshLight` values or repeating `validate_action` for already-validated models.
+    pub fn validate_manual_targets(
+        &self,
+        keys: &[String],
+        action: &str,
+        args: &Args,
+    ) -> Result<()> {
+        if keys.is_empty() {
+            return Err(BleError::msg(
+                "Manual control requires unique, nonempty targets",
+            ));
+        }
+        if keys.len() > 1 {
+            let mut unique: HashSet<&str> = HashSet::with_capacity(keys.len());
+            for key in keys {
+                if !unique.insert(key.as_str()) {
+                    return Err(BleError::msg(
+                        "Manual control requires unique, nonempty targets",
+                    ));
+                }
+            }
+        }
+        let cfg = self.inner.config.read().unwrap();
+        self.sync_light_index(&cfg.lights);
+        let mut index = self.inner.lights_index.read().unwrap();
+        let mut validated_models: u8 = 0;
+        let mut rebuilt = false;
+        for key in keys {
+            let light = match index
+                .by_key
+                .get(key.as_str())
+                .and_then(|&pos| cfg.lights.get(pos))
+                .filter(|light| light.key == *key)
+            {
+                Some(light) => light,
+                None if !rebuilt => {
+                    drop(index);
+                    let mut writer = self.inner.lights_index.write().unwrap();
+                    *writer = LightIndex::build(&cfg.lights);
+                    drop(writer);
+                    rebuilt = true;
+                    index = self.inner.lights_index.read().unwrap();
+                    index
+                        .by_key
+                        .get(key.as_str())
+                        .and_then(|&pos| cfg.lights.get(pos))
+                        .ok_or_else(|| BleError::msg(format!("Unknown fixture {key}")))?
+                }
+                None => return Err(BleError::msg(format!("Unknown fixture {key}"))),
+            };
+            let bit = model_bit(light.model);
+            if validated_models & bit == 0 {
+                validate_action(light, action, args)?;
+                validated_models |= bit;
+            }
+        }
+        Ok(())
     }
 
     pub fn is_disconnected(&self, key: &str) -> bool {
@@ -5440,6 +5588,7 @@ impl VerifiedController {
                 &mut this.inner.config.write().unwrap().lights,
                 candidate.lights.clone(),
             );
+            this.rebuild_light_index();
             this.inner.health_generation.fetch_add(1, Ordering::AcqRel);
             let verified = async {
                 let link = this.inner.link.clone();
@@ -5453,6 +5602,7 @@ impl VerifiedController {
             .await;
             if let Err(error) = verified {
                 this.inner.config.write().unwrap().lights = previous;
+                this.rebuild_light_index();
                 this.inner.health_generation.fetch_add(1, Ordering::AcqRel);
                 return Err(error);
             }

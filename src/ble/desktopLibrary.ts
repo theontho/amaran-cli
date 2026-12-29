@@ -8,6 +8,28 @@ import type { FixtureState } from './telink.js';
 const ID_RE = /^[0-9a-f-]+$/i;
 const MIN_ISO_YEAR_MS = -62_167_219_200_000; // 0000-01-01T00:00:00.000Z
 const MAX_ISO_YEAR_MS = 253_402_300_799_999; // 9999-12-31T23:59:59.999Z
+const MODEL_ERROR_NAME_SENTINEL = '\u0000__AMARAN_LIGHT_NAME__\u0000';
+
+type ModelErrorTemplate =
+  | { kind: 'fixed'; message: string }
+  | { kind: 'single'; prefix: string; suffix: string }
+  | { kind: 'parts'; parts: string[] };
+
+function buildModelErrorTemplate(message: string): ModelErrorTemplate {
+  const first = message.indexOf(MODEL_ERROR_NAME_SENTINEL);
+  if (first === -1) return { kind: 'fixed', message };
+  const afterFirst = first + MODEL_ERROR_NAME_SENTINEL.length;
+  if (message.indexOf(MODEL_ERROR_NAME_SENTINEL, afterFirst) === -1) {
+    return { kind: 'single', prefix: message.slice(0, first), suffix: message.slice(afterFirst) };
+  }
+  return { kind: 'parts', parts: message.split(MODEL_ERROR_NAME_SENTINEL) };
+}
+
+function formatModelError(template: ModelErrorTemplate, lightName: string): string {
+  if (template.kind === 'fixed') return template.message;
+  if (template.kind === 'single') return `${template.prefix}${lightName}${template.suffix}`;
+  return template.parts.join(lightName);
+}
 
 const CCT_BOUNDS: Record<MeshLight['model'], readonly [number, number]> = {
   '200x': [2700, 6500],
@@ -702,14 +724,15 @@ function planDesktopImportWith(config: MeshConfig, prefix: string, read: Desktop
       errors.push(`Quickshot ${shot.name}: ${(error as Error).message}`);
     }
   }
-  const firstLightByModel: MeshLight[] = [];
+  const firstLightByModel: Array<{ light: MeshLight; probe: MeshLight }> = [];
   const seenModels = new Set<MeshLight['model']>();
   for (const light of config.lights) {
     if (!seenModels.has(light.model)) {
       seenModels.add(light.model);
-      firstLightByModel.push(light);
+      firstLightByModel.push({ light, probe: { ...light, name: MODEL_ERROR_NAME_SENTINEL } });
     }
   }
+  const modelErrorTemplates = new Map<MeshLight['model'], ModelErrorTemplate>();
   for (const preset of presets) {
     if (preset.category !== 2) {
       warnings.push(`Skipped Desktop preset ${preset.name}: category ${preset.category} is not an effect preset`);
@@ -718,25 +741,45 @@ function planDesktopImportWith(config: MeshConfig, prefix: string, read: Desktop
     try {
       const data = JSON.parse(preset.data);
       const updated = preset.update_time ?? 0;
+      const canUseTemplate = !preset.data.includes('__AMARAN_LIGHT_NAME__') && !preset.data.includes('\\u');
+      modelErrorTemplates.clear();
       let selected: { light: MeshLight; state: z.infer<typeof SavedStateSchema> } | undefined;
-      for (const light of firstLightByModel) {
+      for (const entry of firstLightByModel) {
         try {
           selected = {
-            light,
-            state: desktopEffectState(light, preset.type, data, updated),
+            light: entry.light,
+            state: desktopEffectState(canUseTemplate ? entry.probe : entry.light, preset.type, data, updated),
           };
           break;
-        } catch {
-          // Try next distinct fixture model; full per-light failures are collected only if all models fail.
+        } catch (error) {
+          if (canUseTemplate) {
+            const msg = error instanceof Error ? error.message : String(error);
+            modelErrorTemplates.set(entry.light.model, buildModelErrorTemplate(msg));
+          }
         }
       }
       if (!selected) {
         const failures: string[] = [];
-        for (const light of config.lights) {
-          try {
-            desktopEffectState(light, preset.type, data, updated);
-          } catch (error) {
-            failures.push(`${light.key}: ${(error as Error).message}`);
+        if (canUseTemplate) {
+          for (const light of config.lights) {
+            const template = modelErrorTemplates.get(light.model);
+            if (template) {
+              failures.push(`${light.key}: ${formatModelError(template, light.name)}`);
+            } else {
+              try {
+                desktopEffectState(light, preset.type, data, updated);
+              } catch (error) {
+                failures.push(`${light.key}: ${(error as Error).message}`);
+              }
+            }
+          }
+        } else {
+          for (const light of config.lights) {
+            try {
+              desktopEffectState(light, preset.type, data, updated);
+            } catch (error) {
+              failures.push(`${light.key}: ${(error as Error).message}`);
+            }
           }
         }
         throw new Error(`No configured fixture can reproduce it (${failures.join('; ') || 'no fixtures configured'})`);

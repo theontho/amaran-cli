@@ -20,6 +20,8 @@ const BEACON_CACHED_IV_MS = 1000;
 const FILTER_FIRST_MS = 2000;
 const FILTER_RETRY_MS = 4000;
 const FILTER_RETRY_DELAY_MS = 300;
+const SEGMENT_TIMEOUT_MS = 10_000;
+const MAX_PENDING_SEGMENTS = 128;
 
 export function initializeUserChannel(bindings: unknown): void {
   if (!bindings || typeof bindings !== 'object' || !('_hci' in bindings))
@@ -529,16 +531,27 @@ export class MeshTransport {
       const zero = ((lower[1] & 127) << 6) | (lower[2] >> 2);
       const index = ((lower[2] & 3) << 3) | (lower[3] >> 5);
       const count = (lower[3] & 31) + 1;
+      if (count === 0 || index >= count) throw new Error('Inconsistent segmented transport');
+      const now = performance.now();
+      for (const [id, entry] of this.segments) {
+        if (now - entry.started <= SEGMENT_TIMEOUT_MS) break;
+        this.segments.delete(id);
+      }
       const segmentKey = `${message.source}:${message.iv}:${zero}:${deviceKey ? 'device' : 'app'}`;
-      for (const [id, entry] of this.segments) if (Date.now() - entry.started > 10_000) this.segments.delete(id);
       let segments = this.segments.get(segmentKey);
-      if (!segments) {
+      if (segments) {
+        if (count !== segments.count) throw new Error('Inconsistent segmented transport');
+      } else {
+        while (this.segments.size >= MAX_PENDING_SEGMENTS) {
+          const oldestKey = this.segments.keys().next().value;
+          if (oldestKey === undefined) break;
+          this.segments.delete(oldestKey);
+        }
         let sequence = (message.sequence & ~8191) | zero;
         if (sequence > message.sequence) sequence -= 8192;
-        segments = { chunks: new Map(), count, sequence, mic: Boolean(lower[1] & 128), started: Date.now() };
+        segments = { chunks: new Map(), count, sequence, mic: Boolean(lower[1] & 128), started: now };
         this.segments.set(segmentKey, segments);
       }
-      if (index >= count || count !== segments.count) throw new Error('Inconsistent segmented transport');
       segments.chunks.set(index, lower.subarray(4));
       if (segments.chunks.size !== count) return;
       const encrypted = Buffer.concat(

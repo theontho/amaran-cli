@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
 import chalk from 'chalk';
-import { type Config, loadConfig } from '../config.js';
+import { type Config, loadConfigReadOnly } from '../config.js';
 
 export type { Config as AppConfig };
 
@@ -26,9 +26,9 @@ function logAutostart(message: string, debug: boolean = false) {
   }
 }
 
-function loadAutostartConfig(debug: boolean): Config | null {
+function loadAutostartConfig(debug: boolean): Readonly<Config> | null {
   try {
-    return loadConfig();
+    return loadConfigReadOnly();
   } catch (error) {
     if (debug) {
       const message = error instanceof Error ? error.message : String(error);

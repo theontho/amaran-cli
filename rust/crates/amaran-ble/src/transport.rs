@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
+use indexmap::IndexMap;
 use tokio::sync::{broadcast, watch};
 
 use amaran_mesh::crypto::NetworkMessage;
@@ -56,6 +57,9 @@ const FILTER_FIRST_MS: u64 = 2000;
 const FILTER_RETRY_MS: u64 = 4000;
 const FILTER_RETRY_DELAY_MS: u64 = 300;
 const SEGMENT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_PENDING_SEGMENTS: usize = 128;
+
+type SegmentKey = (u16, u32, u16, bool);
 
 #[derive(Debug, Clone)]
 struct AccessMessage {
@@ -91,7 +95,7 @@ struct State {
     /// The IV index from the most recent authenticated beacon on any connection.
     last_iv: Option<u32>,
     assembler: ProxyAssembler,
-    segments: HashMap<String, Segments>,
+    segments: IndexMap<SegmentKey, Segments>,
     received: HashMap<u16, (u32, u32)>,
     initialized: bool,
     closing: bool,
@@ -171,7 +175,7 @@ impl MeshTransport {
                     iv: None,
                     last_iv: None,
                     assembler: ProxyAssembler::new(),
-                    segments: HashMap::new(),
+                    segments: IndexMap::new(),
                     received: HashMap::new(),
                     initialized: false,
                     closing: false,
@@ -983,32 +987,38 @@ impl Inner {
         let zero = (u32::from(lower[1] & 127) << 6) | u32::from(lower[2] >> 2);
         let index = ((lower[2] & 3) << 3) | (lower[3] >> 5);
         let count = (lower[3] & 31) + 1;
-        let key_name = format!(
-            "{}:{}:{}:{}",
-            message.source,
-            message.iv,
-            zero,
-            if device_key { "device" } else { "app" }
-        );
+        if count == 0 || index >= count {
+            return Err(BleError::msg("Inconsistent segmented transport"));
+        }
         let now = Instant::now();
-        st.segments
-            .retain(|_, entry| now.duration_since(entry.started) <= SEGMENT_TIMEOUT);
-        let segments = st.segments.entry(key_name.clone()).or_insert_with(|| {
+        while let Some((_, oldest)) = st.segments.first() {
+            if now.duration_since(oldest.started) <= SEGMENT_TIMEOUT {
+                break;
+            }
+            st.segments.shift_remove_index(0);
+        }
+        let segment_key: SegmentKey = (message.source, message.iv, zero as u16, device_key);
+        let segments = if let Some(existing) = st.segments.get_mut(&segment_key) {
+            if count != existing.count {
+                return Err(BleError::msg("Inconsistent segmented transport"));
+            }
+            existing
+        } else {
+            while st.segments.len() >= MAX_PENDING_SEGMENTS {
+                st.segments.shift_remove_index(0);
+            }
             let mut sequence = (message.sequence & !8191) | zero;
             if sequence > message.sequence {
                 sequence = sequence.wrapping_sub(8192) & 0xff_ffff;
             }
-            Segments {
+            st.segments.entry(segment_key).or_insert_with(|| Segments {
                 chunks: HashMap::new(),
                 count,
                 sequence,
                 mic: lower[1] & 128 != 0,
                 started: now,
-            }
-        });
-        if index >= count || count != segments.count {
-            return Err(BleError::msg("Inconsistent segmented transport"));
-        }
+            })
+        };
         segments.chunks.insert(index, lower[4..].to_vec());
         if segments.chunks.len() != usize::from(count) {
             return Ok(());
@@ -1026,7 +1036,7 @@ impl Inner {
             (1u32 << count) - 1
         };
         ack[3..7].copy_from_slice(&blocks.to_be_bytes());
-        st.segments.remove(&key_name);
+        st.segments.shift_remove(&segment_key);
         drop(st);
         let inner = self.clone();
         let source = message.source;
@@ -1217,6 +1227,116 @@ impl std::fmt::Debug for MeshTransport {
 #[cfg(test)]
 mod retry_tests {
     use super::*;
+    use crate::backend::{Advertisement, ProxyCharacteristics};
+    use amaran_mesh::{LightModel, MeshLight};
+    use tokio::sync::mpsc;
+
+    struct DummyAdapter;
+
+    #[async_trait]
+    impl BleAdapter for DummyAdapter {
+        async fn wait_powered_on(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn powered_on(&self) -> bool {
+            true
+        }
+        async fn start_scan(
+            &self,
+            _service: u16,
+        ) -> Result<mpsc::UnboundedReceiver<Advertisement>> {
+            let (_tx, rx) = mpsc::unbounded_channel();
+            Ok(rx)
+        }
+        async fn stop_scan(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn peripheral(&self, _id: &str) -> Result<Arc<dyn BlePeripheral>> {
+            Err(BleError::msg("unused"))
+        }
+    }
+
+    fn make_segmented_fragment(
+        crypto: &MeshCrypto,
+        source: u16,
+        iv: u32,
+        sequence: u32,
+        zero: u32,
+        (index, count): (u8, u8),
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut lower = vec![0u8; 4 + payload.len()];
+        lower[0] = 0x80 | 0x40 | crypto.aid();
+        lower[1] = ((zero >> 6) & 0x7f) as u8;
+        lower[2] = (((zero & 0x3f) << 2) as u8) | ((index >> 3) & 3);
+        lower[3] = ((index & 7) << 5) | ((count - 1) & 31);
+        lower[4..].copy_from_slice(payload);
+        let net = crypto
+            .network(
+                &NetworkMessage {
+                    destination: 32766,
+                    transport: lower,
+                    control: false,
+                    sequence,
+                    source,
+                    iv,
+                },
+                false,
+            )
+            .unwrap();
+        proxy_fragments(0, &net, 64).into_iter().next().unwrap()
+    }
+
+    fn test_transport() -> (tempfile::TempDir, MeshTransport, u32) {
+        let dir = tempfile::tempdir().unwrap();
+        let iv = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos();
+        let net_key = "7dd7364cd842ad18c17c2b820c84c3d6";
+        let app_key = "63964771734fbd76e3b40519d1d94a48";
+        let crypto = MeshCrypto::new(net_key, app_key).unwrap();
+        let net_id: String = crypto
+            .network_id()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        amaran_mesh::storage::atomic_json(
+            &dir.path().join("sequence.json"),
+            &serde_json::json!({ "networkId": net_id, "source": 32766, "next": 128 }),
+        )
+        .unwrap();
+        let sequences = SequenceStore::open(dir.path(), &net_id, 32766).unwrap();
+        let cfg = MeshConfig {
+            net_key: net_key.into(),
+            app_key: app_key.into(),
+            source: 32766,
+            lights: vec![MeshLight {
+                key: "desk".into(),
+                name: "Desk".into(),
+                mac: String::new(),
+                address: 10,
+                model: LightModel::Amaran200x,
+                device_key: None,
+            }],
+        };
+        let transport = MeshTransport::new(
+            crate::shared_config(cfg),
+            Arc::new(Mutex::new(sequences)),
+            Arc::new(DummyAdapter),
+            false,
+        )
+        .unwrap();
+        {
+            let mut st = transport.inner.state.lock().unwrap();
+            st.input = Some(1);
+            st.iv = Some(iv);
+        }
+        let _ = ProxyCharacteristics {
+            supports_write_with_response: false,
+        };
+        (dir, transport, iv)
+    }
 
     #[test]
     fn a_backward_clock_step_cannot_stretch_the_backoff() {
@@ -1225,5 +1345,92 @@ mod retry_tests {
         assert!((4900..=5000).contains(&remaining), "{remaining}");
         // A deadline an hour away can only come from a clock step.
         assert_eq!(retry_remaining(now_ms() + 3_600_000), MAX_RETRY_MS);
+    }
+
+    #[test]
+    fn rejects_out_of_bounds_segment_before_inserting_into_map() {
+        let (_dir, transport, iv) = test_transport();
+        let bad = make_segmented_fragment(transport.crypto(), 10, iv, 5, 5, (3, 2), &[1u8; 12]);
+        let err = transport.inner.try_notify(1, &bad).unwrap_err();
+        assert!(err.to_string().contains("Inconsistent segmented transport"));
+        assert_eq!(transport.inner.state.lock().unwrap().segments.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn caps_pending_segments_at_128_and_reassembles_newest_valid_message() {
+        let (_dir, transport, iv) = test_transport();
+        for i in 1u32..=200 {
+            let frag =
+                make_segmented_fragment(transport.crypto(), 10, iv, i, i, (0, 2), &[i as u8; 12]);
+            transport.inner.try_notify(1, &frag).unwrap();
+        }
+        assert_eq!(
+            transport.inner.state.lock().unwrap().segments.len(),
+            MAX_PENDING_SEGMENTS
+        );
+
+        let mut events = transport.inner.events.subscribe();
+        let seq_auth = 500u32;
+        let plain: Vec<u8> = (0u8..11).map(|i| if i == 0 { 0x26 } else { i }).collect();
+        let upper = transport
+            .crypto()
+            .access(&plain, seq_auth, 10, 32766, iv)
+            .unwrap();
+        let encrypted = &upper[1..];
+        let seg0 = make_segmented_fragment(
+            transport.crypto(),
+            10,
+            iv,
+            seq_auth,
+            seq_auth,
+            (0, 2),
+            &encrypted[..12],
+        );
+        let seg1 = make_segmented_fragment(
+            transport.crypto(),
+            10,
+            iv,
+            seq_auth + 1,
+            seq_auth,
+            (1, 2),
+            &encrypted[12..],
+        );
+
+        transport.inner.try_notify(1, &seg0).unwrap();
+        assert_eq!(
+            transport.inner.state.lock().unwrap().segments.len(),
+            MAX_PENDING_SEGMENTS
+        );
+        transport.inner.try_notify(1, &seg1).unwrap();
+        assert_eq!(
+            transport.inner.state.lock().unwrap().segments.len(),
+            MAX_PENDING_SEGMENTS - 1
+        );
+        let event = events.recv().await.unwrap();
+        match event {
+            Event::Access(msg) => assert_eq!(msg.data, plain),
+            other => panic!("expected Access event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn expires_only_stale_prefix_entries_in_insertion_order() {
+        let (_dir, transport, iv) = test_transport();
+        let f1 = make_segmented_fragment(transport.crypto(), 10, iv, 1, 1, (0, 2), &[1u8; 12]);
+        let f2 = make_segmented_fragment(transport.crypto(), 10, iv, 2, 2, (0, 2), &[2u8; 12]);
+        transport.inner.try_notify(1, &f1).unwrap();
+        transport.inner.try_notify(1, &f2).unwrap();
+        {
+            let mut st = transport.inner.state.lock().unwrap();
+            let expired_at = Instant::now() - SEGMENT_TIMEOUT - Duration::from_secs(1);
+            st.segments.get_mut(&(10, iv, 1, false)).unwrap().started = expired_at;
+        }
+        let f3 = make_segmented_fragment(transport.crypto(), 10, iv, 3, 3, (0, 2), &[3u8; 12]);
+        transport.inner.try_notify(1, &f3).unwrap();
+        let st = transport.inner.state.lock().unwrap();
+        assert_eq!(st.segments.len(), 2);
+        assert!(!st.segments.contains_key(&(10, iv, 1, false)));
+        assert!(st.segments.contains_key(&(10, iv, 2, false)));
+        assert!(st.segments.contains_key(&(10, iv, 3, false)));
     }
 }

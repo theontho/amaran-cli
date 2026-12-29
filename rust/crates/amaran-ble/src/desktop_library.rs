@@ -30,6 +30,50 @@ use crate::library::{
 
 const MIN_ISO_YEAR_MS: f64 = -62_167_219_200_000.0; // 0000-01-01T00:00:00.000Z
 const MAX_ISO_YEAR_MS: f64 = 253_402_300_799_999.0; // 9999-12-31T23:59:59.999Z
+const MODEL_ERROR_NAME_SENTINEL: &str = "\0__AMARAN_LIGHT_NAME__\0";
+
+enum ModelErrorTemplate {
+    Fixed(String),
+    Single(String, String),
+    Parts(Vec<String>),
+}
+
+impl ModelErrorTemplate {
+    fn from_message(message: &str) -> Self {
+        let Some(first) = message.find(MODEL_ERROR_NAME_SENTINEL) else {
+            return Self::Fixed(message.to_owned());
+        };
+        let rest = &message[first + MODEL_ERROR_NAME_SENTINEL.len()..];
+        if !rest.contains(MODEL_ERROR_NAME_SENTINEL) {
+            return Self::Single(message[..first].to_owned(), rest.to_owned());
+        }
+        Self::Parts(
+            message
+                .split(MODEL_ERROR_NAME_SENTINEL)
+                .map(str::to_owned)
+                .collect(),
+        )
+    }
+
+    fn write_formatted(&self, light_name: &str, out: &mut String) {
+        match self {
+            Self::Fixed(msg) => out.push_str(msg),
+            Self::Single(prefix, suffix) => {
+                out.push_str(prefix);
+                out.push_str(light_name);
+                out.push_str(suffix);
+            }
+            Self::Parts(parts) => {
+                for (i, part) in parts.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(light_name);
+                    }
+                    out.push_str(part);
+                }
+            }
+        }
+    }
+}
 
 /// The import plan with the records that were skipped (`errors`) and notes
 /// about what is deliberately not imported (`warnings`).
@@ -1301,15 +1345,18 @@ fn plan_desktop_import_tables(
         }
     }
 
-    let mut first_light_by_model: Vec<&MeshLight> = Vec::with_capacity(4);
+    let mut first_light_by_model: Vec<(&MeshLight, MeshLight)> = Vec::with_capacity(4);
     let mut seen_models: Vec<LightModel> = Vec::with_capacity(4);
     for light in &config.lights {
         if !seen_models.contains(&light.model) {
             seen_models.push(light.model);
-            first_light_by_model.push(light);
+            let mut probe = light.clone();
+            probe.name = MODEL_ERROR_NAME_SENTINEL.to_owned();
+            first_light_by_model.push((light, probe));
         }
     }
 
+    let mut model_templates: Vec<(LightModel, ModelErrorTemplate)> = Vec::with_capacity(4);
     for preset in &tables.presets {
         if preset.category != 2 {
             warnings.push(format!(
@@ -1320,24 +1367,66 @@ fn plan_desktop_import_tables(
         }
         let selected = parse_json(&preset.data).and_then(|data| {
             let updated = preset.update_time.unwrap_or(0.0);
-            for &light in &first_light_by_model {
-                if let Ok(state) = desktop_effect_state(light, preset.kind, &data, updated) {
-                    return Ok((light, state));
+            let can_use_template =
+                !preset.data.contains("__AMARAN_LIGHT_NAME__") && !preset.data.contains("\\u");
+            model_templates.clear();
+            for (real_light, probe_light) in &first_light_by_model {
+                let target = if can_use_template {
+                    probe_light
+                } else {
+                    *real_light
+                };
+                match desktop_effect_state(target, preset.kind, &data, updated) {
+                    Ok(state) => return Ok((*real_light, state)),
+                    Err(error) if can_use_template => {
+                        model_templates.push((
+                            real_light.model,
+                            ModelErrorTemplate::from_message(&error.to_string()),
+                        ));
+                    }
+                    Err(_) => {}
                 }
             }
-            let mut failures = Vec::with_capacity(config.lights.len());
-            for light in &config.lights {
-                if let Err(error) = desktop_effect_state(light, preset.kind, &data, updated) {
-                    failures.push(format!("{}: {error}", light.key));
+            if config.lights.is_empty() {
+                return Err(BleError::msg(
+                    "No configured fixture can reproduce it (no fixtures configured)",
+                ));
+            }
+            let mut joined = String::with_capacity(config.lights.len() * 48);
+            if can_use_template {
+                for (i, light) in config.lights.iter().enumerate() {
+                    if i > 0 {
+                        joined.push_str("; ");
+                    }
+                    joined.push_str(&light.key);
+                    joined.push_str(": ");
+                    if let Some((_, template)) = model_templates
+                        .iter()
+                        .find(|(model, _)| *model == light.model)
+                    {
+                        template.write_formatted(&light.name, &mut joined);
+                    } else if let Err(error) =
+                        desktop_effect_state(light, preset.kind, &data, updated)
+                    {
+                        joined.push_str(&error.to_string());
+                    }
+                }
+            } else {
+                let mut first = true;
+                for light in &config.lights {
+                    if let Err(error) = desktop_effect_state(light, preset.kind, &data, updated) {
+                        if !first {
+                            joined.push_str("; ");
+                        }
+                        first = false;
+                        joined.push_str(&light.key);
+                        joined.push_str(": ");
+                        joined.push_str(&error.to_string());
+                    }
                 }
             }
             Err(BleError::msg(format!(
-                "No configured fixture can reproduce it ({})",
-                if failures.is_empty() {
-                    "no fixtures configured".to_owned()
-                } else {
-                    failures.join("; ")
-                }
+                "No configured fixture can reproduce it ({joined})"
             )))
         });
         match selected {

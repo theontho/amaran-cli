@@ -3,6 +3,8 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -218,23 +220,168 @@ pub fn is_default_config_dir(dir: &Path) -> bool {
     env_nonempty(CONFIG_DIR_ENV).is_none() && dir == config_dir()
 }
 
+const CONFIG_CACHE_MAX: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ConfigFileStamp {
+    modified: Option<SystemTime>,
+    ctime: i64,
+    ctime_nsec: i64,
+    len: u64,
+    ino: u64,
+}
+
+struct CachedConfigEntry {
+    path: PathBuf,
+    stamp: ConfigFileStamp,
+    config: Arc<Config>,
+}
+
+fn config_cache() -> &'static Mutex<Vec<CachedConfigEntry>> {
+    static CACHE: OnceLock<Mutex<Vec<CachedConfigEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Clears the in-process config file cache.
+pub fn invalidate_config_cache() {
+    config_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+}
+
+fn invalidate_config_cache_path(path: &Path) {
+    let mut cache = config_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.retain(|entry| entry.path != path);
+}
+
+fn config_file_stamp(path: &Path) -> Option<(ConfigFileStamp, bool)> {
+    // Matches `Path::exists()` (`std::fs::metadata(path).is_ok()`), so non-existent files
+    // and non-directory parent paths (`ENOTDIR`) return `None` identically.
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok();
+    let racy = match modified {
+        Some(mtime) => {
+            let subsec = mtime
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0);
+            let window_ms: u128 = if subsec == 0 { 1100 } else { 25 };
+            match SystemTime::now().duration_since(mtime) {
+                Ok(elapsed) => elapsed.as_millis() < window_ms,
+                Err(_) => true,
+            }
+        }
+        None => true,
+    };
+    #[cfg(unix)]
+    let (ino, ctime, ctime_nsec) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.ino(), meta.ctime(), meta.ctime_nsec())
+    };
+    #[cfg(not(unix))]
+    let (ino, ctime, ctime_nsec) = (0u64, 0i64, 0i64);
+    Some((
+        ConfigFileStamp {
+            modified,
+            ctime,
+            ctime_nsec,
+            len: meta.len(),
+            ino,
+        },
+        racy,
+    ))
+}
+
+fn config_read_target_with_legacy(
+    dir: &Path,
+    legacy: Option<&Path>,
+) -> Option<(PathBuf, ConfigFileStamp, bool)> {
+    let path = dir.join("config.json");
+    if let Some((stamp, racy)) = config_file_stamp(&path) {
+        return Some((path, stamp, racy));
+    }
+    invalidate_config_cache_path(&path);
+    if let Some(legacy_path) = legacy {
+        if let Some((stamp, racy)) = config_file_stamp(legacy_path) {
+            return Some((legacy_path.to_path_buf(), stamp, racy));
+        }
+        invalidate_config_cache_path(legacy_path);
+    }
+    None
+}
+
+pub fn load_config_shared() -> anyhow::Result<Option<Arc<Config>>> {
+    load_config_shared_in(&config_dir())
+}
+
+/// Loads `config.json` from `dir` (the legacy file only for the default directory) as a shared
+/// `Arc<Config>` backed by a bounded `(path, ino, mtime, len)` cache with racy-mtime protection.
+pub fn load_config_shared_in(dir: &Path) -> anyhow::Result<Option<Arc<Config>>> {
+    let legacy = is_default_config_dir(dir)
+        .then(try_home_dir)
+        .flatten()
+        .map(|home| home.join(".amaran-cli.json"));
+    load_config_shared_with_legacy(dir, legacy.as_deref())
+}
+
+fn load_config_shared_with_legacy(
+    dir: &Path,
+    legacy: Option<&Path>,
+) -> anyhow::Result<Option<Arc<Config>>> {
+    let Some((path, stamp, racy)) = config_read_target_with_legacy(dir, legacy) else {
+        return Ok(None);
+    };
+    if !racy {
+        let mut cache = config_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pos) = cache
+            .iter()
+            .position(|entry| entry.path == path && entry.stamp == stamp)
+        {
+            let entry = cache.remove(pos);
+            let config = Arc::clone(&entry.config);
+            cache.push(entry);
+            return Ok(Some(config));
+        }
+    }
+    let fail = |detail: String| {
+        invalidate_config_cache_path(&path);
+        anyhow::anyhow!("Failed to load config from {}: {detail}", path.display())
+    };
+    let text = std::fs::read_to_string(&path).map_err(|e| fail(e.to_string()))?;
+    let raw: Value = serde_json::from_str(&text).map_err(|e| fail(e.to_string()))?;
+    let validated = validate(&raw).map_err(|e| fail(e.to_string()))?;
+    let config = Arc::new(Config::from_validated(validated).map_err(|e| fail(e.to_string()))?);
+    if !racy {
+        let mut cache = config_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.retain(|entry| entry.path != path);
+        if cache.len() >= CONFIG_CACHE_MAX {
+            cache.remove(0);
+        }
+        cache.push(CachedConfigEntry {
+            path,
+            stamp,
+            config: Arc::clone(&config),
+        });
+    } else {
+        invalidate_config_cache_path(&path);
+    }
+    Ok(Some(config))
+}
+
 pub fn load_config() -> anyhow::Result<Option<Config>> {
-    load_config_in(&config_dir())
+    load_config_shared().map(|opt| opt.map(|arc| (*arc).clone()))
 }
 
 /// Loads `config.json` from `dir` (the legacy file only for the default directory).
 pub fn load_config_in(dir: &Path) -> anyhow::Result<Option<Config>> {
-    let Some(path) = config_read_path_in(dir, is_default_config_dir(dir)) else {
-        return Ok(None);
-    };
-    let fail =
-        |detail: String| anyhow::anyhow!("Failed to load config from {}: {detail}", path.display());
-    let text = std::fs::read_to_string(&path).map_err(|e| fail(e.to_string()))?;
-    let raw: Value = serde_json::from_str(&text).map_err(|e| fail(e.to_string()))?;
-    let validated = validate(&raw).map_err(|e| fail(e.to_string()))?;
-    Config::from_validated(validated)
-        .map(Some)
-        .map_err(|e| fail(e.to_string()))
+    load_config_shared_in(dir).map(|opt| opt.map(|arc| (*arc).clone()))
 }
 
 pub fn save_config(config: &Config) -> anyhow::Result<()> {
@@ -261,6 +408,7 @@ pub fn save_config_in(dir: &Path, config: &Config) -> anyhow::Result<()> {
         let _ = std::fs::remove_file(&temp);
         return Err(error.into());
     }
+    invalidate_config_cache_path(&path);
     Ok(())
 }
 
@@ -483,47 +631,83 @@ impl Ctx {
     /// `MaxLuxCalibrationSchema`: a positive number, or a record of positive numbers whose keys
     /// are normalised through `String(Number(key))`.
     fn max_lux(&mut self, value: &Value, path: &[Value]) -> Result<Outcome, ValidationError> {
-        let mut number_ctx = Ctx::default();
-        let number = number_ctx.number(value, path, &[NumCheck::Min(0.0, false)]);
-        if number.0 == Status::Valid {
-            return Ok(number);
-        }
-        let mut record_ctx = Ctx::default();
-        let record = record_ctx.positive_record(value, path);
-        let record = match record {
-            (Status::Valid, Value::Object(map)) => {
-                let mut normalized = Map::new();
-                for (key, entry) in map {
-                    let kelvin = js::js_number(&key);
-                    if !kelvin.is_finite() {
-                        return Err(ValidationError::Plain(format!(
-                            "Invalid maxLux color temperature: {key}"
-                        )));
-                    }
-                    normalized.insert(js::fmt_num(kelvin), entry);
+        match value {
+            Value::Number(n) => {
+                if n.as_f64().is_some_and(|f| f > 0.0) {
+                    return Ok((Status::Valid, value.clone()));
                 }
-                return Ok((Status::Valid, Value::Object(normalized)));
+                let mut number_ctx = Ctx::default();
+                let number = number_ctx.number(value, path, &[NumCheck::Min(0.0, false)]);
+                if number.0 == Status::Dirty {
+                    self.issues.extend(number_ctx.issues);
+                    return Ok(number);
+                }
+                let mut record_ctx = Ctx::default();
+                record_ctx.type_issue("object", "number", path);
+                self.issues.push(json!({
+                    "code": "invalid_union",
+                    "unionErrors": [
+                        { "issues": number_ctx.issues, "name": "ZodError" },
+                        { "issues": record_ctx.issues, "name": "ZodError" },
+                    ],
+                    "path": path,
+                    "message": "Invalid input",
+                }));
+                Ok((Status::Aborted, Value::Null))
             }
-            other => other,
-        };
-        if number.0 == Status::Dirty {
-            self.issues.extend(number_ctx.issues);
-            return Ok(number);
+            Value::Object(map) => {
+                if map
+                    .values()
+                    .all(|entry| entry.as_f64().is_some_and(|f| f > 0.0))
+                {
+                    let mut normalized = Map::with_capacity(map.len());
+                    for (key, entry) in map {
+                        let kelvin = js::js_number(key);
+                        if !kelvin.is_finite() {
+                            return Err(ValidationError::Plain(format!(
+                                "Invalid maxLux color temperature: {key}"
+                            )));
+                        }
+                        normalized.insert(js::fmt_num(kelvin), entry.clone());
+                    }
+                    return Ok((Status::Valid, Value::Object(normalized)));
+                }
+                let mut record_ctx = Ctx::default();
+                let record = record_ctx.positive_record(value, path);
+                if record.0 == Status::Dirty {
+                    self.issues.extend(record_ctx.issues);
+                    return Ok(record);
+                }
+                let mut number_ctx = Ctx::default();
+                number_ctx.type_issue("number", "object", path);
+                self.issues.push(json!({
+                    "code": "invalid_union",
+                    "unionErrors": [
+                        { "issues": number_ctx.issues, "name": "ZodError" },
+                        { "issues": record_ctx.issues, "name": "ZodError" },
+                    ],
+                    "path": path,
+                    "message": "Invalid input",
+                }));
+                Ok((Status::Aborted, Value::Null))
+            }
+            _ => {
+                let mut number_ctx = Ctx::default();
+                number_ctx.type_issue("number", parsed_type(value), path);
+                let mut record_ctx = Ctx::default();
+                record_ctx.type_issue("object", parsed_type(value), path);
+                self.issues.push(json!({
+                    "code": "invalid_union",
+                    "unionErrors": [
+                        { "issues": number_ctx.issues, "name": "ZodError" },
+                        { "issues": record_ctx.issues, "name": "ZodError" },
+                    ],
+                    "path": path,
+                    "message": "Invalid input",
+                }));
+                Ok((Status::Aborted, Value::Null))
+            }
         }
-        if record.0 == Status::Dirty {
-            self.issues.extend(record_ctx.issues);
-            return Ok(record);
-        }
-        self.issues.push(json!({
-            "code": "invalid_union",
-            "unionErrors": [
-                { "issues": number_ctx.issues, "name": "ZodError" },
-                { "issues": record_ctx.issues, "name": "ZodError" },
-            ],
-            "path": path,
-            "message": "Invalid input",
-        }));
-        Ok((Status::Aborted, Value::Null))
     }
 
     /// `z.record(z.string(), z.number().positive())`.
@@ -532,8 +716,12 @@ impl Ctx {
             return self.type_issue("object", parsed_type(value), path);
         };
         let mut status = Status::Valid;
-        let mut out = Map::new();
+        let mut out = Map::with_capacity(map.len());
         for (key, entry) in map {
+            if entry.as_f64().is_some_and(|f| f > 0.0) {
+                out.insert(key.clone(), entry.clone());
+                continue;
+            }
             let (value_status, value_out) =
                 self.number(entry, &path_with(path, key), &[NumCheck::Min(0.0, false)]);
             status = status.max(value_status);
@@ -550,8 +738,17 @@ impl Ctx {
             return self.type_issue("object", parsed_type(value), path);
         };
         let mut status = Status::Valid;
-        let mut out = Map::new();
+        let mut out = Map::with_capacity(map.len());
         for (key, entry) in map {
+            let trimmed = key.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+            if !trimmed.is_empty()
+                && entry
+                    .as_f64()
+                    .is_some_and(|n| n.fract() == 0.0 && (0.0..=100.0).contains(&n))
+            {
+                out.insert(trimmed.to_owned(), entry.clone());
+                continue;
+            }
             let entry_path = path_with(path, key);
             let (key_status, key_out) = self.trimmed(&Value::String(key.clone()), &entry_path);
             let (value_status, value_out) = self.number(
@@ -661,8 +858,34 @@ impl Ctx {
             return Ok((Status::Aborted, Value::Null));
         };
         let mut status = Status::Valid;
-        let mut out = Map::new();
+        let mut out = Map::with_capacity(map.len());
         for (key, entry) in map {
+            let trimmed = key.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+            if !trimmed.is_empty() {
+                match entry {
+                    Value::Number(n) if n.as_f64().is_some_and(|f| f > 0.0) => {
+                        out.insert(trimmed.to_owned(), entry.clone());
+                        continue;
+                    }
+                    Value::Object(curve)
+                        if curve.values().all(|v| v.as_f64().is_some_and(|f| f > 0.0)) =>
+                    {
+                        let mut normalized = Map::with_capacity(curve.len());
+                        for (ck, cv) in curve {
+                            let kelvin = js::js_number(ck);
+                            if !kelvin.is_finite() {
+                                return Err(ValidationError::Plain(format!(
+                                    "Invalid maxLux color temperature: {ck}"
+                                )));
+                            }
+                            normalized.insert(js::fmt_num(kelvin), cv.clone());
+                        }
+                        out.insert(trimmed.to_owned(), Value::Object(normalized));
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             let p = path_with(path, key);
             let (ks, kv) = self.trimmed(&Value::String(key.clone()), &p);
             let (s, v) = self.max_lux(entry, &p)?;
@@ -683,8 +906,18 @@ impl Ctx {
             return (Status::Aborted, Value::Null);
         };
         let mut status = Status::Valid;
-        let mut out = Map::new();
+        let mut out = Map::with_capacity(map.len());
         for (key, entry) in map {
+            let trimmed_k = key.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+            if !trimmed_k.is_empty()
+                && let Value::String(s) = entry
+            {
+                let trimmed_v = s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+                if !trimmed_v.is_empty() {
+                    out.insert(trimmed_k.to_owned(), Value::String(trimmed_v.to_owned()));
+                    continue;
+                }
+            }
             let p = path_with(path, key);
             let (ks, kv) = self.trimmed(&Value::String(key.clone()), &p);
             let (s, v) = self.trimmed(entry, &p);
@@ -949,5 +1182,138 @@ mod tests {
         assert_eq!(format_coordinate(37.7749, false), "38.XXXX");
         assert_eq!(format_coordinate(-122.5, false), "-122.XXXX");
         assert_eq!(format_coordinate(37.7749, true), "37.7749");
+    }
+
+    #[test]
+    fn config_cache_hits_shared_arc_guards_racy_same_size_edits_and_evicts_at_16() {
+        use std::io::Write;
+        use std::time::Duration;
+
+        invalidate_config_cache();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("primary");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+
+        // Same-size immediate external edit within racy window must NOT serve stale cache.
+        let v1 = r#"{"cctMin":2700}"#;
+        let v2 = r#"{"cctMin":3200}"#;
+        assert_eq!(v1.len(), v2.len());
+        std::fs::write(&path, v1).unwrap();
+        assert_eq!(
+            load_config_shared_in(&dir).unwrap().unwrap().cct_min,
+            Some(2700.0)
+        );
+        std::fs::write(&path, v2).unwrap();
+        assert_eq!(
+            load_config_shared_in(&dir).unwrap().unwrap().cct_min,
+            Some(3200.0)
+        );
+
+        // Age file past racy window -> load_config_shared_in returns identical Arc pointer.
+        let past = SystemTime::now() - Duration::from_secs(5);
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(past))
+            .unwrap();
+        drop(file);
+        let first = load_config_shared_in(&dir).unwrap().unwrap();
+        let second = load_config_shared_in(&dir).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // Owned load_config_in returns equal value without breaking shared cache.
+        let owned = load_config_in(&dir).unwrap().unwrap();
+        assert_eq!(owned, *first);
+
+        // save_config_in invalidates cached entry immediately.
+        let mut updated = owned;
+        updated.cct_min = Some(4000.0);
+        save_config_in(&dir, &updated).unwrap();
+        assert_eq!(
+            load_config_shared_in(&dir).unwrap().unwrap().cct_min,
+            Some(4000.0)
+        );
+
+        // Bounded 16-entry cache handles >16 directories cleanly.
+        for i in 0..20usize {
+            let sub = tmp.path().join(format!("sub-{i}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            let sub_path = sub.join("config.json");
+            let mut f = std::fs::File::create(&sub_path).unwrap();
+            write!(f, r#"{{"cctMin":{}}}"#, 2700 + i * 100).unwrap();
+            f.set_times(std::fs::FileTimes::new().set_modified(past))
+                .unwrap();
+            assert_eq!(
+                load_config_shared_in(&sub).unwrap().unwrap().cct_min,
+                Some((2700 + i * 100) as f64)
+            );
+        }
+        assert!(config_cache().lock().unwrap().len() <= CONFIG_CACHE_MAX);
+
+        // Deleting config.json immediately yields None.
+        std::fs::remove_file(&path).unwrap();
+        assert!(load_config_shared_in(&dir).unwrap().is_none());
+
+        // Legacy fallback when primary config.json is absent, created, and deleted.
+        let legacy_path = tmp.path().join(".amaran-cli.json");
+        let mut lf = std::fs::File::create(&legacy_path).unwrap();
+        write!(lf, r#"{{"cctMin":2800}}"#).unwrap();
+        lf.set_times(std::fs::FileTimes::new().set_modified(past))
+            .unwrap();
+        let leg1 = load_config_shared_with_legacy(&dir, Some(&legacy_path))
+            .unwrap()
+            .unwrap();
+        let leg2 = load_config_shared_with_legacy(&dir, Some(&legacy_path))
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&leg1, &leg2));
+        assert_eq!(leg1.cct_min, Some(2800.0));
+
+        let mut pf = std::fs::File::create(&path).unwrap();
+        write!(pf, r#"{{"cctMin":3500}}"#).unwrap();
+        pf.set_times(std::fs::FileTimes::new().set_modified(past))
+            .unwrap();
+        assert_eq!(
+            load_config_shared_with_legacy(&dir, Some(&legacy_path))
+                .unwrap()
+                .unwrap()
+                .cct_min,
+            Some(3500.0)
+        );
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            load_config_shared_with_legacy(&dir, Some(&legacy_path))
+                .unwrap()
+                .unwrap()
+                .cct_min,
+            Some(2800.0)
+        );
+    }
+
+    #[test]
+    fn max_lux_fast_path_preserves_all_error_variants() {
+        let valid = validate(&json!({
+            "maxLux": { "2700": 4650, "5600": 6700 },
+            "maxLuxByLight": {
+                "desk": { "2700": 4650, "5600": 6700 },
+                "back": 5000
+            },
+            "circadianMaxByLight": { "desk": 80 },
+            "modifierByLight": { "desk": "hyper-reflector" }
+        }))
+        .unwrap();
+        assert_eq!(valid["maxLux"]["2700"], json!(4650));
+
+        let neg_num = issues(json!({ "maxLux": -5 }));
+        assert!(neg_num.contains("\"code\": \"too_small\""));
+        let neg_rec = issues(json!({ "maxLux": { "2700": -5 } }));
+        assert!(neg_rec.contains("\"code\": \"too_small\""));
+        let bad_val = issues(json!({ "maxLux": { "2700": "oops" } }));
+        assert!(bad_val.contains("invalid_union"));
+        let bad_key =
+            validate(&json!({ "maxLuxByLight": { "desk": { "nope": 10 } } })).unwrap_err();
+        assert_eq!(
+            bad_key,
+            ValidationError::Plain("Invalid maxLux color temperature: nope".into())
+        );
     }
 }

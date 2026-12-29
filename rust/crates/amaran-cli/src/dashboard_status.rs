@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 use amaran_circadian::constants::{DEFAULT_CURVE, SPECIAL_TIMES, cct_defaults};
@@ -481,7 +481,7 @@ pub struct StatusDeps<'a> {
     /// The local zone for today's schedule.
     pub tz: TimeZone,
     pub platform: Platform,
-    pub load_config: &'a (dyn Fn() -> Result<Option<Config>, String> + Sync),
+    pub load_config: &'a (dyn Fn() -> Result<Option<Arc<Config>>, String> + Sync),
     pub is_service_loaded: &'a (dyn Fn() -> bool + Sync),
     pub is_systemd_timer_active: &'a (dyn Fn() -> bool + Sync),
     /// The systemd journal of the service when no log file exists.
@@ -511,7 +511,7 @@ pub async fn get_circadian_dashboard_status<D: CurrentCctDeps>(
     calc: &D,
 ) -> Result<Value, String> {
     let now = deps.now;
-    let config = (deps.load_config)()?.unwrap_or_default();
+    let config = (deps.load_config)()?.unwrap_or_else(|| Arc::new(Config::default()));
     let daemon = daemon_circadian_settings(Some(&config)).map(|(enabled, interval_seconds)| {
         deps.daemon_circadian.map_or_else(
             || DaemonCircadianState {
@@ -971,7 +971,7 @@ pub async fn get_circadian_schedule_table<D: CurrentCctDeps>(
     calc: &D,
     query: &BTreeMap<String, String>,
 ) -> Result<Value, String> {
-    let config = (deps.load_config)()?.unwrap_or_default();
+    let config = (deps.load_config)()?.unwrap_or_else(|| Arc::new(Config::default()));
     let settings = settings_from_config(Some(&config));
     let active_curve = config
         .default_curve

@@ -244,6 +244,7 @@ export class VerifiedController {
   private readonly automaticOff = new Set<string>();
   private readonly disconnected = new Set<string>();
   private cachedLightsRef?: MeshLight[];
+  private cachedLightsLen = -1;
   private lightsByKey = new Map<string, MeshLight>();
   private _healthGeneration = 1;
 
@@ -259,11 +260,16 @@ export class VerifiedController {
   ) {}
 
   private lightMap(): Map<string, MeshLight> {
-    if (this.cachedLightsRef !== this.config.lights) {
+    if (this.cachedLightsRef !== this.config.lights || this.cachedLightsLen !== this.config.lights.length) {
       this.cachedLightsRef = this.config.lights;
+      this.cachedLightsLen = this.config.lights.length;
       this.lightsByKey = new Map(this.config.lights.map((light) => [light.key, light]));
     }
     return this.lightsByKey;
+  }
+
+  lightByKey(key: string): MeshLight | undefined {
+    return this.lightMap().get(key);
   }
 
   private async ensureLinkReady(): Promise<void> {

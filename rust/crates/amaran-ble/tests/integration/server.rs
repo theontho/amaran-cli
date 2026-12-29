@@ -2577,3 +2577,67 @@ async fn programs_start_deduplicates_by_model_and_reports_exact_first_failing_fi
             .contains("Unknown fixture missing")
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn manual_dedup_checks_unknown_after_same_model_and_preserves_first_failing_light_name() {
+    let mut cfg = config();
+    cfg.lights = vec![
+        light(
+            "color-1",
+            "Color One",
+            10,
+            amaran_mesh::LightModel::Amaran150c,
+        ),
+        light(
+            "color-2",
+            "Color Two",
+            11,
+            amaran_mesh::LightModel::Amaran150c,
+        ),
+        light(
+            "white-1",
+            "White First",
+            12,
+            amaran_mesh::LightModel::Amaran200x,
+        ),
+        light(
+            "white-2",
+            "White Second",
+            13,
+            amaran_mesh::LightModel::Amaran200x,
+        ),
+    ];
+    let api = api_with(cfg, ServerOptions::default());
+
+    let unknown = api
+        .post(
+            "/batch",
+            json!({
+                "targets": ["color-1", "color-2", "missing-after-valid"],
+                "action": "cct",
+                "args": { "kelvin": 4000 }
+            }),
+        )
+        .await;
+    assert_eq!(unknown.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        unknown.json()["error"].as_str().unwrap(),
+        "Unknown fixture missing-after-valid"
+    );
+
+    let bad = api
+        .post(
+            "/batch",
+            json!({
+                "targets": ["color-1", "color-2", "white-2", "white-1"],
+                "action": "hsi",
+                "args": { "hue": 120, "saturation": 80 }
+            }),
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        bad.json()["error"].as_str().unwrap(),
+        "White Second does not support HSI"
+    );
+}

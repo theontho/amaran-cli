@@ -28,7 +28,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast, watch};
 
-use amaran_mesh::capabilities::{Capabilities, capabilities, validate_action};
+use amaran_mesh::capabilities::{Capabilities, capabilities};
 use amaran_mesh::programs::Targets;
 use amaran_mesh::telink::{parse_fan_mode_value, validate_fan_rpm};
 use amaran_mesh::{FanMode, FixtureState, LightModel};
@@ -1066,19 +1066,8 @@ impl AppState {
     }
 
     async fn manual(&self, keys: &[String], action: &str, args: &Args) -> Result<()> {
-        let unique: std::collections::HashSet<_> = keys.iter().collect();
-        if keys.is_empty() || unique.len() != keys.len() {
-            return Err(BleError::msg(
-                "Manual control requires unique, nonempty targets",
-            ));
-        }
-        for key in keys {
-            let light = self
-                .controller
-                .light(key)
-                .map_err(|_| BleError::msg(format!("Unknown fixture {key}")))?;
-            validate_action(&light, action, args)?;
-        }
+        self.controller
+            .validate_manual_targets(keys, action, args)?;
         self.programs.cancel_targets(keys).await;
         Ok(())
     }
