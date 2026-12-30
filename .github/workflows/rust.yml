@@ -23,7 +23,7 @@ jobs:
       run:
         working-directory: rust
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - name: Install D-Bus headers (BlueZ backend)
       run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
     # Pinned so new lints in a later stable cannot break unrelated PRs; bump deliberately.
@@ -46,7 +46,7 @@ jobs:
       run:
         working-directory: rust
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - name: Install D-Bus headers (BlueZ backend)
       run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
     # Pinned so new lints in a later stable cannot break unrelated PRs; bump deliberately.
@@ -75,7 +75,7 @@ jobs:
       run:
         working-directory: rust
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - uses: dtolnay/rust-toolchain@1.100
     - uses: Swatinem/rust-cache@v2
       with:
@@ -89,7 +89,7 @@ jobs:
       run:
         working-directory: rust
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - name: Install D-Bus headers (BlueZ backend)
       run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
     - uses: dtolnay/rust-toolchain@1.89
